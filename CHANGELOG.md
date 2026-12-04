@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-04
+
+Bundled firmware unchanged (leader / follower 1.3.1). No API or wire-protocol
+change; works with follower firmware 1.3.1 through 1.3.3.
+
+### Fixed
+
+- **IMU samples dropped at 1125 Hz although they arrived intact on the wire**
+  (#53, #54). Two host-side causes:
+  - The callback dispatch queue held 256 frames -- about 0.2 s at 1125 Hz IMU +
+    100 Hz motor (~1230 frames/s). A callback stall at stream start (189 ms
+    seen) overflowed it and the oldest IMU frames were dropped.
+    `dispatch_queue_frames` now defaults to 4096 (~3.5 s, under 1 MB); the
+    drop-oldest policy and the control lane are unchanged.
+  - In half-duplex mode a same-seq exchange retry released the link between
+    attempts, so another command (e.g. 0x30 / 0x50 from a controller start)
+    could slip in. The firmware caches only the last reply, so the retry was
+    then executed as a new request and the first reply's IMU samples were lost.
+    `RetryMode::SameSeq` now holds the link turn across retries, and the
+    follower exchange reply timeout is `max(15 ms, 4T)` (was `max(5 ms, 2T)`).
+- Protocol mirror: declare `GetImuV3` (0x19) from firmware 1.3.2.
+
+### Verified
+
+- 2 h run (2026-12-04, leader 1.3.2.0 + follower 1.3.3.0, 1125 Hz IMU, six
+  cameras, continuous motion): ~8.1 M IMU samples per gripper, 0 missing,
+  0 SDK queue drops, 0 exchange timeouts, 0 same-seq retries.
+
+### Known
+
+- A ~9 ms gap before the first steady IMU samples after each stream start comes
+  from the firmware reconfiguring the sensor (100 -> 1125 Hz), not from the SDK;
+  tracked in the firmware repo.
+- Under heavy host load the host may fall below the ~375 exchanges/s needed to
+  drain 1125 Hz; the firmware queue (512 samples, ~455 ms) then overflows and
+  reports it in `ExchangeStats.imu_dropped`.
+
 ## [0.5.1] - 2026-11-25
 
 Bundled firmware unchanged (leader / follower 1.3.1). Backward compatible:
