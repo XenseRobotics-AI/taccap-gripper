@@ -422,7 +422,7 @@ PYBIND11_MODULE(_taccap_native, m) {
              // bursts; it is not a backlog. Lower it when staleness under a
              // persistently slow subscriber matters more than surviving a
              // scheduler hiccup.
-             py::arg("dispatch_queue_frames") = std::size_t{256})
+             py::arg("dispatch_queue_frames") = tb::Transport::Config{}.dispatch_queue_frames)
         .def("send_cmd",
              [](tb::Transport& t, tp::Cmd cmd, py::bytes payload,
                 unsigned timeout_ms) {
