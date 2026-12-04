@@ -9,8 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.5.2] - 2026-12-04
 
-Bundled firmware unchanged (leader / follower 1.3.1). No API or wire-protocol
-change; works with follower firmware 1.3.1 through 1.3.3.
+Bundled firmware unchanged (leader / follower 1.3.1; tc-gu-01 has since
+released 1.3.2, which only adds IMU V3 raw counts that this SDK does not decode
+yet). No API or wire-protocol change; works with released firmware 1.3.1 and
+1.3.2. The fixes below are host-side and apply whatever the firmware version.
 
 ### Fixed
 
@@ -31,12 +33,18 @@ change; works with follower firmware 1.3.1 through 1.3.3.
 
 ### Verified
 
-- 2 h run (2026-12-04, leader 1.3.2.0 + follower 1.3.3.0, 1125 Hz IMU, six
-  cameras, continuous motion): ~8.1 M IMU samples per gripper, 0 missing,
-  0 SDK queue drops, 0 exchange timeouts, 0 same-seq retries.
+- 2 h run (2026-12-04, leader 1.3.2.0 + follower 1.3.3.0 -- an unreleased
+  acceptance build, see Known; 1125 Hz IMU, six cameras, continuous motion):
+  ~8.1 M IMU samples per gripper, 0 missing, 0 SDK queue drops, 0 exchange
+  timeouts, 0 same-seq retries.
 
 ### Known
 
+- **Zero follower IMU loss at 1125 Hz also needs a firmware fix not yet
+  released.** On follower 1.3.1 / 1.3.2 an application thread can preempt the
+  IMU SPI transfer and the firmware then discards the FIFO, losing samples
+  before they reach the host. The fix is in the follower 1.3.3 acceptance build used above and
+  ships with follower 1.3.3; a later SDK release will bundle it.
 - A ~9 ms gap before the first steady IMU samples after each stream start comes
   from the firmware reconfiguring the sensor (100 -> 1125 Hz), not from the SDK;
   tracked in the firmware repo.
