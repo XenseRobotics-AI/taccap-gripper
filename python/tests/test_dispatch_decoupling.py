@@ -120,9 +120,8 @@ def test_receive_trace_is_opt_in_and_contains_raw_bytes(fake_mcu):
 def test_slow_python_callback_does_not_stall_the_reader(fake_mcu):
     """The regression that caused the customer-visible rate drop.
 
-    The callback parks while still holding the GIL. The reader thread must go
-    on reading and parsing the rest of the burst regardless — pre-dispatcher
-    it stopped dead at the first frame.
+    The first callback stays blocked while the reader parses the rest of the
+    burst. The default queue must retain the burst until that callback returns.
     """
     transport, master = fake_mcu
 
@@ -133,29 +132,31 @@ def test_slow_python_callback_does_not_stall_the_reader(fake_mcu):
     def on_encoder(frame):
         if not entered.is_set():
             entered.set()
-            release.wait(5.0)  # parked *with the GIL held*
+            release.wait()
         seen.append(frame.seq)
 
     transport.subscribe(Cmd.GetEncoder, on_encoder)
 
-    n_frames = 40
-    os.write(master, _encoder_frame(1))
-    assert entered.wait(5.0), "callback never fired"
-    for i in range(2, n_frames + 1):
-        os.write(master, _encoder_frame(i))
+    # Cross the old 256-frame default while the first callback is blocked.
+    n_frames = 320
+    try:
+        os.write(master, _encoder_frame(1))
+        assert entered.wait(5.0), "callback never fired"
+        for i in range(2, n_frames + 1):
+            os.write(master, _encoder_frame(i % 256))
 
-    # Callback is still parked here.
-    assert _wait_until(lambda: transport.stats.frames_received >= n_frames), (
-        "reader stalled behind a GIL-holding callback: frames_received="
-        f"{transport.stats.frames_received} of {n_frames}"
-    )
-    stats = transport.stats
-    assert stats.crc_errors == 0, "bytes were lost while the callback was parked"
-    assert stats.queue_dropped == 0, "40 frames must fit the 256-deep queue"
+        assert _wait_until(lambda: transport.stats.frames_received >= n_frames), (
+            "reader stalled behind a blocked callback: frames_received="
+            f"{transport.stats.frames_received} of {n_frames}"
+        )
+        stats = transport.stats
+        assert stats.crc_errors == 0, "bytes were lost while the callback was parked"
+        assert stats.queue_dropped == 0, "the burst must fit the default queue"
+    finally:
+        release.set()
 
-    release.set()
     assert _wait_until(lambda: len(seen) == n_frames)
-    assert seen == list(range(1, n_frames + 1)), "frames were reordered"
+    assert seen == [i % 256 for i in range(1, n_frames + 1)], "frames were reordered"
     assert transport.stats.callback_max_us > 0, (
         "callback_max_us must attribute the stall to the callback"
     )
