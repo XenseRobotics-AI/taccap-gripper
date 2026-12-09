@@ -5,8 +5,8 @@ part of this SDK.
 
 | Image | Role | Version | Protocol | Size | CRC32 |
 | --- | --- | --- | --- | --- | --- |
-| `tc-gu-01-master-1.3.1.bin` | leader (SN ends **`m`**) | **1.3.1** | V2.11 | 132,808 B | `0xedd8341c` |
-| `tc-gu-01-slave-1.3.1.bin` | follower (SN ends **`s`**) | **1.3.1** | V2.11 | 189,828 B | `0x8b05f9a3` |
+| `tc-gu-01-master-1.3.3.bin` | leader (SN ends **`m`**) | **1.3.3** | V2.12 | 132,228 B | `0x013d263c` |
+| `tc-gu-01-slave-1.3.3.bin` | follower (SN ends **`s`**) | **1.3.3** | V2.12 | 188,856 B | `0x6fd44057` |
 
 The follower's RobStride motor runs its own firmware; its images are listed
 under `motors` in the manifest (see [Motor firmware](#motor-firmware)):
@@ -19,9 +19,19 @@ Only the current release is kept here; older images are in git history.
 [`manifest.json`](manifest.json) carries the same data machine-readably —
 `ota_update.py` picks the file through it and verifies the image by CRC32.
 
-Leader and follower firmware are **versioned independently** (1.3.1 happens to be
+Leader and follower firmware are **versioned independently** (1.3.3 happens to be
 shared); different numbers on the two halves of a pair are normal. The SDK refuses to drive a follower
 below **1.2.5**.
+
+> **1.3.3** (tc-gu-01 `release/1.3.3` `c476cc4`, PR #39 / tag `v1.3.3`; SHA-256 leader `33c045eb…`,
+> follower `840d1ec9…`) fixes the 1125 Hz IMU sampling gaps: the ~9 ms gap after every stream start
+> (leader and follower), the ~10 ms gap when a motor enable / status command preempted the
+> follower's IMU SPI transfer, and a follower disable race in which a stale MIT frame re-enabled the
+> motor after the disable ACK (7/300 on 1.3.2.0, 0/300 on 1.3.3.0). Protocol V2.12 is unchanged since
+> 1.3.2 (which added IMU V3 raw counts, `0x19`). Built with `arm-none-eabi-gcc 13.3.1` (STM32CubeIDE
+> 1.19.0), reproducibly. Cold-boot accepted on leader 0116m + RS00 follower 9s (60 min at 1125 Hz,
+> about 4.07 M IMU samples per gripper, 0 lost; 100/100 stream starts); EL05 is not
+> hardware-verified on this release.
 
 > **1.3.1** (tc-gu-01 `v1.3.1`, `1d98d4b`; SHA-256 leader `c8f3afce…`, follower `bff0683c…`)
 > stores two fisheye calibrations, 640x480 and 1920x1080 (protocol V2.11), and delivers the
@@ -65,7 +75,7 @@ To verify an image file before flashing:
 
 ```bash
 python -c "from xense.taccap import crc32_iso_hdlc
-print(hex(crc32_iso_hdlc(open('firmware/tc-gu-01-master-1.3.1.bin','rb').read())))"
+print(hex(crc32_iso_hdlc(open('firmware/tc-gu-01-master-1.3.3.bin','rb').read())))"
 # -> 0x350393b5
 ```
 

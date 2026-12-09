@@ -1,30 +1,30 @@
 {
   "images": {
     "master": {
-      "file": "tc-gu-01-master-1.3.1.bin",
-      "version": "1.3.1",
-      "source_commit": "1d98d4b",
-      "size_bytes": 132808,
-      "crc32": "0xedd8341c",
+      "file": "tc-gu-01-master-1.3.3.bin",
+      "version": "1.3.3",
+      "source_commit": "c476cc4",
+      "size_bytes": 132228,
+      "crc32": "0x013d263c",
       "sn_suffix": "m",
-      "protocol": "V2.11",
+      "protocol": "V2.12",
       "build": "local",
-      "toolchain": "arm-none-eabi-gcc (15:13.2.rel1-2) 13.2.1 20231009",
-      "sha256": "c8f3afce72c925129b3821876155a7583c5f79d2dbb14b322c5ab7bc211badea",
-      "note": "Fisheye calibration in two fixed slots, 640x480 and 1920x1080 (protocol V2.11, same 0x2B ops as the follower). IMU above 100 Hz is exactly the requested rate on the MCU clock; high-rate records are staged (32 KiB) for LEADER_EXCHANGE 0x5E. IMU <= 100 Hz, the encoder stream, the 0x5E record format and the TIM2 timestamp base (since 1.2.7) are unchanged; encoder-max (0x2C) is preserved across the upgrade. Verified on two leaders (0095m / 0096m, 1.2.7 -> 1.3.1). Carries 1.2.7. AFTER FLASHING, unplug and replug the leader's USB cable."
+      "toolchain": "arm-none-eabi-gcc 13.3.1 20240614 (GNU Tools for STM32 13.3.rel1, STM32CubeIDE 1.19.0)",
+      "sha256": "33c045eb39ca134365d5b25354e1b01f21f066960e27f7b7865552977f1d4598",
+      "note": "Protocol V2.12 (unchanged since 1.3.2): IMU V3 raw counts (0x19) and saturating legacy IMU fields from 1.3.2. 1.3.3 adds a stream-start settle gate: at >100 Hz the first published sample is followed by a regular one, removing the ~9 ms gap after each stream start (8.7-9.5 ms before). Cold-boot accepted on leader 0116m (2026-12-04): 6 x 10 min 1125 Hz exchange, ~4.07 M IMU samples, 0 lost; 100/100 stream starts without a >2 ms gap. source_commit is the tc-gu-01 release/1.3.3 commit (PR #39); the v1.3.3 tag builds the same bytes. AFTER FLASHING, unplug and replug the leader's USB cable."
     },
     "slave": {
-      "file": "tc-gu-01-slave-1.3.1.bin",
-      "version": "1.3.1",
-      "source_commit": "1d98d4b",
-      "size_bytes": 189828,
-      "crc32": "0x8b05f9a3",
+      "file": "tc-gu-01-slave-1.3.3.bin",
+      "version": "1.3.3",
+      "source_commit": "c476cc4",
+      "size_bytes": 188856,
+      "crc32": "0x6fd44057",
       "sn_suffix": "s",
-      "protocol": "V2.11 + motion envelope",
+      "protocol": "V2.12 + motion envelope",
       "build": "local",
-      "toolchain": "arm-none-eabi-gcc (15:13.2.rel1-2) 13.2.1 20231009",
-      "sha256": "bff0683ca0bebf4ab0629a1762ade476daf8f9473021f4cdf803a1a61f607103",
-      "note": "Fisheye calibration in two fixed slots, 640x480 and 1920x1080 (protocol V2.11: op 0x03 routes by size and requires the principal point within +/-15% of the frame centre; new op 0x04 reads a slot, op 0x05 clears one; op 0x00-0x02 unchanged and address the 640x480 slot). Requested rates are delivered rates: motor status is fresh at motor_rate (RS00 report period 10 + 5 x EPScan ms is now mapped), and IMU above 100 Hz is exactly the requested rate on the MCU clock (surplus chip samples skipped, never duplicated). EL05 is not hardware-verified on this release. Carries 1.2.17. AFTER FLASHING, unplug the 24 V power cable for ~2 s and plug it back; the USB cable can stay in."
+      "toolchain": "arm-none-eabi-gcc 13.3.1 20240614 (GNU Tools for STM32 13.3.rel1, STM32CubeIDE 1.19.0)",
+      "sha256": "840d1ec961e4689aa4bbb55a8699f06c7d2633b0a5f5fe449d4a8d3576d2ca4f",
+      "note": "Protocol V2.12 (unchanged since 1.3.2). 1.3.3 fixes three follower defects: (1) the IMU SPI transfer can no longer be preempted by the command thread, which made motor enable/status commands discard ~10 ms of 1125 Hz IMU samples; (2) the stream-start settle gate removes the ~9 ms gap after each stream start; (3) disable now waits for the in-flight control output, so a stale MIT frame can no longer re-enable the motor after a disable ACK (A/B on 9s: 1.3.2.0 7/300, 1.3.3.0 0/300). Cold-boot accepted on RS00 follower 9s (2026-12-04): 6 x 10 min 1125 Hz exchange + six cameras + continuous motion, ~4.07 M IMU samples, 0 lost, 411 strokes; 100/100 stream starts. EL05 is not hardware-verified on this release. source_commit is the tc-gu-01 release/1.3.3 commit (PR #39); the v1.3.3 tag builds the same bytes. AFTER FLASHING, unplug the 24 V power cable for ~2 s and plug it back; the USB cable can stay in."
     }
   },
   "motors": {

@@ -7,6 +7,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-04
+
+**Bundled firmware: leader / follower 1.3.3** (was 1.3.1; protocol V2.12, unchanged
+since 1.3.2). No SDK API change. Together, this SDK and firmware 1.3.3 remove every
+cause of 1125 Hz IMU loss found on the bench: two host-side (below) and three
+firmware-side (see Firmware). After flashing, power-cycle the gripper (follower:
+24 V off for ~2 s; leader: replug USB).
+
+### Fixed
+
+- **IMU samples dropped at 1125 Hz although they arrived intact on the wire**
+  (#53, #54). Two host-side causes:
+  - The callback dispatch queue held 256 frames -- about 0.2 s at 1125 Hz IMU +
+    100 Hz motor (~1230 frames/s). A callback stall at stream start (189 ms
+    seen) overflowed it and the oldest IMU frames were dropped.
+    `dispatch_queue_frames` now defaults to 4096 (~3.5 s, under 1 MB); the
+    drop-oldest policy and the control lane are unchanged.
+  - In half-duplex mode a same-seq exchange retry released the link between
+    attempts, so another command (e.g. 0x30 / 0x50 from a controller start)
+    could slip in. The firmware caches only the last reply, so the retry was
+    then executed as a new request and the first reply's IMU samples were lost.
+    `RetryMode::SameSeq` now holds the link turn across retries, and the
+    follower exchange reply timeout is `max(15 ms, 4T)` (was `max(5 ms, 2T)`).
+- Protocol mirror: declare `GetImuV3` (0x19) from firmware 1.3.2.
+
+### Firmware (bundled 1.3.3, tc-gu-01 `release/1.3.3` / PR #39)
+
+- **~9 ms IMU gap after every stream start (leader and follower).** Switching the
+  sensor up from 100 Hz, the chip gives one isolated sample and then nothing for
+  the rest of the old 100 Hz period (8.7-9.5 ms). The firmware now publishes from
+  the first regularly spaced pair, so the stream is gap-free from its first sample.
+- **~10 ms IMU gap on motor enable / status commands (follower).** The command
+  thread's busy-waits preempted the IMU SPI transfer mid-way; the HAL wall-clock
+  timeout then fired and the FIFO was restarted. The transfer now runs above the
+  application threads (<= 0.13 ms each).
+- **Motor re-enabled after a disable ACK (follower).** A stale MIT frame already
+  in flight could be sent after the hardware disable, and an RS00 re-enables on an
+  MIT frame. Disable now waits for the in-flight control output. A/B on the same
+  follower, 300 disables each in random control-tick phase: 1.3.2.0 stayed enabled
+  7 times, 1.3.3.0 never.
+- Images: leader 132,228 B CRC32 `0x013d263c`, follower 188,856 B `0x6fd44057`
+  (SHA-256 in `firmware/manifest.json`). Built with arm-none-eabi-gcc 13.3.1,
+  reproducibly.
+
+### Verified
+
+- Bundled 1.3.3.0 images, cold boot (2026-12-04, leader 0116m + RS00 follower 9s,
+  this SDK): 6 x 10 min at 1125 Hz exchange, six cameras, continuous motion
+  (3.6 N·m grasp), every segment restarting the stream and the controller:
+  ~4.07 M IMU samples per gripper, 0 missing, 0 SDK queue drops, 0 exchange
+  timeouts, 0 firmware queue overflows; max interval 1.77 ms at stream start and
+  in steady state; 411 strokes all arrived.
+- 100 stream start/stop cycles per gripper, 0.02-5 s apart: 100/100 without a
+  >2 ms interval, sequence contiguous.
+- Earlier: 2 h run (leader 1.3.2.0 + a follower acceptance build with the SPI fix),
+  ~8.1 M IMU samples per gripper, 0 missing.
+
+### Known
+
+- Under heavy host load (parallel builds, packaging) the host can stop polling for
+  more than ~0.45 s; the follower's exchange queue (512 samples) then overflows and
+  reports it in `ExchangeStats.imu_dropped`. Tracked in tc-gu-01 #40.
+- 1.3.3 builds report 1.3.3.0. An unreleased follower acceptance image used on one
+  bench also reported 1.3.3.0; identify images by SHA-256.
+
 ## [0.5.1] - 2026-11-25
 
 Bundled firmware unchanged (leader / follower 1.3.1). Backward compatible:
