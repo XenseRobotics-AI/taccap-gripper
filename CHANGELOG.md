@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in follower MCU trajectory for force-position and streamed impedance.
+  The SDK probes the 0x5D capabilities without a motion target and reports
+  the selected controller backend.
+- Opt-in protected impedance for explicit host position and velocity pairs.
+  Its fixed speed expiry survives SameSeq retries, and the controller drains
+  queued and in-flight targets before disabling. Follower firmware must
+  advertise the protected path. A read-only status query exposes execution
+  and applied output.
+- Use the matching follower development firmware for the trajectory and
+  protected impedance backends.
+
 ## [0.5.2] - 2026-12-04
 
 **Bundled firmware: leader / follower 1.3.3** (was 1.3.1; protocol V2.12, unchanged

@@ -108,8 +108,10 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace xense::taccap {
 
@@ -172,6 +174,20 @@ struct ImpedanceConfig {
     float peak_torque_nm = MOTOR_PEAK_TORQUE_NM;
     unsigned status_timeout_ms = 350;      // stale stream -> zero command + Fault
     unsigned motor_stream_hz   = 100;
+    // MCU stream is opt-in. With an active exchange and bit1 acknowledged,
+    // each set_target()/set_gains() goes to the follower at once, and its
+    // 500 Hz control thread interpolates the targets on their arrival time and
+    // feeds the interpolated velocity forward (the host law sends v = 0, so a
+    // streamed target is chased by the spring alone, a frame late). Gains,
+    // feed-forward, the max_position_torque_nm error clamp (re-applied against
+    // each status sample and resent while it binds), the torque ceiling and
+    // all faults behave as before; TorqueCapped and Fault go out as host
+    // frames. Otherwise start() warns and runs the host law.
+    bool mcu_stream = false;
+    // Explicit host position/shaft-velocity samples with the follower's
+    // quantized MIT torque guard. Requires a capable, active exchange.
+    // max_position_torque_nm also bounds the total request on this route.
+    bool protected_pv = false;
 
     // Defaults tuned for the actuator the device actually has.
     //
@@ -200,6 +216,18 @@ struct ImpedanceConfig {
     static ImpedanceConfig for_spec(const protocol::MotorSpec& spec);
 };
 
+// SDK decisions accepted by the local exchange queue. Retries, keepalives,
+// and superseding enqueued targets are observable separately at the MCU.
+struct ImpedanceTargetSample {
+    uint64_t seq;
+    int64_t host_ns;
+    float requested_rad, limited_rad, feedback_rad;
+    uint32_t feedback_ms;
+    bool feedback_refresh;
+    float velocity_rad_s = 0.0f;
+    uint32_t valid_until_ms = 0;
+};
+
 struct ImpedanceSnapshot {
     bool               running        = false;
     ImpedanceState     state          = ImpedanceState::Idle;
@@ -210,6 +238,7 @@ struct ImpedanceSnapshot {
     bool               torque_capped  = false;
     uint64_t           torque_caps    = 0;
     float              device_limit_nm = 0.0f;     // persisted 0x700B boot value
+    ControlBackend     backend        = ControlBackend::Host;
     std::string        fault_reason;
 };
 
@@ -239,7 +268,8 @@ public:
     void fail(std::string reason);
 
     protocol::MotorImpedanceCtrl step(const MotorStatusSample& sample,
-                                      std::chrono::steady_clock::time_point now);
+                                      std::chrono::steady_clock::time_point now,
+                                      float reference_velocity_rad_s = 0.0f);
 
     ImpedanceState state() const noexcept { return state_; }
     float target_position() const noexcept { return target_; }
@@ -248,6 +278,9 @@ public:
     bool torque_capped() const noexcept { return torque_capped_; }
     uint64_t torque_caps() const noexcept { return torque_caps_; }
     const std::string& fault_reason() const noexcept { return fault_reason_; }
+    float kp() const noexcept { return kp_; }
+    float kd() const noexcept { return kd_; }
+    float feedforward() const noexcept { return ff_; }
 
 private:
     void guard_torque_(const MotorStatusSample& s,
@@ -289,18 +322,36 @@ public:
     // owns motor enable/disable. start() seeds the target with the current
     // position, so starting an already-enabled motor does not produce a jump.
     void start();
+    // Explicitly resume a timed-out MCU trajectory at the current position.
+    // Re-establishes motor mode/enable before the first target is submitted.
+    // protected_pv may recover a running instance after the device confirms
+    // its host watchdog has fired. Existing controller faults require stop().
+    void start_after_timeout();
     void stop();
     bool running() const noexcept { return running_.load(std::memory_order_acquire); }
 
     void set_target(float position);                      // normalized [0,1]
+    // A new paired source sample, valid from this call. Shaft speed is signed
+    // in motor coordinates, even when the opening direction is reversed.
+    void set_target(float position, float velocity_rad_s);
     void set_gains(float kp, float kd, float feedforward_torque = 0.0f);
     void reset();   // leave Fault after the caller has cleared the motor fault
 
     ImpedanceState state() const;
     ImpedanceSnapshot snapshot() const;
+    // Start a bounded diagnostic capture. Sequential sequence numbers expose
+    // overflow. Draining preserves the capture and its numbering.
+    void enable_target_trace(bool enable);
+    std::vector<ImpedanceTargetSample> drain_target_trace();
     const ImpedanceConfig& config() const noexcept { return cfg_; }
+    ControlBackend backend() const noexcept {
+        if (cfg_.protected_pv && running()) return ControlBackend::ProtectedPv;
+        return mcu_ ? ControlBackend::Mcu : ControlBackend::Host;
+    }
 
 private:
+    void start_(bool recover);
+    void stop_(bool disable_motor);
     void validate_config_() const;
     void start_motor_stream_();
     void stop_motor_stream_();
@@ -333,6 +384,25 @@ private:
     bool stream_ours_ = false;
     // See ForcePositionController::stopped_.
     bool stopped_ = false;
+    // ControlBackend::Mcu, and what the follower is executing from us.
+    std::atomic<bool> mcu_{false};
+    bool mcu_engaged_ = false;
+    protocol::MotorImpedanceCtrl mcu_last_{};
+    float source_velocity_rad_s_ = 0.0f;
+    uint32_t source_valid_until_ms_ = 0;
+    std::chrono::steady_clock::time_point source_expires_{}, device_clock_seen_{};
+    std::chrono::steady_clock::time_point last_source_call_{};
+    std::chrono::steady_clock::time_point started_at_{};
+    uint32_t device_status_ms_ = 0;
+    uint64_t protected_failures_ = 0;
+    // Caller holds mu_.
+    std::optional<protocol::MotorImpedanceCtrl> mcu_target_() const;
+    void send_mcu_(const std::optional<protocol::MotorImpedanceCtrl>& t, bool feedback_refresh = false);
+    void send_protected_();
+    void trace_submission_(const protocol::MotorImpedanceCtrl& t, bool feedback_refresh);
+    bool trace_targets_ = false;
+    uint64_t trace_seq_ = 0;
+    std::vector<ImpedanceTargetSample> target_trace_;
 };
 
 const char* to_string(ImpedanceState state) noexcept;

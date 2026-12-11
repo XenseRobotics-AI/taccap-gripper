@@ -17,9 +17,9 @@
 // telemetry exchange, so a controller stepping on every high-rate status
 // sample does not double the exchange count. A lost reply is retried with the same seq
 // (the firmware replays its cached reply, so no IMU sample is lost); a request
-// still unanswered after the retries keeps its target for the next exchange
-// unless a newer one superseded it; targets are absolute set-points, so
-// applying one twice is harmless.
+// still unanswered after the retries normally keeps its target for the next
+// exchange. Protected P+V commands use only the original absolute deadline
+// and leave the queue after their transport attempts, including on timeout.
 //
 // Replies are split back into the DATA frames a stream would have carried
 // (GetMotorStatus, GetImu/GetImuV2) and injected into the transport's normal
@@ -54,7 +54,8 @@ public:
     // zero delivers every one.
     FollowerExchange(bus::Transport& transport, std::chrono::microseconds period,
                      std::chrono::milliseconds timeout,
-                     std::chrono::microseconds motor_period = std::chrono::microseconds{0});
+                     std::chrono::microseconds motor_period = std::chrono::microseconds{0},
+                     bool protected_supported = false);
     ~FollowerExchange();
 
     FollowerExchange(const FollowerExchange&)            = delete;
@@ -62,7 +63,19 @@ public:
 
     // Latest target wins. Only the four Motor*Ctrl commands are accepted;
     // anything else throws IoError(EINVAL). After stop() it is ignored.
-    void submit(protocol::Cmd cmd, std::vector<uint8_t> payload);
+    // mcu_trajectory: carry the target with ExchangeFlag::McuTrajectory.
+    // Only Position/Impedance may carry it (EINVAL otherwise). The last such
+    // target is resent every kMcuKeepAlive while no newer target arrives, so
+    // the follower's 300 ms host watchdog sees a live host during a long hold;
+    // any target without the bit ends that.
+    void submit(protocol::Cmd cmd, std::vector<uint8_t> payload, bool mcu_trajectory = false);
+
+    bool submit_protected(const protocol::ProtectedImpedanceCtrl& target);
+    bool supports_protected_impedance() const noexcept { return protected_supported_; }
+
+    // The motor serializes new submits with disable. Retire pending targets,
+    // retries and keepalives before it sends the final disable on the same bus.
+    void finish_targets(std::optional<protocol::MotorImpedanceCtrl> zero);
 
     // Idempotent; joins the worker.
     void stop() noexcept;
@@ -73,19 +86,28 @@ private:
     struct Target {
         protocol::ExchangeTarget kind;
         std::vector<uint8_t>     payload;
+        uint8_t                  flags = 0;
     };
 
     void run_();
-    void handle_reply_(const bus::AckResponse& ack, bool carried_target);
+    void handle_reply_(const bus::AckResponse& ack, bool carried_target, uint8_t target_flags);
+    bool queue_target_(Target target);
 
     bus::Transport&                 t_;
     const std::chrono::microseconds period_;
     const std::chrono::milliseconds timeout_;
     const std::chrono::microseconds motor_period_;
 
+    const bool                      protected_supported_;
+
     mutable std::mutex       mu_;
     detail::MonotonicCondition cv_;   // monotonic even on old-sysroot toolchains
     std::optional<Target>    pending_;
+    std::optional<Target>    keepalive_;          // last MCU-trajectory target
+    std::chrono::steady_clock::time_point keepalive_sent_{};
+    std::condition_variable  targets_done_;
+    bool                     finishing_ = false;
+    bool                     target_in_flight_ = false;
     bool                     stop_ = false;
     ExchangeStats            stats_{};
     // Only the worker thread touches this (handle_reply_ runs on it).

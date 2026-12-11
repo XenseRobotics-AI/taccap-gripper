@@ -70,6 +70,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -215,6 +216,27 @@ struct ForcePositionConfig {
     // from the most-closed grip target; closing or jitter keeps it.
     float grip_overdrive_rad   = 0.05f;
     float grip_release_rad     = 0.02f;
+
+    // MCU trajectory is selected by the follower capability probe. Default off = the host
+    // control law above, unchanged. When on AND the follower is exchanging
+    // (FollowerGripper::start_exchange) AND it acknowledges bit1, the
+    // caller's targets go to the follower as (target, close_speed_radps,
+    // grasp_torque_nm) the moment they are set, and the follower's 500 Hz
+    // control thread generates the motion: a time-optimal move at the motor's
+    // identified acceleration limit braking onto the target without overshoot,
+    // streams interpolated on arrival time, the PD + feed-forward sum bounded
+    // to grasp_torque_nm (contact = holding at that budget), and the closed
+    // endpoint seated with the firmware's 0.25 N*m preload. Otherwise start()
+    // logs a warning and runs the host law. backend() says which one runs.
+    //
+    // Ignored in Mcu: brake_decel_radps2, accel_radps2, close_preload_nm (the
+    // firmware owns the profile). Explicit grip intent requires the host
+    // backend. Still in force: start()'s rating checks,
+    // status watchdog -> Fault -> zero command (which also leaves the MCU
+    // trajectory), stop(). snapshot().holding/arrived/state are still derived
+    // on the host from the status stream; commanded_torque_nm is the host
+    // law's prediction, not what the follower sent.
+    bool  mcu_trajectory       = false;
 };
 
 struct ForcePositionSnapshot {
@@ -234,6 +256,8 @@ struct ForcePositionSnapshot {
     // The last target was a grip and it is still armed: not released by an
     // opening target, and not given up on an empty jaw (see grip_overdrive_rad).
     bool                grip                = false;
+
+    ControlBackend      backend             = ControlBackend::Host;
     std::string         fault_reason;
 };
 
@@ -478,6 +502,9 @@ public:
     // Owns the follower motor-status/control path until stop(). The caller still
     // owns motor enable/disable. start() seeds a safe current-position hold.
     void start();
+    // Explicitly resume a timed-out MCU trajectory at the current position.
+    // Re-establishes motor mode/enable before the first target is submitted.
+    void start_after_timeout();
     void stop();
     bool running() const noexcept { return running_.load(std::memory_order_acquire); }
 
@@ -499,7 +526,11 @@ public:
     // Within this of the target the jaw counts as arrived (observation only).
     static float arrival_eps_rad() noexcept;
 
+    // Host, or Mcu when cfg.mcu_trajectory was honoured by start().
+    ControlBackend backend() const noexcept { return mcu_ ? ControlBackend::Mcu : ControlBackend::Host; }
+
 private:
+    void start_(bool recover);
     void validate_config_() const;
     void start_motor_stream_();
     void stop_motor_stream_();
@@ -560,6 +591,13 @@ private:
     // stop() has already run since the last start(): a second stop() (the
     // destructor after an explicit one) has nothing left to undo.
     bool stopped_ = false;
+    // ControlBackend::Mcu (decided by start()), and whether the follower is
+    // currently executing an MCU target from us (false after any host frame).
+    std::atomic<bool> mcu_{false};
+    bool mcu_engaged_ = false;
+    // Caller holds mu_. The MCU target for a command, if one should go out now.
+    std::optional<protocol::MotorPosCtrl> mcu_target_(float position, float grasp_torque_nm) const;
+    void send_mcu_(const std::optional<protocol::MotorPosCtrl>& t);
 };
 
 const char* to_string(ForcePositionState state) noexcept;

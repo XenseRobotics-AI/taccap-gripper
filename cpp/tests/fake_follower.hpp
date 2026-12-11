@@ -95,6 +95,16 @@ public:
         return last_submit_;
     }
     unsigned submit_count() const { return submits_.load(); }
+    void set_watchdog(bool enabled) {
+        std::lock_guard<std::mutex> lk(mu_);
+        monitor_.stop_reason = static_cast<uint8_t>(tp::MotorStopReason::HostTimeout);
+        monitor_.control_mode = static_cast<uint8_t>(tp::MotorMode::Velocity);
+        monitor_.status = enabled ? tp::MotorStatusBit::Enabled : 0;
+        monitor_.monitor_reserved = tp::MotorMonitorDiag::DriveModeValid |
+            (enabled ? tp::MotorMonitorDiag::McuEnabled | tp::MotorMonitorDiag::DriveMotor : 0);
+    }
+    unsigned targets_at_disable() const { return targets_at_disable_.load(); }
+    unsigned enable_count() const { return enables_.load(); }
     unsigned disable_count() const { return disables_.load(); }
     void set_imu_supported(bool on) { imu_supported_.store(on); }
     void set_imu_v2_supported(bool on) { imu_v2_supported_.store(on); imu_supported_.store(on); }
@@ -116,6 +126,7 @@ public:
     void set_exchange_supported(bool on) { exchange_supported_.store(on); }
     bool polled() const { return polled_.load(); }
     unsigned exchanges() const { return exchanges_.load(); }
+    unsigned capability_probes_while_polled() const { return capability_probes_while_polled_.load(); }
     unsigned telemetry_exchanges() const { return telemetry_exchanges_.load(); }
     unsigned exchange_targets() const { return exchange_targets_.load(); }
     // Hold each exchange reply this long, and count any host frame that
@@ -131,6 +142,33 @@ public:
     unsigned exchange_replays() const { return exchange_replays_.load(); }
     // Make the next exchange reply's target_result this ErrorCode byte.
     void reject_next_exchange_target(uint8_t err) { reject_next_.store(err); }
+    // V2.10 MCU trajectory (follower 1.2.19+). Off = firmware that ignores bit1.
+    void set_mcu_trajectory_supported(bool on) { mcu_supported_.store(on); }
+    void set_protected_impedance_supported(bool on) { protected_supported_.store(on); }
+    void set_exchange_status_timestamp_ms(uint32_t timestamp) {
+        std::lock_guard<std::mutex> lk(mu_);
+        fixed_status_ms_ = timestamp;
+    }
+    void set_command_driven_feedback(bool enabled) {
+        std::lock_guard<std::mutex> lk(mu_);
+        command_driven_feedback_ = enabled;
+        if (enabled) fixed_status_ms_ = 1000;
+    }
+    std::optional<tp::ProtectedImpedanceCtrl> last_protected_impedance() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return last_protected_;
+    }
+    unsigned mcu_targets() const { return mcu_targets_.load(); }          // targets carrying bit1
+    unsigned plain_exchange_targets() const { return plain_targets_.load(); }
+    std::optional<tp::MotorPosCtrl> last_mcu_position() const {
+        std::lock_guard<std::mutex> lk(mu_); return last_mcu_pos_;
+    }
+    std::optional<tp::MotorImpedanceCtrl> last_mcu_impedance() const {
+        std::lock_guard<std::mutex> lk(mu_); return last_mcu_imp_;
+    }
+    std::optional<tp::MotorImpedanceCtrl> last_plain_impedance() const {
+        std::lock_guard<std::mutex> lk(mu_); return last_plain_imp_;
+    }
     // Non-exchange frames seen while polled (heartbeats, queries, etc.).
     unsigned other_frames_while_polled() const { return other_while_polled_.load(); }
 
@@ -261,6 +299,30 @@ private:
     std::atomic<uint8_t> data_seq_{0xFF};
     uint8_t next_data_seq_() { return static_cast<uint8_t>(++data_seq_); }
 
+
+    uint32_t feedback_clock_ms_() const {
+        const auto elapsed = std::chrono::steady_clock::now() - clock_start_;
+        return fixed_status_ms_.value_or(1000u + static_cast<uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
+    }
+
+    std::vector<uint8_t> status_bytes_(const tp::MotorStatus& status, bool exchange) const {
+        if (!exchange && !protected_supported_.load()) return pod_bytes(&status, sizeof(status));
+        tp::MotorStatusExt sample{};
+        std::memcpy(&sample, &status, sizeof(status));
+        if (protected_supported_.load()) {
+            if (command_driven_feedback_) {
+                sample.monitor_reserved = monitor_.monitor_reserved;
+                sample.stop_reason = monitor_.stop_reason;
+                sample.control_mode = monitor_.control_mode;
+                sample.status = monitor_.status;
+            }
+            sample.monitor_version = tp::MOTOR_MONITOR_VERSION;
+            sample.monitor_flags = tp::MotorMonitorFlag::StatusValid;
+            sample.status_timestamp_ms = feedback_clock_ms_();
+        }
+        return pod_bytes(&sample, tp::MOTOR_STATUS_V2_SIZE);
+    }
 
     void run_() {
         auto next_status = std::chrono::steady_clock::now();
@@ -401,10 +463,45 @@ private:
                 pty_.send_response(f.seq, f.cmd, pod_bytes(&c, sizeof(c)));
                 return;
             }
-            case tp::Cmd::MotorDisable:
+            case tp::Cmd::GetMotorStatusExt: {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (command_driven_feedback_) {
+                    monitor_.actual_pos = status_.actual_pos;
+                    monitor_.actual_vel = status_.actual_vel;
+                    monitor_.actual_torque = status_.actual_torque;
+                }
+                monitor_.monitor_version = tp::MOTOR_MONITOR_VERSION;
+                monitor_.monitor_flags = tp::MotorMonitorFlag::StatusValid;
+                if (protected_supported_.load()) monitor_.status_timestamp_ms = feedback_clock_ms_();
+                pty_.send_response(f.seq, f.cmd, pod_bytes(&monitor_, sizeof(monitor_)));
+                return;
+            }
+            case tp::Cmd::MotorEnable: {
+                ++enables_;
+                std::lock_guard<std::mutex> lk(mu_);
+                monitor_.status |= tp::MotorStatusBit::Enabled;
+                monitor_.monitor_reserved = tp::MotorMonitorDiag::McuEnabled |
+                    tp::MotorMonitorDiag::DriveMotor | tp::MotorMonitorDiag::DriveModeValid;
+                ++monitor_.status_timestamp_ms;
+                if (command_driven_feedback_) ++*fixed_status_ms_;
+                pty_.send_response(f.seq, f.cmd, {});
+                return;
+            }
+            case tp::Cmd::MotorDisable: {
+                std::lock_guard<std::mutex> lk(mu_);
+                monitor_.monitor_reserved = tp::MotorMonitorDiag::DriveModeValid;
+                monitor_.status &= ~tp::MotorStatusBit::Enabled;
+                ++monitor_.status_timestamp_ms;
+                if (command_driven_feedback_) {
+                    ++*fixed_status_ms_;
+                    monitor_.stop_reason = static_cast<uint8_t>(tp::MotorStopReason::Disable);
+                    monitor_.control_mode = static_cast<uint8_t>(tp::MotorMode::Idle);
+                }
+                targets_at_disable_.store(exchange_targets_.load());
                 ++disables_;
                 pty_.send_response(f.seq, f.cmd, {});
                 return;
+            }
             case tp::Cmd::MotorSetStartupLimitTorque:
             case tp::Cmd::MotorGetCanId:
                 pty_.send_response(f.seq, f.cmd, {can_id_.load()});
@@ -462,13 +559,14 @@ private:
             }
             case tp::Cmd::GetMotorStatus: {
                 std::lock_guard<std::mutex> lk(mu_);
+                if (command_driven_feedback_ && !(monitor_.status & tp::MotorStatusBit::Enabled))
+                    ++*fixed_status_ms_;  // disabled 0x50 elicits a fresh Reset reply
                 auto reply = status_;
                 if (next_polled_status_word_) {
                     reply.status = *next_polled_status_word_;
                     next_polled_status_word_.reset();
                 }
-                pty_.send_response(f.seq, f.cmd,
-                                   pod_bytes(&reply, sizeof(reply)));
+                pty_.send_response(f.seq, f.cmd, status_bytes_(reply, false));
                 return;
             }
             case tp::Cmd::TimeSession: {
@@ -744,15 +842,47 @@ private:
         const bool telemetry = h.flags & tp::ExchangeFlag::Telemetry;
         if (telemetry) ++telemetry_exchanges_;
         uint8_t result = tp::EXCHANGE_TARGET_RESULT_NONE;
+        const bool mcu = mcu_supported_.load() && (h.flags & tp::ExchangeFlag::McuTrajectory);
+        const bool protected_req = (h.flags & tp::ExchangeFlag::ProtectedImpedance) != 0;
+        if (!h.target_kind && polled_.load() &&
+            (h.flags & (tp::ExchangeFlag::McuTrajectory | tp::ExchangeFlag::ProtectedImpedance)))
+            ++capability_probes_while_polled_;
+        const bool protected_ack = protected_req && protected_supported_.load() &&
+                                   !(h.flags & tp::ExchangeFlag::McuTrajectory);
         if (h.target_kind != 0) {
             ++exchange_targets_;
             result = reject_next_.exchange(0);
-            if (h.target_kind == static_cast<uint8_t>(tp::ExchangeTarget::Impedance) &&
-                f.payload.size() == sizeof(h) + sizeof(tp::MotorImpedanceCtrl) && result == 0) {
+            const bool imp = h.target_kind == static_cast<uint8_t>(tp::ExchangeTarget::Impedance) &&
+                             f.payload.size() == sizeof(h) + sizeof(tp::MotorImpedanceCtrl);
+            const bool pos = h.target_kind == static_cast<uint8_t>(tp::ExchangeTarget::Position) &&
+                             f.payload.size() == sizeof(h) + sizeof(tp::MotorPosCtrl);
+            if (protected_req) {
+                if ((!protected_ack || h.target_kind != static_cast<uint8_t>(tp::ExchangeTarget::Impedance) ||
+                     f.payload.size() != sizeof(h) + sizeof(tp::ProtectedImpedanceCtrl)) && !result)
+                    result = static_cast<uint8_t>(tp::ErrorCode::InvalidParam);
+            } else if (mcu) {
+                ++mcu_targets_;
+                if (!imp && !pos && result == 0) result = static_cast<uint8_t>(tp::ErrorCode::InvalidParam);
+            } else {
+                ++plain_targets_;
+            }
+            if (result == 0) {
                 std::lock_guard<std::mutex> lk(mu_);
-                tp::MotorImpedanceCtrl c{};
-                std::memcpy(&c, f.payload.data() + sizeof(h), sizeof(c));
-                last_submit_ = c;
+                if (protected_ack) {
+                    tp::ProtectedImpedanceCtrl c{};
+                    std::memcpy(&c, f.payload.data() + sizeof(h), sizeof(c));
+                    last_protected_ = c;
+                    last_submit_ = c.impedance;
+                } else if (imp) {
+                    tp::MotorImpedanceCtrl c{};
+                    std::memcpy(&c, f.payload.data() + sizeof(h), sizeof(c));
+                    last_submit_ = c;
+                    (mcu ? last_mcu_imp_ : last_plain_imp_) = c;
+                } else if (pos && mcu) {
+                    tp::MotorPosCtrl c{};
+                    std::memcpy(&c, f.payload.data() + sizeof(h), sizeof(c));
+                    last_mcu_pos_ = c;
+                }
             }
         }
         if (const int delay = exchange_delay_ms_.load()) {
@@ -768,13 +898,15 @@ private:
         tp::ExchangeResponseHeader r{};
         r.version = tp::EXCHANGE_VERSION;
         r.target_result = result;
+        if (protected_ack) r.flags |= tp::ExchangeRespFlag::ProtectedImpedance;
+        if (mcu) r.flags |= tp::ExchangeRespFlag::McuTrajectory;
         std::vector<uint8_t> out(sizeof(r));
         if (telemetry) {
             std::lock_guard<std::mutex> lk(mu_);
-            if (stream_config_.source_mask & tp::StreamSrc::MotorStatus) {
+            // freeze_stream() also starves the exchange of motor status.
+            if ((stream_config_.source_mask & tp::StreamSrc::MotorStatus) && !frozen_.load()) {
                 r.flags |= tp::ExchangeRespFlag::Motor;
-                auto s = pod_bytes(&status_, sizeof(status_));
-                s.resize(tp::MOTOR_STATUS_V2_SIZE, 0);
+                auto s = status_bytes_(status_, true);
                 out.insert(out.end(), s.begin(), s.end());
             }
             if (stream_config_.source_mask & tp::StreamSrc::ImuV2) {
@@ -808,12 +940,21 @@ private:
 
     std::atomic<bool> exchange_supported_{true}, polled_{false};
     std::atomic<unsigned> exchanges_{0}, telemetry_exchanges_{0}, exchange_targets_{0};
+    std::atomic<unsigned> capability_probes_while_polled_{0};
     std::atomic<unsigned> overlaps_{0}, drop_replies_{0}, other_while_polled_{0};
     std::atomic<unsigned> drop_after_build_{0}, exchange_replays_{0};
     std::optional<xense::taccap::bus::Frame> last_exchange_;
     std::optional<std::vector<uint8_t>>      last_exchange_reply_;
     std::atomic<int> exchange_delay_ms_{0};
     std::atomic<uint8_t> reject_next_{0};
+    std::atomic<bool> mcu_supported_{false}, protected_supported_{false};
+    const std::chrono::steady_clock::time_point clock_start_ = std::chrono::steady_clock::now();
+    std::optional<uint32_t> fixed_status_ms_;
+    bool command_driven_feedback_ = false;
+    std::optional<tp::ProtectedImpedanceCtrl> last_protected_;
+    std::atomic<unsigned> mcu_targets_{0}, plain_targets_{0};
+    std::optional<tp::MotorPosCtrl> last_mcu_pos_;
+    std::optional<tp::MotorImpedanceCtrl> last_mcu_imp_, last_plain_imp_;
     std::vector<xense::taccap::bus::Frame> deferred_;
 
     Pty& pty_;
@@ -839,7 +980,8 @@ private:
     tp::StreamConfig stream_config_{};
     std::atomic<bool> frozen_{false};
     std::atomic<unsigned> submits_{0};
-    std::atomic<unsigned> disables_{0};
+    tp::MotorStatusExt monitor_{};
+    std::atomic<unsigned> disables_{0}, enables_{0}, targets_at_disable_{0};
     std::atomic<bool> corrupt_fw_ver_writes_{false};
     uint8_t fw_ver_[4] = {0, 0, 0, 0};
     bool fw_ver_valid_ = false;

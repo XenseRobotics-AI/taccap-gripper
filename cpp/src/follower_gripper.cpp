@@ -397,6 +397,33 @@ void FollowerGripper::start_exchange(unsigned motor_hz, unsigned imu_hz,
         t_.send_cmd(protocol::Cmd::StopStream, {}, std::chrono::milliseconds(500));
     } catch (...) { /* expected when fw is already idle */ }
 
+    // Probe before StartStream so a delayed reply or a retry cannot fill
+    // the firmware's IMU queue before the exchange worker is running.
+    // Old firmware may answer unknown flags with an ordinary header.
+    const auto supports = [this](uint8_t request_flag, uint8_t response_flag) {
+        try {
+            const std::vector<uint8_t> probe{protocol::EXCHANGE_VERSION, request_flag,
+                static_cast<uint8_t>(protocol::ExchangeTarget::None), 0};
+            const auto reply = t_.send_cmd(protocol::Cmd::SlaveExchange, probe,
+                                         std::chrono::milliseconds(200));
+            protocol::ExchangeResponseHeader header{};
+            if (reply.is_nack || reply.data.size() != sizeof(header)) return false;
+            std::memcpy(&header, reply.data.data(), sizeof(header));
+            return header.version == protocol::EXCHANGE_VERSION &&
+                   header.flags == response_flag &&
+                   header.target_result == protocol::EXCHANGE_TARGET_RESULT_NONE &&
+                   header.imu_count == 0;
+        } catch (const std::exception& e) {
+            logger()->debug("FollowerGripper: exchange capability {} probe failed ({})",
+                            request_flag, e.what());
+            return false;
+        }
+    };
+    const bool mcu_trajectory = supports(protocol::ExchangeFlag::McuTrajectory,
+                               protocol::ExchangeRespFlag::McuTrajectory);
+    const bool protected_supported = supports(protocol::ExchangeFlag::ProtectedImpedance,
+                                              protocol::ExchangeRespFlag::ProtectedImpedance);
+
     protocol::StreamConfig sc{};
     sc.source_mask  = detail::stream_source_mask(imu_hz, 0, motor_hz);
     const auto logical_sources = sc.source_mask;
@@ -425,24 +452,29 @@ void FollowerGripper::start_exchange(unsigned motor_hz, unsigned imu_hz,
         15, std::chrono::duration_cast<std::chrono::milliseconds>(4 * period).count()));
     const auto motor_period = motor_hz ? std::chrono::microseconds(1'000'000 / motor_hz)
                                        : std::chrono::microseconds{0};
-    exchange_ = std::make_shared<detail::FollowerExchange>(t_, period, timeout, motor_period);
-    std::weak_ptr<detail::FollowerExchange> weak = exchange_;
-    motor_.set_target_router_([weak](protocol::Cmd cmd, std::vector<uint8_t> payload) {
-        if (auto ex = weak.lock()) ex->submit(cmd, std::move(payload));
-    });
+    auto exchange = std::make_shared<detail::FollowerExchange>(t_, period, timeout,
+                                                               motor_period, protected_supported);
+    motor_.set_exchange_(exchange);
+    mcu_trajectory_ = mcu_trajectory;
+    std::atomic_store(&exchange_, std::move(exchange));
     streaming_sources_ = logical_sources;
     streaming_ = true;
 }
 
+bool FollowerGripper::supports_protected_impedance() const noexcept {
+    const auto exchange = std::atomic_load(&exchange_);
+    return exchange && exchange->supports_protected_impedance();
+}
+
 ExchangeStats FollowerGripper::exchange_stats() const {
-    return exchange_ ? exchange_->stats() : ExchangeStats{};
+    const auto exchange = std::atomic_load(&exchange_);
+    return exchange ? exchange->stats() : ExchangeStats{};
 }
 
 void FollowerGripper::stop_exchange_() noexcept {
-    if (!exchange_) return;
-    motor_.set_target_router_({});
-    exchange_->stop();
-    exchange_.reset();
+    if (!std::atomic_exchange(&exchange_, std::shared_ptr<detail::FollowerExchange>{})) return;
+    motor_.set_exchange_({});
+    mcu_trajectory_ = false;
     t_.set_half_duplex(false);
 }
 
@@ -911,6 +943,11 @@ void FollowerGripper::set_position(float position, float kp, float kd,
     ensure_position_map_();
     motor_.submit_impedance(pos_map_.to_rad(position), kp, kd,
                             feedforward_torque_nm);
+}
+
+const char* to_string(ControlBackend b) noexcept {
+    if (b == ControlBackend::ProtectedPv) return "protected_pv";
+    return b == ControlBackend::Mcu ? "mcu" : "host";
 }
 
 }  // namespace xense::taccap

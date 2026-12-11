@@ -1182,8 +1182,15 @@ void ForcePositionController::stop_motor_stream_() {
     stream_ours_ = false;
 }
 
-void ForcePositionController::start() {
-    if (running()) return;
+void ForcePositionController::start() { start_(false); }
+
+void ForcePositionController::start_after_timeout() { start_(true); }
+
+void ForcePositionController::start_(bool recover) {
+    if (running()) {
+        if (recover) throw std::logic_error("stop the active controller before recovery");
+        return;
+    }
     validate_config_();
     map_ = g_.position_map();
     float stall_limit_nm = 0.0f;     // filled from the spec below, if readable
@@ -1396,6 +1403,8 @@ void ForcePositionController::start() {
                         e.what());
     }
 
+    if (recover && !(cfg_.mcu_trajectory && g_.supports_mcu_trajectory()))
+        throw std::logic_error("start_after_timeout requires the MCU trajectory exchange");
     const MotorStatusSample initial = g_.motor().read_status();
     const auto now = std::chrono::steady_clock::now();
     {
@@ -1442,14 +1451,47 @@ void ForcePositionController::start() {
         throw;
     }
 
-    stopped_ = false;
-    running_.store(true, std::memory_order_release);
-    thread_ = std::thread([this] { run_(); });
+    mcu_ = false;
+    mcu_engaged_ = false;
+    if (cfg_.mcu_trajectory) {
+        if (g_.supports_mcu_trajectory()) {
+            mcu_ = true;
+        } else {
+            logger()->warn("ForcePositionController: mcu_trajectory requested but {}; "
+                           "running the host control law",
+                           g_.is_exchanging() ? "the follower did not advertise the MCU trajectory capability"
+                                              : "the follower is not exchanging (start_exchange)");
+        }
+    }
+
+    bool recovered = false;
+    try {
+        if (mcu_) g_.motor().prepare_watchdog_start_(recover);
+        recovered = recover;
+        stopped_ = false;
+        running_.store(true, std::memory_order_release);
+        thread_ = std::thread([this] { run_(); });
+    } catch (...) {
+        running_.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_requested_ = true;
+            observation_.valid = false;
+        }
+        g_.motor().off(sub_);
+        sub_active_ = false;
+        stop_motor_stream_();
+        stopped_ = true;
+        // prepare_watchdog_start_ cleans up rejected enables itself. If the
+        // thread could not be created after recovery, relinquish the motor.
+        if (recovered) g_.motor().disable();
+        throw;
+    }
     cv_.notify_one();
     logger()->info(
-        "ForcePositionController started: speed={:.3f}rad/s grasp={:.3f}Nm "
+        "ForcePositionController started: backend={} speed={:.3f}rad/s grasp={:.3f}Nm "
         "hold_limit={:.3f}Nm motion_limit={:.3f}Nm device_limit={:.3f}Nm",
-        cfg_.close_speed_radps, cfg_.grasp_torque_nm, cfg_.hold_torque_limit_nm,
+        to_string(backend()), cfg_.close_speed_radps, cfg_.grasp_torque_nm, cfg_.hold_torque_limit_nm,
         cfg_.motion_torque_limit_nm, device_limit_nm_);
 }
 
@@ -1458,12 +1500,12 @@ void ForcePositionController::stop() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_requested_ = true;
+        running_.store(false, std::memory_order_release);
     }
     cv_.notify_all();
     if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id()) {
         thread_.join();
     }
-    running_.store(false, std::memory_order_release);
 
     MotorStatusSample last{};
     bool have = false;
@@ -1472,33 +1514,15 @@ void ForcePositionController::stop() {
         last = latest_;
         have = have_sample_;
     }
-    if (have) {
-        try { g_.motor().submit_impedance(last.actual_pos, 0.0f, 0.0f, 0.0f); }
-        catch (...) {}
-    }
-    // LEAVE THE MOTOR DISABLED, not merely commanded to zero.
-    //
-    // A zero-stiffness frame de-energizes nothing: the motor stays enabled and
-    // the firmware's host watchdog starts counting. At 300 ms with no target
-    // update it fires T1, which holds zero speed via the firmware's VELOCITY
-    // path -- and that switches the motor's run mode out from under whatever
-    // comes next. Measured: every controller shutdown produced stop_reason=6
-    // (HOST_TIMEOUT) within 500 ms, and a later session then commanded a motor
-    // whose run mode no longer matched what the MCU believed, so its frames
-    // were silently ignored while target_seq/applied_seq advanced normally and
-    // last_error stayed 0. The jaw simply did not move, and nothing in the
-    // stack said why.
-    //
-    // Disabling is also the honest end state: once this controller is stopped
-    // nothing is regulating the jaw, so holding it energized only invites the
-    // watchdog to make that decision for us.
-    // A closed gripper has no port to disable through -- and closing it
-    // already stopped the stream the motor was being driven by.
     if (g_.is_closed()) {
         logger()->debug("ForcePositionController: gripper already closed; "
                         "skipping motor disable on stop");
     } else {
-        try { g_.motor().disable(); }
+        try {
+            std::optional<protocol::MotorImpedanceCtrl> zero;
+            if (have) zero = protocol::MotorImpedanceCtrl{last.actual_pos, 0, 0, 0, 0};
+            g_.motor().stop_control_(zero);
+        }
         catch (const std::exception& e) {
             logger()->warn("ForcePositionController: motor disable on stop failed: {}", e.what());
         }
@@ -1600,6 +1624,9 @@ void ForcePositionController::set_target(float position, float grasp_torque_nm,
         throw std::logic_error("ForcePositionController::set_target called before start");
     }
     validate_target(cfg_, position, grasp_torque_nm);
+    if (grip && mcu_) {
+        throw std::invalid_argument("force-position grip intent requires the host backend");
+    }
     // The same bound start() puts on cfg.grasp_torque_nm. Without it a runtime
     // override was checked only against hold_torque_limit_nm (the RATED torque),
     // so a caller could hold a blocked jaw above the stall rating indefinitely.
@@ -1614,6 +1641,10 @@ void ForcePositionController::set_target(float position, float grasp_torque_nm,
               std::chrono::steady_clock::now(), grip});
     command_woke_ = true;
     cv_.notify_one();
+    // Mcu: on the wire NOW, on the caller's thread -- the follower stamps the
+    // arrival and interpolates a stream on those stamps, so batching on the
+    // status doorbell would hand it the very jitter it exists to remove.
+    send_mcu_(mcu_target_(position, grasp_torque_nm));
 }
 
 void ForcePositionController::release() {
@@ -1625,6 +1656,7 @@ void ForcePositionController::release() {
               std::chrono::steady_clock::now()});
     command_woke_ = true;
     cv_.notify_one();
+    send_mcu_(mcu_target_(1.0f, cfg_.grasp_torque_nm));
 }
 
 void ForcePositionController::hold_position() {
@@ -1636,6 +1668,29 @@ void ForcePositionController::hold_position() {
               std::chrono::steady_clock::now()});
     command_woke_ = true;
     cv_.notify_one();
+    send_mcu_(mcu_target_(map_.to_position(latest_.actual_pos), cfg_.grasp_torque_nm));
+}
+
+std::optional<protocol::MotorPosCtrl> ForcePositionController::mcu_target_(
+        float position, float grasp_torque_nm) const {
+    if (!mcu_ || !policy_) return std::nullopt;
+    const auto st = policy_->state();
+    if (st == ForcePositionState::Fault || st == ForcePositionState::Idle) return std::nullopt;
+    if (latest_time_ + std::chrono::milliseconds(cfg_.status_timeout_ms) <= std::chrono::steady_clock::now())
+        return std::nullopt;   // stale: run_() is about to fault and send zero
+    return protocol::MotorPosCtrl{map_.to_rad(std::clamp(position, 0.0f, 1.0f)),
+                                  cfg_.close_speed_radps, grasp_torque_nm};
+}
+
+// Called with mu_ held (it only hands bytes to the exchange thread).
+void ForcePositionController::send_mcu_(const std::optional<protocol::MotorPosCtrl>& t) {
+    if (!t) return;
+    try {
+        if (g_.motor().submit_mcu_trajectory_(*t)) mcu_engaged_ = true;
+        else if (policy_) policy_->fail("MCU trajectory: follower exchange stopped");
+    } catch (const std::exception& e) {
+        if (policy_) policy_->fail(std::string("submit failed: ") + e.what());
+    }
 }
 
 void ForcePositionController::reset() {
@@ -1681,6 +1736,7 @@ ForcePositionSnapshot ForcePositionController::snapshot() const {
         out.grip = policy_->grip();
         out.fault_reason = policy_->fault_reason();
     }
+    out.backend = backend();
     return out;
 }
 
@@ -1777,6 +1833,24 @@ void ForcePositionController::run_() {
 
             command = policy_->step(latest_, now);
             send = true;
+            if (mcu_) {
+                // The follower generates the motion; step() above still runs
+                // for the derived state and observations. Host frames go out
+                // only in Fault/Idle (zero torque), and they end the MCU
+                // trajectory on the follower, so it is re-engaged afterwards
+                // (start, reset()) with a hold of the current target.
+                const auto st = policy_->state();
+                if (st != ForcePositionState::Fault && st != ForcePositionState::Idle) {
+                    send = false;
+                    if (!mcu_engaged_) {
+                        const float budget = policy_->grasp_torque_nm() > 0.0f ? policy_->grasp_torque_nm()
+                                                                           : cfg_.grasp_torque_nm;
+                        send_mcu_(mcu_target_(policy_->target_position(), budget));
+                    }
+                } else {
+                    mcu_engaged_ = false;
+                }
+            }
         }
 
         if (!send) continue;

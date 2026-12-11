@@ -147,6 +147,8 @@ enum class Cmd : uint8_t {
     // Leader half-duplex exchange: reply carries the DATA frames the leader
     // held in StreamMode::Polled. See LeaderGripper::start_exchange().
     LeaderExchange           = 0x5E,
+    GetProtectedPvStatus     = 0x5F,
+    BrakeTrace                = 0x6D, // diagnostic builds only; 0x19 is IMU V3
     // Diagnostics, firmware 1.1.3+ / 1.1.4+. Present on leader and follower
     // alike: the counters live in the firmware's UART layer, not in a
     // gripper-role-specific subsystem.

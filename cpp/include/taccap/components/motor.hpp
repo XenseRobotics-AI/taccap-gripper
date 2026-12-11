@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace xense::taccap {
@@ -130,6 +131,7 @@ struct MotorStatusSample {
 };
 
 namespace detail {
+class FollowerExchange;
 // A status frame the follower decoded from a reply that is not a status frame.
 //
 // ROOT CAUSE (2026-10-10, diagnostic firmware on 0089s). A RobStride motor
@@ -280,6 +282,10 @@ public:
     void submit(const protocol::MotorVelCtrl& c);
     void submit(const protocol::MotorTorqueCtrl& c);
 
+    // Queue one protected source point. False for invalid inputs or unavailable
+    // negotiation; consult exchange_stats() to distinguish firmware ACK from enqueue.
+    bool submit_protected_impedance(float target_pos_rad, float kp, float kd, float ff_torque,
+                                    float ff_vel, float torque_budget_nm, uint32_t valid_until_ms);
     // Float-arg convenience forms mirroring set_*; used by the Python bindings.
     void submit_impedance(float target_pos_rad,
                           float kp_nm_per_rad,
@@ -535,12 +541,20 @@ private:
     SubId subscribe_status_(Callback cb, bool control);
     // While FollowerGripper runs the half-duplex exchange, submit() hands the
     // encoded target to it instead of writing a no-ACK frame. Empty = direct.
-    using TargetRouter = std::function<void(protocol::Cmd, std::vector<uint8_t>)>;
-    void set_target_router_(TargetRouter router);
+    // mcu_trajectory: send with the MCU trajectory flag (the router only exists while
+    // exchanging; controllers check supports_mcu_trajectory() first).
+    void set_exchange_(std::shared_ptr<detail::FollowerExchange> exchange);
+    void stop_control_(std::optional<protocol::MotorImpedanceCtrl> zero);
+    std::optional<MotorStatusSample> prepare_watchdog_start_(bool recover, bool protected_pv = false);
     void submit_(protocol::Cmd cmd, std::vector<uint8_t> payload);
+    // Controllers in ControlBackend::Mcu. False (nothing sent) when no exchange
+    // router is installed -- a bare 0x40/0x43 would NOT carry the bit.
+    bool submit_mcu_trajectory_(const protocol::MotorPosCtrl& c);
+    bool submit_mcu_trajectory_(const protocol::MotorImpedanceCtrl& c);
+    bool submit_routed_(protocol::Cmd cmd, std::vector<uint8_t> payload);
     bus::Transport& t_;
     std::mutex router_mu_;
-    std::shared_ptr<const TargetRouter> router_;
+    std::shared_ptr<detail::FollowerExchange> exchange_;
 };
 
 }  // namespace xense::taccap

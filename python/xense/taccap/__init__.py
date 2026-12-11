@@ -139,6 +139,7 @@ infer_fisheye_cal_size = _taccap_native.infer_fisheye_cal_size
 FirmwareVersion = _taccap_native.FirmwareVersion
 Calibration = _taccap_native.Calibration  # V2.0/V2.1 flash-persisted cal records
 GripperObservation = _taccap_native.GripperObservation  # controller latest obs
+ControlBackend = _taccap_native.ControlBackend
 ImpedanceState = _taccap_native.ImpedanceState  # supervised impedance FSM
 ImpedanceConfig = _taccap_native.ImpedanceConfig
 ImpedanceSnapshot = _taccap_native.ImpedanceSnapshot
@@ -318,6 +319,7 @@ __all__ = [
     "FirmwareVersion",
     "Calibration",
     "GripperObservation",
+    "ControlBackend",
     "ImpedanceState",
     "ImpedanceConfig",
     "ImpedanceSnapshot",

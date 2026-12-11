@@ -76,6 +76,13 @@ void bind_control(py::module_& m) {
     m.attr("MOTOR_MAX_APPROACH_SPEED_RADPS") = MOTOR_MAX_APPROACH_SPEED_RADPS;
     m.attr("MOTOR_ABSOLUTE_TORQUE_CEILING_NM") = MOTOR_ABSOLUTE_TORQUE_CEILING_NM;
 
+    py::enum_<ControlBackend>(m, "ControlBackend",
+        "Where a controller's motion is generated: Host (SDK, per status frame) or\n"
+        "Mcu (capable follower's control thread, over the exchange).")
+        .value("Host", ControlBackend::Host)
+        .value("Mcu",  ControlBackend::Mcu)
+        .value("ProtectedPv", ControlBackend::ProtectedPv);
+
     py::enum_<ImpedanceState>(m, "ImpedanceState",
         "Ordered by precedence: FAULT beats TORQUE_CAPPED beats TRACKING.\n\n"
         "There is no STALLED -- the stall guard was removed. A blocked jaw makes the "
@@ -125,7 +132,15 @@ void bind_control(py::module_& m) {
                        "zero torque.")
         .def_readwrite("motor_stream_hz",   &ImpedanceConfig::motor_stream_hz,
                        "Motor-status rate the controller requests, 1..100 Hz. One command\n"
-                       "is submitted per status frame, so this is also the control rate.");
+                       "is submitted per status frame, so this is also the control rate.")
+        .def_readwrite("mcu_stream",        &ImpedanceConfig::mcu_stream,
+                       "Default False. True: when the follower is exchanging and its firmware\n"
+                       "advertises the capability, each target goes out at once and the follower\n"
+                       "interpolates the stream and feeds its velocity forward. Gains, clamp,\n"
+                       "ceiling and faults unchanged. Otherwise start() warns. See backend.")
+        .def_readwrite("protected_pv", &ImpedanceConfig::protected_pv,
+                       "Require host position and signed motor-axis velocity with the firmware MIT torque guard. "
+                       "Requires an active capable exchange, mcu_stream=False, and max_position_torque_nm in [0.005,3.6].");
 
     impedance_config.def_static("for_spec", &ImpedanceConfig::for_spec, py::arg("spec"),
         "Defaults for the motor the device actually has installed (pass the result of\n"
@@ -166,6 +181,7 @@ void bind_control(py::module_& m) {
                       "How many times the backstop has engaged since start().")
         .def_readonly("device_limit_nm",     &ImpedanceSnapshot::device_limit_nm,
                       "The motor's own persisted torque limit (0x700B) read at start().")
+        .def_readonly("backend",             &ImpedanceSnapshot::backend)
         .def_readonly("fault_reason",        &ImpedanceSnapshot::fault_reason,
                       "Why the controller faulted; empty when it has not. The first cause is\n"
                       "kept, not the most recent.")
@@ -202,11 +218,33 @@ void bind_control(py::module_& m) {
             "Bind a controller to a gripper. The config is validated here, so a bad\n"
             "combination raises ValueError before anything moves. The gripper is kept\n"
             "alive for as long as the controller is.")
+        .def("enable_target_trace", &ImpedanceController::enable_target_trace, py::arg("enable"),
+             "Enable or disable bounded capture of actual MCU target submissions. Enabling clears the trace.")
+        .def("drain_target_trace", [](ImpedanceController& c) {
+            py::list rows;
+            for (const auto& r : c.drain_target_trace()) {
+                py::dict d;
+                d["seq"] = r.seq;
+                d["host_ns"] = r.host_ns;
+                d["requested_rad"] = r.requested_rad;
+                d["limited_rad"] = r.limited_rad;
+                d["feedback_rad"] = r.feedback_rad;
+                d["feedback_ms"] = r.feedback_ms;
+                d["feedback_refresh"] = r.feedback_refresh;
+                d["velocity_rad_s"] = r.velocity_rad_s;
+                d["valid_until_ms"] = r.valid_until_ms;
+                rows.append(d);
+            }
+            return rows;
+        }, "Return and clear captured SDK decisions with host monotonic timestamps, before transport coalescing.")
         .def("start", [](ImpedanceController& c) {
             py::gil_scoped_release g; c.start();
         }, "Start the status stream and the submit thread.\n\n"
            "The target is seeded at the jaw's current position, so starting against an\n"
            "already-enabled motor cannot step it.")
+        .def("start_after_timeout", [](ImpedanceController& c) {
+            py::gil_scoped_release g; c.start_after_timeout();
+        }, "Explicitly resume a timed-out MCU controller, seeding a hold at the current jaw position.")
         .def("stop", [](ImpedanceController& c) {
             py::gil_scoped_release g; c.stop();
         }, "Stop the thread, command zero torque, and DISABLE the motor.\n\n"
@@ -222,6 +260,13 @@ void bind_control(py::module_& m) {
            "Set the normalized target, 0 = closed, 1 = open.\n\n"
            "Non-blocking: it moves a setpoint the submit thread reads. Safe to stream\n"
            "every frame. Only valid while running.")
+        .def("set_target", [](ImpedanceController& c, float p, float v) {
+            py::gil_scoped_release g; c.set_target(p, v);
+        }, py::arg("position"), py::arg("velocity_rad_s"),
+           "Submit one freshly sampled normalized position (0 closed, 1 open) and signed motor-shaft "
+           "velocity (rad/s) from the same instant. Requires protected_pv. A zero velocity is valid. "
+           "Use the calibrated motor sign on reversed grippers. The MCU deadline is fixed to the "
+           "latest fresh motor status timestamp + 30 ms. Submit new zero-velocity points to hold an endpoint.")
         .def("set_gains", [](ImpedanceController& c, float kp, float kd, float ff) {
             py::gil_scoped_release g; c.set_gains(kp, kd, ff);
         }, py::arg("kp"), py::arg("kd"), py::arg("feedforward_torque") = 0.0f,
@@ -238,6 +283,8 @@ void bind_control(py::module_& m) {
         .def("snapshot", [](const ImpedanceController& c) {
             py::gil_scoped_release g; return c.snapshot();
         }, "One consistent view of state, observation and command, taken under one lock.")
+        .def_property_readonly("backend", &ImpedanceController::backend,
+                               "ControlBackend.Host, .Mcu or .ProtectedPv for the active control route.")
         .def_property_readonly("config", &ImpedanceController::config,
                                "The validated config in force. Gain changes made through\n"
                                "set_gains() are reflected here.")
@@ -314,6 +361,13 @@ void bind_control(py::module_& m) {
                        "set_target(..., grip=True) only. The grip ends once the target opens by\n"
                        "more than this from the most-closed grip target, rad; closing or jitter\n"
                        "keeps it. Default 0.02.")
+
+        .def_readwrite("mcu_trajectory",       &ForcePositionConfig::mcu_trajectory,
+                       "Default False. True: when the follower is exchanging and its firmware\n"
+                       "advertises the capability, targets go to the follower and its 500 Hz control\n"
+                       "thread generates the move (acceleration-limited, no overshoot, budget-\n"
+                       "bounded). If the capability is unavailable, start() uses the host backend.\n"
+                       "Explicit grip intent requires the host backend.")
         .def_readwrite("close_preload_nm",     &ForcePositionConfig::close_preload_nm,
                        "Feed-forward applied only while holding the CLOSED endpoint, N*m, to seat\n"
                        "the jaw against its mechanical stop and take up backlash. Measured: 0.15\n"
@@ -351,6 +405,7 @@ void bind_control(py::module_& m) {
         .def_readonly("motion_torque_limit_nm", &ForcePositionSnapshot::motion_torque_limit_nm)
         .def_readonly("device_limit_nm",       &ForcePositionSnapshot::device_limit_nm,
                       "The motor's own persisted torque limit (0x700B) read at start().")
+        .def_readonly("backend",               &ForcePositionSnapshot::backend)
         // Observed quantities, not control state -- derived each frame from command and error
         .def_readonly("holding",               &ForcePositionSnapshot::holding,
                       "Derived each frame from the command and the error, not a state: the jaw\n"
@@ -404,6 +459,9 @@ void bind_control(py::module_& m) {
            "which is a check worth making before the motor can move. Raises ValueError\n"
            "for a grasp above the continuous stall rating (or limits above the rated\n"
            "torque / torque range); warns for one above the envelope's effective cont.")
+        .def("start_after_timeout", [](ForcePositionController& c) {
+            py::gil_scoped_release g; c.start_after_timeout();
+        }, "Explicitly resume a timed-out MCU controller, seeding a hold at the current jaw position.")
         .def("stop", [](ForcePositionController& c) {
             py::gil_scoped_release g; c.stop();
         }, "Stop the thread, command zero torque, and DISABLE the motor.\n\n"
@@ -450,6 +508,8 @@ void bind_control(py::module_& m) {
                                "True between start() and stop().")
         .def_property_readonly("state", &ForcePositionController::state,
                                "Current ForcePositionState. Prefer snapshot() for more than one field.")
+        .def_property_readonly("backend", &ForcePositionController::backend,
+                               "ControlBackend.Host, or .Mcu when mcu_trajectory was honoured.")
         .def_property_readonly("config", [](const ForcePositionController& c) {
             return c.config();
         }, "The validated config in force.")

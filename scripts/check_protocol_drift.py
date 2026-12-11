@@ -74,6 +74,10 @@ STRUCT_MAP = {
     "motor_vel_ctrl_t": "MotorVelCtrl",
     "motor_torque_ctrl_t": "MotorTorqueCtrl",
     "motor_impedance_ctrl_t": "MotorImpedanceCtrl",
+    "motor_protected_pv_ctrl_t": "ProtectedImpedanceCtrl",
+    "protected_pv_status_t": "ProtectedPvStatus",
+    "protected_pv_feedback_t": "ProtectedPvFeedback",
+    "protected_pv_feedback_page_t": "ProtectedPvFeedbackPage",
     # NOTE the crossover: 0x50 and the DATA stream carry the *legacy* struct.
     "motor_status_legacy_t": "MotorStatus",
     "motor_status_t": "MotorStatusExt",
@@ -125,6 +129,13 @@ WIRE_SIZE_MACRO = {
 # firmware that lacks a listed macro fails the probe build, which is the point:
 # the SDK then speaks an op the firmware does not define.
 CONSTANT_MAP = [
+    ("EXCHANGE_FLAG_MCU_TRAJECTORY", "(unsigned)tp::ExchangeFlag::McuTrajectory"),
+    ("EXCHANGE_RESP_MCU_TRAJECTORY", "(unsigned)tp::ExchangeRespFlag::McuTrajectory"),
+    ("EXCHANGE_FLAG_PROTECTED_PV", "(unsigned)tp::ExchangeFlag::ProtectedImpedance"),
+    (
+        "EXCHANGE_RESP_PROTECTED_PV",
+        "(unsigned)tp::ExchangeRespFlag::ProtectedImpedance",
+    ),
     # 0x2B CameraFisheyeCal -- legacy (V2.0) ops and lengths.
     ("CAMERA_FISHEYE_CAL_OP_READ", "(unsigned)tp::CalOp::Read"),
     ("CAMERA_FISHEYE_CAL_OP_WRITE", "(unsigned)tp::CalOp::Write"),

@@ -31,6 +31,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include <taccap/bus/transport.hpp>
 #include <taccap/components/calibration.hpp>
 #include <taccap/components/diagnostics.hpp>
@@ -234,7 +236,20 @@ struct ExchangeStats {
     uint8_t  last_target_result = 0xFF;
     uint64_t motor_samples = 0, motor_skipped = 0, imu_samples = 0, imu_dropped = 0;
     uint64_t last_rtt_us = 0, max_rtt_us = 0;
+    // MCU trajectory: targets sent with the bit, keep-alive resends of
+    // the last such target, and replies to such a target without the echo.
+    uint64_t mcu_targets = 0, mcu_keepalives = 0, mcu_unacknowledged = 0;
+    // Source-only P+V requests, grouped by the final outcome of each exchange.
+    uint64_t protected_accepted = 0, protected_rejected = 0, protected_unacknowledged = 0;
 };
+
+// Where a controller's motion is generated. Host: the SDK computes an MIT frame
+// per status sample (all firmware). Mcu: the SDK sends the caller's targets and
+// the follower's 500 Hz control thread interpolates and tracks them (follower
+// capability, exchange mode). See ForcePositionConfig::mcu_trajectory and
+// ImpedanceConfig::mcu_stream.
+enum class ControlBackend : uint8_t { Host = 0, Mcu = 1, ProtectedPv = 2 };
+const char* to_string(ControlBackend b) noexcept;
 
 class FollowerGripper {
 public:
@@ -551,7 +566,12 @@ public:
     // nothing is left running.
     void start_exchange(unsigned motor_hz = 100, unsigned imu_hz = 0,
                         unsigned exchange_hz = 0);
-    bool is_exchanging() const noexcept { return exchange_ != nullptr; }
+    bool is_exchanging() const noexcept { return std::atomic_load(&exchange_) != nullptr; }
+    // True after a successful MCU trajectory capability probe for the
+    // current exchange session.
+    bool supports_mcu_trajectory() const noexcept { return is_exchanging() && mcu_trajectory_; }
+    // A NONE probe with no target confirmed the protected impedance capability.
+    bool supports_protected_impedance() const noexcept;
     ExchangeStats exchange_stats() const;
 
     const Config& config() const noexcept { return cfg_; }
@@ -593,6 +613,7 @@ private:
     bool                            streaming_ = false;
     uint16_t                        streaming_sources_ = 0;
     std::shared_ptr<detail::FollowerExchange> exchange_;
+    std::atomic<bool> mcu_trajectory_{false};
     void stop_exchange_() noexcept;
     GripperPosition                 pos_map_;             // raw<->position, cached
     bool                            pos_map_loaded_ = false;
