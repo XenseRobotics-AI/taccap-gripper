@@ -65,6 +65,7 @@ public:
     protocol::NativeImuTrace native_trace(uint32_t generation);
 
     // Explicit opt-in. A missing hardware backend never implies zero errors.
+    protocol::ImuPairTrace pair_trace(uint32_t generation);
     protocol::ImuCaptureTrace capture_trace(uint32_t generation);
 
     // Negotiate time format, then GetImu/GetImuV2. Timeout is per command

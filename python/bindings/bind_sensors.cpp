@@ -135,6 +135,36 @@ void bind_sensors(py::module_& m) {
                                "or not 8-bit 3-channel.");
 
     // ---- IMU ------------------------------------------------------------
+    using Pair = protocol::ImuPairTrace;
+    py::class_<Pair>(m, "ImuPairTrace")
+        .def_readonly("version", &Pair::version)
+        .def_readonly("first_error", &Pair::first_error)
+        .def_readonly("flags", &Pair::flags)
+        .def_readonly("generation", &Pair::generation)
+        .def_readonly("session", &Pair::session)
+        .def_readonly("waits", &Pair::waits)
+        .def_readonly("recovered", &Pair::recovered)
+        .def_readonly("early", &Pair::early)
+        .def_readonly("late", &Pair::late)
+        .def_readonly("after_count", &Pair::after_count)
+        .def_readonly("extra", &Pair::extra)
+        .def_readonly("missing", &Pair::missing)
+        .def_readonly("stalled", &Pair::stalled)
+        .def_readonly("gap_slots", &Pair::gap_slots)
+        .def_readonly("max_dt_us", &Pair::max_dt_us)
+        .def_readonly("prior_us", &Pair::prior_us)
+        .def_readonly("edge_us", &Pair::edge_us)
+        .def_readonly("next_us", &Pair::next_us)
+        .def_readonly("count_us", &Pair::count_us)
+        .def_readonly("records", &Pair::records)
+        .def_readonly("before", &Pair::before)
+        .def_readonly("after", &Pair::after)
+        .def_readonly("cursor", &Pair::cursor)
+        .def_readonly("ccr", &Pair::ccr)
+        .def_readonly("raw_edge", &Pair::raw_edge)
+        .def_readonly("count_span_us", &Pair::count_span_us)
+        .def_readonly("index", &Pair::index);
+
     using Capture = protocol::ImuCaptureTrace;
     py::class_<Capture>(m, "ImuCaptureTrace")
         .def_readonly("version", &Capture::version)
@@ -194,6 +224,9 @@ void bind_sensors(py::module_& m) {
         "Inertial unit: accelerometer, gyroscope, magnetometer and temperature.\n\n"
         "read_once() polls a single sample over the command channel; on_data()\n"
         "subscribes to the stream that start_streaming() drives.")
+        .def("pair_trace", &IMU::pair_trace, py::arg("generation"),
+             py::call_guard<py::gil_scoped_release>(),
+             "Read optional TIM1 pairing evidence for this generation. Raises if unsupported.")
         .def("capture_trace", &IMU::capture_trace, py::arg("generation"),
              py::call_guard<py::gil_scoped_release>(),
              "Read optional TIM1/DMA counters for this generation. Raises on unsupported firmware.")

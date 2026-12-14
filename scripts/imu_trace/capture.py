@@ -118,6 +118,12 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
         cap["slave_commit"] = config["slave_commit"]
     cap["require_tim1"] = config.get("require_tim1", False)
     require(type(cap["require_tim1"]) is bool, "require_tim1 must be a boolean")
+    cap["require_pair_trace"] = config.get("require_pair_trace", False)
+    require(
+        type(cap["require_pair_trace"]) is bool
+        and (not cap["require_pair_trace"] or cap["require_tim1"]),
+        "Pair trace requires TIM1",
+    )
     writers = {}
     started = set()
     cams = {}
@@ -206,6 +212,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                                     print(
                                         "TIM1", snapshot[r]["capture_trace"], flush=True
                                     )
+                                if r == "master" and cap["require_pair_trace"]:
+                                    snapshot[r]["pair_trace"] = fields(
+                                        g.imu.pair_trace(status.generation)
+                                    )
                                 cap[r]["during"].append(rec.probe_clock(g))
                                 require(
                                     not status.fault and not status.sealed,
@@ -238,6 +248,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                         info["capture_trace"] = fields(
                             g.imu.capture_trace(info["finish"]["generation"])
                         )
+                    if r == "master" and cap["require_pair_trace"]:
+                        info["pair_trace"] = fields(
+                            g.imu.pair_trace(info["finish"]["generation"])
+                        )
                     info["transport_after"] = fields(g.transport.stats)
                     info["post"] = rec.probe_clock(g, 16)
                 cap["slave"]["control_after"] = fields(
@@ -256,6 +270,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             cap[r]["failure_capture"] = fields(
                                 g.imu.capture_trace(cap[r]["start"]["generation"])
                             )
+                        if r == "master" and cap["require_pair_trace"]:
+                            cap[r]["failure_pair"] = fields(
+                                g.imu.pair_trace(cap[r]["start"]["generation"])
+                            )
                     except Exception as exc:
                         cap[r]["trace_error"] = str(exc)
                     try:
@@ -267,6 +285,12 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
         for r, w in writers.items():
             if w.error is not None:
                 cap[r]["callback_errors"].append(str(w.error))
+        for r in writers:
+            if r in cap and "finish" not in cap[r]:
+                try:
+                    cap[r]["partial"] = rec.inspect_partial(root / f"raw_{r}.csv", d)
+                except Exception as exc:
+                    cap[r]["partial_error"] = str(exc)
         (root / "capture.json").write_text(json.dumps(cap, indent=2, allow_nan=False))
     return cap
 

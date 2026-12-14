@@ -121,3 +121,9 @@ Linux 采集入口为 `scripts/imu_trace/capture.py`。先编译同目录下的 
 主爪 g.imu.capture_trace(generation) 读取可选的 0x1A/4。旧固件不支持时抛出 ProtocolError，不会返回全零。诊断与 58 字节 V3 样本、0x5E V1 和从爪 0x5D V2 独立。启用 require_tim1 时，启动后、定期和封口后均读取硬件快照。在 capture.json、传感器日志和 quality.json 保存统计，metadata.json 按设备记录构建号和已验证的 TIM1_CH1 时间来源。
 
 硬件模式核对代次、会话、封口状态、一次启动、零硬件错误、零模型替代时间戳，要求 paired 等于有效记录加预热数，另核对 FIFO、发布、接收和复读数量。边沿可能比已配对记录超前一小批。max_age_us 表示软件取走捕获值的延迟。DRDY 迟到、估计漏沿或时钟边界修正非零时，严格验证拒收。旧模式仍按原规则记录时钟告警。数据就绪时间不等于相机曝光时刻，绝对误差仍需外部测量。
+
+### 可选的主爪配对诊断
+
+新版 TIM1 主爪支持只读的 `imu.pair_trace(generation)`。0x1A/5 返回与原生批次同时冻结的 104 字节现场。默认采集保持兼容，旧固件不支持时显式查询会报错。配置 `require_tim1=true` 和 `require_pair_trace=true` 时，要求同一代次、会话和封口状态，waits 与 recovered 相等，first_error、各类配对错误与 gap_slots 全为零。短暂等待只推迟取数，不改写硬件时间戳。
+
+first_error 的值 1 至 6 依次表示间隔过短或逆序、过长、边沿晚于 COUNT、边沿多、边沿少、持续无数据。现场包含前后候选边沿、COUNT 时间、DMA 消费位置和 CCR。late 与时钟模型的 drdy_late 分开解释。失败后可调用 `imu_recording.inspect_partial(path, divisor=1)` 逐行读取原始 CSV，报告时序异常及估计空缺时隙，仅用于诊断，不会生成验收数据或恢复缺失样本。

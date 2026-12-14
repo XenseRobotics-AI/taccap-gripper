@@ -536,6 +536,23 @@ TEST(ExchangeV2, ContinuousLateRepliesCannotStarveStatusOrSeal) {
     }
 }
 
+TEST(NativeImuV3, PairTraceIsOptInAndBoundToCapture) {
+    Pty pty; FakeLeader fw(pty); fw.native.enabled = true; fw.native.v3 = true;
+    auto g = leader(pty);
+    auto start = g->start_native_imu_v3();
+    EXPECT_THROW(g->imu().pair_trace(start.generation), tx::ProtocolError);
+    fw.native.trace_enabled = true;
+    EXPECT_EQ(g->imu().pair_trace(start.generation).recovered, 2u);
+    EXPECT_THROW(g->imu().pair_trace(0), tx::ProtocolError);
+    EXPECT_THROW(g->imu().pair_trace(start.generation + 1), tx::ProtocolError);
+    auto done = g->finish_native_imu();
+    auto frozen = g->imu().pair_trace(start.generation);
+    EXPECT_EQ(frozen.session, done.session);
+    EXPECT_TRUE(frozen.flags & tp::NativeImuFlag::Sealed);
+    fw.native.bad_trace = true;
+    EXPECT_THROW(g->imu().pair_trace(start.generation), tx::ProtocolError);
+}
+
 TEST(NativeImuV3, HardwareCaptureIsOptInAndCannotSealOrReuseAnOldGeneration) {
     Pty pty; FakeLeader fw(pty); fw.native.enabled = true; fw.native.v3 = true;
     auto g = leader(pty);

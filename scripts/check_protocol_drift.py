@@ -65,6 +65,7 @@ STRUCT_MAP = {
     "imu_data_packet_t": "ImuData",
     "imu_data_v3_t": "ImuDataV3",
     "native_imu_status_t": "NativeImuStatus",
+    "imu_pair_trace_t": "ImuPairTrace",
     "imu_capture_trace_t": "ImuCaptureTrace",
     "native_imu_trace_t": "NativeImuTrace",
     "imu_config_t": "ImuConfig",
@@ -175,6 +176,17 @@ CONSTANT_MAP = [
         for field in (
             "version source flags generation session edges paired overcaptures dma_errors "
             "overruns time_errors pair_errors peak_pending max_age_us arms"
+        ).split()
+    ],
+    *[
+        (
+            f"offsetof(imu_pair_trace_t, {field})",
+            f"offsetof(tp::ImuPairTrace, {field})",
+        )
+        for field in (
+            "version first_error flags generation session waits recovered early late after_count "
+            "extra missing stalled gap_slots max_dt_us prior_us edge_us next_us count_us "
+            "records before after cursor ccr raw_edge count_span_us index"
         ).split()
     ],
     # 0x1A Native IMU v1. Include offsets to catch same-size field changes.

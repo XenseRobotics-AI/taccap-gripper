@@ -296,6 +296,48 @@ def test_master_capture_matches_sealed_fifo_and_per_device_build(tmp_path):
         hw[key] = saved
 
 
+def test_pair_evidence_and_partial_readback(tmp_path):
+    info = {"finish": {"session": SID, "generation": 4, "divisor": 1}}
+    with pytest.raises(ValueError, match="pair trace"):
+        rec._verify_pairing(info)
+    pairs = info["pair_trace"] = dict(
+        version=1,
+        session=SID,
+        generation=4,
+        flags=3,
+        first_error=0,
+        waits=2,
+        recovered=2,
+        gap_slots=0,
+        max_dt_us=905,
+        early=0,
+        late=0,
+        after_count=0,
+        extra=0,
+        missing=0,
+        stalled=0,
+    )
+    rec._verify_pairing(info)
+    for key in pairs:
+        pairs[key] += 1 if key != "max_dt_us" else 1000
+        with pytest.raises(ValueError, match="pair trace"):
+            rec._verify_pairing(info)
+        pairs[key] -= 1 if key != "max_dt_us" else 1000
+    path = tmp_path / "raw_master.csv"
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rec.HEADER)
+        writer.writeheader()
+        us = 0
+        for i, dt in enumerate((0, 882, 883, 4412, 5296, 2648, 883, 882)):
+            us += dt
+            writer.writerow({"seq": (65534 + i) % 65536, "mcu_us": us})
+    result = rec.inspect_partial(path)
+    assert result["diagnostic_only"] and result["rows"] == 8
+    assert not result["seq_errors"] and result["time_errors"] == 3
+    assert result["estimated_empty_slots"] == 11 and result["max_dt_us"] == 5296
+    assert not (tmp_path / "derived").exists()
+
+
 def test_clock_residual():
     groups = [probes(t) for t in (0, 500000, 1000000)]
     for sample in groups[1]:

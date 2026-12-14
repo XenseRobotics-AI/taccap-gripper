@@ -1194,6 +1194,19 @@ struct ImuCaptureTrace {
 };
 static_assert(sizeof(ImuCaptureTrace) == 56);
 
+// Optional 0x1A op 5. First rejected pair and cumulative retry counters.
+struct ImuPairTrace {
+    uint8_t version, first_error;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session;
+    uint32_t waits, recovered, early, late, after_count, extra, missing, stalled;
+    uint32_t gap_slots, max_dt_us;
+    uint64_t prior_us, edge_us, next_us, count_us;
+    uint16_t records, before, after, cursor, ccr, raw_edge, count_span_us, index;
+};
+static_assert(sizeof(ImuPairTrace) == 104);
+
 struct NativeImuStatus {
     uint8_t version, divisor;
     uint16_t flags;

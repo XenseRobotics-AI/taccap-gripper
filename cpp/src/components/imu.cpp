@@ -80,6 +80,23 @@ struct IMU::Capture {
     }
 };
 
+protocol::ImuPairTrace IMU::pair_trace(uint32_t generation) {
+    if (!generation) throw ProtocolError("Pair diagnostics require a generation");
+    std::vector<uint8_t> req(5);
+    req[0] = 5;
+    std::memcpy(req.data() + 1, &generation, sizeof(generation));
+    auto ack = t_.send_cmd(protocol::Cmd::NativeImuStatus, req, std::chrono::milliseconds(250));
+    protocol::ImuPairTrace t{};
+    if (ack.is_nack || ack.data.size() != sizeof(t))
+        throw ProtocolError("IMU pair trace unavailable or malformed");
+    std::memcpy(&t, ack.data.data(), sizeof(t));
+    if (t.version != 1 || t.generation != generation || (t.flags & ~7u) ||
+        t.first_error > 6 || t.recovered > t.waits || t.cursor >= 128 ||
+        ((t.flags & protocol::NativeImuFlag::Ready) && !t.session))
+        throw ProtocolError("Invalid IMU pairing diagnostics");
+    return t;
+}
+
 protocol::ImuCaptureTrace IMU::capture_trace(uint32_t generation) {
     if (!generation) throw ProtocolError("Capture diagnostics require an active or sealed generation");
     std::vector<uint8_t> req(5);

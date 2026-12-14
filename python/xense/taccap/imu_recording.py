@@ -260,6 +260,83 @@ def _verify_hardware(info):
     )
 
 
+def _verify_pairing(info):
+    pair, b = info.get("pair_trace"), info["finish"]
+    _check(
+        isinstance(pair, dict)
+        and pair.get("version") == 1
+        and pair.get("flags") == 3
+        and pair.get("generation") == b["generation"]
+        and pair.get("session") == b["session"]
+        and pair.get("waits") == pair.get("recovered")
+        and pair.get("waits", -1) >= 0
+        and 0 < pair.get("max_dt_us", 0) <= 1500000 * b["divisor"] // 1125
+        and all(
+            pair.get(k) == 0
+            for k in (
+                "first_error",
+                "early",
+                "late",
+                "after_count",
+                "extra",
+                "missing",
+                "stalled",
+                "gap_slots",
+            )
+        ),
+        "Invalid or missing TIM1 pair trace",
+    )
+
+
+def inspect_partial(path, divisor=1):
+    """Stream a failed raw CSV for diagnosis only. Never generate a valid export."""
+    _check(1 <= divisor <= 11, "Invalid divisor")
+    n = seq_errors = time_errors = too_short = 0
+    prior = seq = first = None
+    histogram = {}
+    gaps = []
+    maximum = 0
+    with Path(path).open(newline="") as stream:
+        reader = csv.DictReader(stream)
+        _check(reader.fieldnames == HEADER, "Unexpected IMU record header")
+        for row in reader:
+            us, current = int(row["mcu_us"]), int(row["seq"])
+            if not n:
+                first = us
+            else:
+                dt = us - prior
+                seq_errors += int(current != (seq + 1) % 65536)
+                maximum = max(maximum, dt)
+                if dt < 500000 * divisor // 1125 or dt > 1500000 * divisor // 1125:
+                    time_errors += 1
+                    too_short += int(dt < 500000 * divisor // 1125)
+                    if len(gaps) < 32:
+                        gaps.append(
+                            {"seq": current, "elapsed_us": us - first, "dt_us": dt}
+                        )
+                else:
+                    histogram[dt] = histogram.get(dt, 0) + 1
+            prior, seq = us, current
+            n += 1
+    count = sum(histogram.values())
+    period = sum(k * v for k, v in histogram.items()) / count if count else None
+    return {
+        "diagnostic_only": True,
+        "rows": n,
+        "seq_errors": seq_errors,
+        "time_errors": time_errors,
+        "too_short": too_short,
+        "max_dt_us": maximum,
+        "first_anomalies": gaps,
+        "measured_hz": (n - 1) * 1e6 / (prior - first)
+        if n > 1 and prior > first
+        else None,
+        "estimated_empty_slots": max(0, round((prior - first) / period) - (n - 1))
+        if period and not too_short
+        else None,
+    }
+
+
 def _verify_segment(cap, role):
     info = cap[role]
     a, b, d = info["start"], info["finish"], info["trace"]
@@ -317,8 +394,12 @@ def _verify_segment(cap, role):
         and d["queue_high_water"] <= d["queue_capacity"],
         "Missing IMU timing or queue evidence",
     )
-    if role == "master" and (cap.get("require_tim1") or "capture_trace" in info):
-        _verify_hardware(info)
+    if role == "master":
+        pairing = cap.get("require_pair_trace") or "pair_trace" in info
+        if cap.get("require_tim1") or "capture_trace" in info or pairing:
+            _verify_hardware(info)
+        if pairing:
+            _verify_pairing(info)
     if "exchange" in info:
         _check(
             not any(
@@ -616,6 +697,8 @@ def export_wrist(
             if role == "master" and "capture_trace" in info:
                 item["time_source"] = "TIM1_CH1"
                 q["capture_trace"] = info["capture_trace"]
+                if "pair_trace" in info:
+                    q["pair_trace"] = info["pair_trace"]
             quality[role] = q
             metadata["imu"][label] = item
         _check(
