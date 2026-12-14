@@ -82,6 +82,6 @@ print(d.overruns, d.max_start_late_us, d.max_interval_us, d.max_prepare_us)
 print(d.motor_omitted, d.motor_alerts)
 ```
 
-`telemetry_hz` 统计首末有效遥测应答之间的完成率。RTT 分位数取最近 1024 次有效遥测，最大值覆盖本次会话。直方图第 k 项统计携带 k 条 IMU 的应答。pending 表示剩余条数，主爪包含混合记录。从爪 V2 才报告队列峰值和 MCU 处理耗时，其他模式相应字段为 0。MCU 处理耗时不含串口传输。overruns 统计常规轮询跨过下一截止时刻的次数，电机控制超期另取从爪 `g.motor.control_stats().deadline_miss_count` 的起止差。
+`telemetry_hz` 统计首末有效遥测应答之间的完成率。RTT 分位数取最近 1024 次有效遥测，最大值覆盖本次会话。直方图第 k 项统计携带 k 条 IMU 的应答。主爪记录区共 504 字节，每条有 2 字节前缀。只含 IMU 时，原生 44 字节格式最多 10 条，旧 28 字节格式最多 16 条。附加编码器等记录时可用空间相应减少。pending 表示剩余条数，主爪包含混合记录。从爪 V2 才报告队列峰值和 MCU 处理耗时，其他模式相应字段为 0。MCU 处理耗时不含串口传输。overruns 统计常规轮询跨过下一截止时刻的次数，电机控制超期另取从爪 `g.motor.control_stats().deadline_miss_count` 的起止差。
 
 台架复验应分别记录空载、双摄并发和主机负载变化。保留每秒诊断、原始序号、MCU 时标和视频帧时标。对比不同协议时固定设备、采样档和摄像头设置。长测至少 90 分钟，要求 FIFO、交换、SDK 和文件各层计数一致，无缺号、重复、倒退、未覆盖帧或新增控制超期。超限停读的单独故障注入必须触发拒收。

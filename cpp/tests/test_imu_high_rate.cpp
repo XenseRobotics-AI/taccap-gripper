@@ -136,6 +136,40 @@ TEST(ImuHighRate, FollowerHighRateExchangeCapsMotorStatusAtMotorHz) {
     EXPECT_EQ(s1.motor_samples + s1.motor_skipped, s1.telemetry_exchanges);
 }
 
+TEST(ImuHighRate, LeaderHistogramIncludesFullLegacyAndV2Batches) {
+    using namespace std::chrono_literals;
+    tx::detail::ExchangeTiming timing;
+    std::mutex mu;
+    const auto start = tx::detail::ExchangeClock::now();
+    for (bool v2 : {true, false}) {
+        const auto size = v2 ? 44u : sizeof(tp::ImuData);
+        const auto limit = (512u - sizeof(tp::LeaderExchangeResponseHeader)) / (2 + size);
+        ASSERT_EQ(limit, v2 ? 10u : 16u);
+        std::vector<uint8_t> wire{1, tp::LeaderExchangeRespFlag::Polled,
+                                  static_cast<uint8_t>(limit), 0, 0, 0, 0, 0};
+        for (unsigned i = 0; i < limit; ++i) {
+            wire.push_back(static_cast<uint8_t>(v2 ? tp::Cmd::GetImuV2 : tp::Cmd::GetImu));
+            wire.push_back(static_cast<uint8_t>(size));
+            wire.resize(wire.size() + size);
+        }
+        tp::LeaderExchangeResponseHeader header{};
+        std::vector<tx::bus::Frame> frames;
+        ASSERT_TRUE(tx::detail::LeaderExchange::decode(wire, header, frames));
+        ASSERT_EQ(frames.size(), limit);
+        const auto tick = v2 ? start : start + 5ms;
+        {
+            std::lock_guard<std::mutex> guard(mu);
+            timing.record(tick, tick, tick + 1ms, 5ms, false, true, 1000,
+                          static_cast<unsigned>(frames.size()), 0);
+        }
+        auto d = timing.snapshot(mu);
+        ASSERT_GT(d.imu_per_reply.size(), limit);
+        EXPECT_EQ(d.imu_per_reply[limit], 1u);
+    }
+    const auto d = timing.snapshot(mu);
+    EXPECT_EQ(d.imu_per_reply[10] + d.imu_per_reply[16], d.completed);
+}
+
 TEST(ImuHighRate, LeaderBatchPreservesLegacyAndV2PayloadsAndCaptureTimes) {
     // Existing 0x5E records: three 44-byte IMUs with distinct capture times,
     // followed by one original 28-byte IMU. No record format extensions.
