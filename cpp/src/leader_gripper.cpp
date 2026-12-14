@@ -235,9 +235,17 @@ bool LeaderGripper::start_exchange(unsigned imu_hz, unsigned encoder_hz,
 }
 
 protocol::NativeImuStatus LeaderGripper::start_native_imu(unsigned divisor, unsigned encoder_hz) {
+    return start_native_imu_(divisor, encoder_hz, false);
+}
+
+protocol::NativeImuStatus LeaderGripper::start_native_imu_v3(unsigned divisor, unsigned encoder_hz) {
+    return start_native_imu_(divisor, encoder_hz, true);
+}
+
+protocol::NativeImuStatus LeaderGripper::start_native_imu_(unsigned divisor, unsigned encoder_hz, bool require_v3) {
     if (streaming_ || exchange_) throw IoError("Stop the active stream before native IMU", EBUSY);
     if (encoder_hz > 500) throw IoError("Invalid native IMU companion rate", EINVAL);
-    imu_.prepare_native_(divisor);
+    imu_.prepare_native_(divisor, require_v3);
     try {
         start_exchange_(1125, encoder_hz, 200, false, divisor);
         return imu_.await_native_(false, 1500);
@@ -316,6 +324,8 @@ bool LeaderGripper::start_exchange_(unsigned imu_hz, unsigned encoder_hz, unsign
     if (divisor) {
         if (!(sc.source_mask & protocol::StreamSrc::ImuV2))
             throw ProtocolError("Native IMU needs V2 timestamps");
+        if (imu_.native_v3_())
+            sc.source_mask = (sc.source_mask & ~protocol::StreamSrc::ImuV2) | protocol::StreamSrc::ImuV3;
         sc.imu_rate = uint16_t(protocol::NATIVE_IMU_FLAG | divisor);
     }
     try {

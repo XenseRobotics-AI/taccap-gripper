@@ -25,13 +25,13 @@ void bind_sensors(py::module_& m) {
            "comparable with time.monotonic(). The MCU timestamp counts from the\n"
            "MCU's own boot instead.")
         .def_readonly("mcu_timestamp_us", &ImuSample::mcu_timestamp_us,
-                      "64-bit capture time in microseconds. Native V2 boot epoch, or legacy observed epoch.")
+                      "64-bit capture time in microseconds. Native V2/V3 boot epoch, or legacy observed epoch.")
         .def_readonly("boot_session_id", &ImuSample::boot_session_id,
-                      "Nonzero V2 boot identity; zero on legacy firmware. Changes after a reboot.")
+                      "Nonzero V2/V3 boot identity; zero on legacy firmware. Changes after a reboot.")
         .def_readonly("timestamp_is_64bit", &ImuSample::timestamp_is_64bit,
-                      "True for native V2 timestamps, false for unfolded legacy timestamps.")
+                      "True for native V2/V3 timestamps, false for unfolded legacy timestamps.")
         .def_readonly("timestamp_valid", &ImuSample::timestamp_valid,
-                      "False for ambiguous legacy jumps or reordered V2 timestamps.")
+                      "False for ambiguous legacy jumps or reordered V2/V3 timestamps.")
         .def_readonly("timestamp_discontinuity", &ImuSample::timestamp_discontinuity,
                       "Reset time-dependent estimators when true; this is not a clock synchronization result.")
         .def_readonly("valid_flag",       &ImuSample::valid_flag,
@@ -54,6 +54,15 @@ void bind_sensors(py::module_& m) {
                 s.gyro_radps[0], s.gyro_radps[1], s.gyro_radps[2], s.temperature_c);
             return std::string(buf);
         });
+
+    py::class_<ImuSampleV3, ImuSample>(m, "ImuSampleV3",
+        "Full-scale counts in device axes. SI values use counts, not the clipped legacy prefix.")
+        .def_readonly("accel_raw", &ImuSampleV3::accel_raw)
+        .def_readonly("gyro_raw", &ImuSampleV3::gyro_raw)
+        .def_readonly("accel_fs", &ImuSampleV3::accel_fs, "Code 0..3 for +/-2/4/8/16 g.")
+        .def_readonly("gyro_fs", &ImuSampleV3::gyro_fs, "Code 0..3 for +/-250/500/1000/2000 dps.")
+        .def_readonly("saturation_mask", &ImuSampleV3::saturation_mask,
+                      "Raw endpoint warning bits 0..2 accel XYZ, 3..5 gyro XYZ.");
 
     py::class_<EncoderSample>(m, "EncoderSample",
         "One encoder reading, from Encoder.read_once() or the encoder stream. On\n"
@@ -127,6 +136,16 @@ void bind_sensors(py::module_& m) {
         "Inertial unit: accelerometer, gyroscope, magnetometer and temperature.\n\n"
         "read_once() polls a single sample over the command channel; on_data()\n"
         "subscribes to the stream that start_streaming() drives.")
+        .def("read_once_v3", [](IMU& self, unsigned timeout_ms) {
+            py::gil_scoped_release release;
+            return self.read_once_v3(std::chrono::milliseconds(timeout_ms));
+        }, py::arg("timeout_ms") = 100, "Read a V3 sample. Never synthesize counts from legacy data.")
+        .def("on_data_v3", [](IMU& self, py::function pycb) {
+            auto cb = make_gil_safe_callback(std::move(pycb));
+            return self.on_data_v3([cb](const ImuSampleV3& s) {
+                call_into_python("xense.taccap.IMU V3 callback", [&] { (*cb)(s); });
+            });
+        }, py::arg("callback"), "Subscribe to V3 samples only. Use off(id) to unsubscribe.")
         .def("read_once", [](IMU& self, unsigned timeout_ms) {
             py::gil_scoped_release gil;
             return self.read_once(std::chrono::milliseconds(timeout_ms));

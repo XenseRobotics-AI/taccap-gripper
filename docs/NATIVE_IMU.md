@@ -2,9 +2,22 @@
 
 本开发分支基于 SDK 0.5.2。需要配套固件支持 0x1A v1、V2 采样时标和轮询交换。请用分支源码重新构建 C++ 调用程序或 Python 扩展。原发行版和随包固件不包含本扩展。按协议探测能力，缺少支持会报错，不自动升级或退回定频。
 
+## 全量程与兼容性
+
+| 调用 | 当前开发固件 | 较旧固件 |
+| --- | --- | --- |
+| `start_native_imu_v3` + `imu.on_data_v3` | 两爪均要求原生 V3，从爪另需 0x5D 版本 2 | 能力不足时明确失败 |
+| `start_native_imu` + `imu.on_data` | 优先 V3，回调中的六轴物理量由原始计数换算 | 旧原生固件可用 V2，缺少原生接口时失败 |
+| `imu.read_once_v3` | 单次读取 0x19 | 仅支持该命令的设备可用，不能据此判断原生开流能力 |
+| `imu.read_once`、`start_streaming`、`start_exchange` | 保留既有单读、定频与 V1/V2 格式 | 保留既有协商逻辑 |
+
+两爪先确认 0x1A 状态和启动会话，再发 0x1A 子操作 2，代次为 0。两字节小端位图中的 0x0040 表示原生 V3，0x0020 表示 V2。兼容模式仅在明确支持 V2 或旧原生固件返回 InvalidParam 时选择 V2。超时、畸形响应、传感器读错或流中格式、量程变化均不得触发降级。
+
+V3 载荷为 58 字节。前 44 字节与 V2 相同，C++ 的 `raw` 字段仍是旧定点前缀。使用 `accel_mps2` 和 `gyro_radps` 读取物理量。额外字段 `accel_raw`、`gyro_raw` 已按设备轴排列。量程码 `accel_fs`、`gyro_fs` 为 0 至 3，分别对应 ±2/4/8/16 g 和 ±250/500/1000/2000 °/s。每轴计数乘满量程再除以 32768。加速度再乘 9.80665，角速度再乘 π/180。`saturation_mask` 低三位对应加速度 XYZ，接着三位对应角速度 XYZ。该标记提示原始计数到达端点，旧前缀触顶不影响 V3 值。
+
 ## 频率选择
 
-`start_streaming` 和 `start_exchange` 仍请求固定的输出频率。在高频模式下，固件可以从更密的 FIFO 记录中选样。要按硬件实际产出逐条交付，显式使用 `start_native_imu(divisor=5)`。加速度和角速度共用一条六轴记录，保留重力分量。固件调整硬件分频及低通滤波，稳定后每条有效记录均进入发布流程。
+`start_streaming` 和 `start_exchange` 仍请求固定的输出频率。在高频模式下，固件可以从更密的 FIFO 记录中选样。要按硬件实际产出逐条交付，验收时使用 `start_native_imu_v3(divisor=1)`。加速度和角速度共用一条六轴记录，保留重力分量。固件调整硬件分频及低通滤波，稳定后每条有效记录均进入发布流程。
 
 | 分频因子 | 名义频率 | 用途 |
 | --- | --- | --- |
@@ -25,9 +38,9 @@ import time
 
 def check_native_imu(g):
     samples = []
-    sub = g.imu.on_data(samples.append)
+    sub = g.imu.on_data_v3(samples.append)
     try:
-        started = g.start_native_imu(divisor=5)
+        started = g.start_native_imu_v3(divisor=1)
         try:
             time.sleep(5)
             done = g.finish_native_imu(timeout_ms=2000)
@@ -44,13 +57,14 @@ def check_native_imu(g):
         and len(samples) > 1
         and samples[0].mcu_timestamp_us == done.first_us
         and samples[-1].mcu_timestamp_us == done.last_us
+        and not any(s.saturation_mask for s in samples)
         and done.measured_hz >= 100
     ):
         raise RuntimeError("Incomplete or slow IMU interval")
     return samples, done
 ```
 
-C++ 两种夹爪类使用同名方法，用 `g.imu().on_data(...)` 订阅，`done.measured_hz()` 取实际速率。串行调用启停和查询，避免从接收回调调用阻塞接口。更换模式前先结束当前采集。`stop_streaming()` 用于放弃本段。
+C++ 两种夹爪类使用同名方法，用 `g.imu().on_data_v3(...)` 订阅，`done.measured_hz()` 取实际速率。串行调用启停和查询，避免从接收回调调用阻塞接口。更换模式前先结束当前采集。`stop_streaming()` 用于放弃本段。
 
 ## 完整性与数据落盘
 
@@ -64,7 +78,7 @@ C++ 两种夹爪类使用同名方法，用 `g.imu().on_data(...)` 订阅，`don
 
 原生模式仍使用硬件分频。主爪每秒默认轮询 200 次，从爪 500 次。普通定频请求保留选样语义。不要用 `start_exchange(imu_hz=1125)` 替代 `start_native_imu(divisor=1)` 来验收原始采样。
 
-从爪高频开流前，SDK 发一条不带目标、也不取遥测的 0x5D V2 请求。有效 V2 响应启用每包最多 6 条和队列反馈。只有显式拒绝版本的 InvalidParam 会启用旧版 3 条上限，采样率不变。异常握手、超时或不支持原生 0x1A 时明确失败。低频普通模式保留 V1。V2 版本独立于 IMU 数据格式，旧固件和开发镜像可能具有相同版本号。
+从爪高频开流前，SDK 发一条不带目标、也不取遥测的 0x5D V2 请求。有效 V2 响应启用每包最多 6 条和队列反馈。IMU V1/V2 流仅在显式拒绝版本的 InvalidParam 时启用旧版 3 条上限。IMU V3 流禁止回退到旧交换版本。异常握手、超时或不支持原生 0x1A 时明确失败。低频普通模式保留 V1。V2 版本独立于 IMU 数据格式，旧固件和开发镜像可能具有相同版本号。
 
 - 成功交换跨过下一周期时只安排一个当前请求，失败后等一个周期。半双工按等待先后交接，同序号重试继续独占原通信轮次。
 - 从爪 V2 在下一周期前发现积压时，可发起最多两次附加读取。自常规请求起超过 4 ms 不再发起补读，已在途应答仍等到结束或超时。补读也检查新控制目标。没有积压时不会凑满 6 条才发送。
@@ -82,6 +96,6 @@ print(d.overruns, d.max_start_late_us, d.max_interval_us, d.max_prepare_us)
 print(d.motor_omitted, d.motor_alerts)
 ```
 
-`telemetry_hz` 统计首末有效遥测应答之间的完成率。RTT 分位数取最近 1024 次有效遥测，最大值覆盖本次会话。直方图第 k 项统计携带 k 条 IMU 的应答。主爪记录区共 504 字节，每条有 2 字节前缀。只含 IMU 时，原生 44 字节格式最多 10 条，旧 28 字节格式最多 16 条。附加编码器等记录时可用空间相应减少。pending 表示剩余条数，主爪包含混合记录。从爪 V2 才报告队列峰值和 MCU 处理耗时，其他模式相应字段为 0。MCU 处理耗时不含串口传输。overruns 统计常规轮询跨过下一截止时刻的次数，电机控制超期另取从爪 `g.motor.control_stats().deadline_miss_count` 的起止差。
+`telemetry_hz` 统计首末有效遥测应答之间的完成率。RTT 分位数取最近 1024 次有效遥测，最大值覆盖本次会话。直方图第 k 项统计携带 k 条 IMU 的应答。主爪记录区共 504 字节，每条有 2 字节前缀。只含 IMU 时，V3 每条 58 字节，最多 8 条，V2 每条 44 字节，最多 10 条，旧 28 字节格式最多 16 条。附加编码器等记录时可用空间相应减少。pending 表示剩余条数，主爪包含混合记录。从爪 V2 才报告队列峰值和 MCU 处理耗时，其他模式相应字段为 0。MCU 处理耗时不含串口传输。overruns 统计常规轮询跨过下一截止时刻的次数，电机控制超期另取从爪 `g.motor.control_stats().deadline_miss_count` 的起止差。
 
 台架复验应分别记录空载、双摄并发和主机负载变化。保留每秒诊断、原始序号、MCU 时标和视频帧时标。对比不同协议时固定设备、采样档和摄像头设置。长测至少 90 分钟，要求 FIFO、交换、SDK 和文件各层计数一致，无缺号、重复、倒退、未覆盖帧或新增控制超期。超限停读的单独故障注入必须触发拒收。

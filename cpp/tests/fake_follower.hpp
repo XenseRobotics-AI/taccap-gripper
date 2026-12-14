@@ -499,6 +499,7 @@ private:
                 }
                 return;
             }
+            case tp::Cmd::GetImuV3: native.read_v3(pty_, f); return;
             case tp::Cmd::NativeImuStatus:
                 native.status(pty_, f);
                 return;
@@ -802,12 +803,14 @@ private:
                 s.resize(tp::MOTOR_STATUS_V2_SIZE, 0);
                 out.insert(out.end(), s.begin(), s.end());
             }
-            if (stream_config_.source_mask & tp::StreamSrc::ImuV2) {
-                r.imu_cmd = static_cast<uint8_t>(tp::Cmd::GetImuV2);
+            const bool v3 = stream_config_.source_mask & tp::StreamSrc::ImuV3;
+            if (v3 || (stream_config_.source_mask & tp::StreamSrc::ImuV2)) {
+                r.imu_cmd = static_cast<uint8_t>(v3 ? tp::Cmd::GetImuV3 : tp::Cmd::GetImuV2);
                 r.imu_count = native.sealed() ? 0 : static_cast<uint8_t>(exchange_imu_count_.load());
                 for (unsigned i = 0; i < r.imu_count; ++i) {
                     if (native.skip_seq.exchange(false)) ++imu_seq_;
                     auto imu = imu_v2_packet_();
+                    if (v3) imu = native.extended(imu.data());
                     out.insert(out.end(), imu.begin(), imu.end());
                 }
             } else if (stream_config_.source_mask & tp::StreamSrc::Imu) {

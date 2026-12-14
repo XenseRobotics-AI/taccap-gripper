@@ -57,6 +57,14 @@ struct ImuData {
     uint16_t seq;
 };
 
+struct ImuDataV3 {
+    ImuData legacy;
+    uint64_t timestamp_us;
+    uint64_t session;
+    int16_t accel_raw[3], gyro_raw[3];
+    uint8_t accel_fs, gyro_fs;
+};
+
 struct ImuConfig {
     uint16_t sample_rate;     // sensor internal sample rate (Hz); 0 = leave unchanged
     uint16_t odr;             // host output data rate (Hz, ≤ sample_rate); 0 = leave unchanged
@@ -1068,6 +1076,7 @@ struct Ws2812Effect {
 namespace StreamSrc {
     constexpr uint16_t Imu         = 0x0001;
     constexpr uint16_t ImuV2       = 0x0020;
+    constexpr uint16_t ImuV3       = 0x0040;
     constexpr uint16_t Encoder     = 0x0002;
     constexpr uint16_t Eskin1      = 0x0004;
     constexpr uint16_t Eskin2      = 0x0008;
@@ -1112,7 +1121,7 @@ struct LeaderExchangeResponseHeader {
 // length. Reply: ExchangeResponseHeader, ExchangeDiagnosticsWire (V2 only),
 // then MotorStatus V2 (59 B) when
 // ExchangeRespFlag::Motor is set, then imu_count IMU packets whose format is
-// imu_cmd (GetImu 28 B or GetImuV2 44 B), oldest first.
+// imu_cmd (GetImu 28 B, GetImuV2 44 B or GetImuV3 58 B on exchange V2), oldest first.
 namespace ExchangeFlag     { constexpr uint8_t Telemetry = 0x01, OmitMotor = 0x02; }
 namespace ExchangeRespFlag { constexpr uint8_t Motor = 0x01, Alert = 0x02; }
 enum class ExchangeTarget : uint8_t {
@@ -1135,7 +1144,7 @@ struct ExchangeResponseHeader {
     uint8_t version;       // EXCHANGE_VERSION
     uint8_t flags;         // ExchangeRespFlag
     uint8_t target_result; // ErrorCode of the carried target, 0xFF if none
-    uint8_t imu_cmd;       // 0, Cmd::GetImu or Cmd::GetImuV2
+    uint8_t imu_cmd;       // 0, Cmd::GetImu, Cmd::GetImuV2 or Cmd::GetImuV3
     uint8_t imu_count;
     uint8_t imu_dropped;   // firmware queue overflow since the previous take
     uint8_t reserved[2];
@@ -1338,6 +1347,7 @@ struct OtaStatus {
 // has slipped in and downstream parsing will desync.
 static_assert(sizeof(FirmwareVersion)    == 4);
 static_assert(sizeof(SnInfo)             == 17);
+static_assert(sizeof(ImuDataV3) == 58);
 static_assert(sizeof(ImuData)            == 28);  // IMU_PACKET_SIZE
 static_assert(sizeof(ExchangeRequestHeader)  == 4);
 static_assert(sizeof(ExchangeResponseHeader) == 8);

@@ -63,6 +63,7 @@ STRUCT_MAP = {
     "firmware_version_t": "FirmwareVersion",
     "sn_info_t": "SnInfo",
     "imu_data_packet_t": "ImuData",
+    "imu_data_v3_t": "ImuDataV3",
     "native_imu_status_t": "NativeImuStatus",
     "imu_config_t": "ImuConfig",
     "imu_mag_cal_t": "ImuMagCal",
@@ -141,6 +142,11 @@ CONSTANT_MAP = [
             f"offsetof(tp::ExchangeDiagnosticsWire, {field})",
         )
         for field in ("pending", "high_water", "prepare_us")
+    ],
+    ("STREAM_SRC_IMU_V3", "tp::StreamSrc::ImuV3"),
+    *[
+        (f"offsetof(imu_data_v3_t, {field})", f"offsetof(tp::ImuDataV3, {field})")
+        for field in ("accel_raw", "gyro_raw", "accel_fs", "gyro_fs")
     ],
     # 0x1A Native IMU v1. Include offsets to catch same-size field changes.
     ("IMU_NATIVE_FLAG", "tp::NATIVE_IMU_FLAG"),

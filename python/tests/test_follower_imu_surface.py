@@ -48,3 +48,13 @@ def test_exchange_diagnostics_are_available_on_both_roles():
         "motor_alerts",
     ):
         assert hasattr(t.ExchangeDiagnostics, field)
+
+
+def test_native_imu_v3_is_available_on_both_roles():
+    assert issubclass(t.ImuSampleV3, t.ImuSample)
+    for field in ("gyro_raw", "accel_raw", "gyro_fs", "accel_fs", "saturation_mask"):
+        assert hasattr(t.ImuSampleV3, field)
+    for gripper in (t.LeaderGripper, t.FollowerGripper):
+        assert hasattr(gripper, "start_native_imu_v3")
+    assert hasattr(t.IMU, "read_once_v3")
+    assert hasattr(t.IMU, "on_data_v3")

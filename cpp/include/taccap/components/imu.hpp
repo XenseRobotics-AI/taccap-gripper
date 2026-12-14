@@ -27,23 +27,30 @@ struct ImuSample {
     // since the MCU's `timestamp_us` is relative to its own boot.
     std::chrono::steady_clock::time_point host_time;
 
-    uint64_t mcu_timestamp_us;   // V2: exact capture time in the boot epoch.
-    uint64_t boot_session_id{};  // V2: nonzero, constant per boot. Legacy: 0.
-    bool timestamp_is_64bit{};   // True only for native V2, not legacy unfolding.
+    uint64_t mcu_timestamp_us;   // V2/V3: exact capture time in the boot epoch.
+    uint64_t boot_session_id{};  // V2/V3: nonzero, constant per boot. Legacy: 0.
+    bool timestamp_is_64bit{};   // True for V2/V3 device timestamps.
     bool timestamp_valid{true};  // False on ambiguous legacy discontinuities.
     bool timestamp_discontinuity{}; // New boot / ambiguous jump; reset estimators.
     uint16_t valid_flag;         // protocol::ImuValid::* bits
     uint16_t seq;                // MCU-side packet sequence
 
-    // Converted physical values.
+    // V3 SI values use full counts. Parentheses below describe V1/V2.
     std::array<float, 3> accel_mps2;   // m/s²    (raw mg → mg * 0.001 * 9.80665)
     std::array<float, 3> gyro_radps;   // rad/s   (raw 0.01 dps → * 0.01 * π/180)
     std::array<float, 3> mag_uT;       // µT      (raw 0.01 µT → * 0.01)
     float                temperature_c;// °C      (raw 0.01 °C → * 0.01)
 
-    // Original packed payload (28 bytes), kept for users who want to bypass
-    // the unit conversion or feed it back into a serializer.
+    // Legacy prefix only. Use the SI fields for full-scale V3 data.
     protocol::ImuData raw;
+};
+
+// Counts already use the device axes. Inherited raw is the legacy prefix
+// (including its clipped gyro). The SI fields use the full counts below.
+struct ImuSampleV3 : ImuSample {
+    std::array<int16_t, 3> accel_raw{}, gyro_raw{};
+    uint8_t accel_fs{}, gyro_fs{};
+    uint8_t saturation_mask{}; // Endpoints: bits 0..2 accel XYZ, 3..5 gyro XYZ
 };
 
 class IMU {
@@ -55,6 +62,7 @@ public:
 
     // Negotiate time format, then GetImu/GetImuV2. Timeout is per command
     // (plus transport retries). Throws on timeout / NACK / size mismatch.
+    ImuSampleV3 read_once_v3(std::chrono::milliseconds timeout = std::chrono::milliseconds{100});
     ImuSample read_once(std::chrono::milliseconds timeout = std::chrono::milliseconds{100});
     // Read-only capability negotiation except for assigning a first-boot RAM
     // nonce. Repeated calls preserve the existing nonce. No flash writes.
@@ -68,9 +76,11 @@ public:
         ImuSample decode(const std::uint8_t*, std::size_t,
                          std::chrono::steady_clock::time_point arrival = std::chrono::steady_clock::now());
     private:
+        friend class IMU;
+        void stamp(ImuSample&, std::chrono::steady_clock::time_point);
         bool seen_{};
         // Legacy cannot establish a new boot epoch after an ambiguous jump.
-        // Keep it invalid until a new tracker (subscription/instance) or V2.
+        // Keep it invalid until a new tracker (subscription/instance) or V2/V3.
         bool legacy_faulted_{};
         uint64_t last_time_{}, session_{};
         uint32_t raw_{};
@@ -81,6 +91,7 @@ public:
     // Subscribe to streaming DATA frames. The Transport keeps streaming
     // running independently — see LeaderGripper::start_streaming().
     SubId on_data(Callback cb);
+    SubId on_data_v3(std::function<void(const ImuSampleV3&)> cb);
     void  off(SubId id);
 
     // Keep the IMU stationary, sensor Z up. Caller must stop the controller
@@ -118,6 +129,7 @@ public:
 
     // Decode a wire-format ImuData payload into an ImuSample. Public so
     // tests (and curious users) can exercise the unit conversion.
+    static ImuSampleV3 decode_v3(const std::uint8_t* payload, std::size_t len);
     static ImuSample decode(const std::uint8_t* payload, std::size_t len);
 
 private:
@@ -126,13 +138,14 @@ private:
     struct Capture;
     std::shared_ptr<Capture> capture_;
     protocol::NativeImuStatus query_native_(bool seal, uint32_t generation);
-    void prepare_native_(unsigned divisor);
+    void prepare_native_(unsigned divisor, bool require_v3);
+    bool native_v3_() const;
     void cancel_native_();
     protocol::NativeImuStatus await_native_(bool seal, unsigned timeout_ms);
     bus::Transport& t_;
     std::mutex read_mutex_, subscriptions_mutex_;
     Timeline polling_time_;
-    std::unordered_map<SubId, SubId> subscriptions_;
+    std::unordered_map<SubId, std::array<SubId, 2>> subscriptions_;
 };
 
 }  // namespace xense::taccap

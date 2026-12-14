@@ -62,6 +62,10 @@ bool LeaderExchange::decode(const std::vector<uint8_t>& d,
         f.addr = protocol::Address::MCU;
         f.type = protocol::FrameType::DATA;
         f.cmd = static_cast<protocol::Cmd>(d[pos]);
+        if (f.cmd == protocol::Cmd::GetImuV3 && n != sizeof(protocol::ImuDataV3)) {
+            frames.clear();
+            return false;
+        }
         f.payload.assign(d.begin() + static_cast<std::ptrdiff_t>(pos + 2),
                          d.begin() + static_cast<std::ptrdiff_t>(pos + 2 + n));
         pos += 2 + n;
@@ -111,6 +115,7 @@ void LeaderExchange::run_() {
             f.receive_time = ack->receive_time;
             switch (f.cmd) {
                 case protocol::Cmd::GetImu:
+                case protocol::Cmd::GetImuV3:
                 case protocol::Cmd::GetImuV2:          ++add.imu_samples; break;
                 case protocol::Cmd::GetEncoder:        ++add.encoder_samples; break;
                 case protocol::Cmd::KeyStatus:         ++add.key_events; break;

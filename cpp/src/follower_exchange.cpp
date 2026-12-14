@@ -33,6 +33,7 @@ std::optional<protocol::ExchangeTarget> target_kind(protocol::Cmd cmd) {
 
 std::size_t imu_size(uint8_t cmd) {
     if (cmd == static_cast<uint8_t>(protocol::Cmd::GetImu))   return sizeof(protocol::ImuData);
+    if (cmd == static_cast<uint8_t>(protocol::Cmd::GetImuV3)) return sizeof(protocol::ImuDataV3);
     if (cmd == static_cast<uint8_t>(protocol::Cmd::GetImuV2)) return sizeof(protocol::ImuData) + 16;
     return 0;
 }
@@ -205,6 +206,7 @@ FollowerExchange::Reply FollowerExchange::handle_reply_(const bus::AckResponse& 
     const std::size_t motor = (ok && (h.flags & protocol::ExchangeRespFlag::Motor))
                                   ? protocol::MOTOR_STATUS_V2_SIZE : 0;
     const std::size_t imu = ok ? imu_size(h.imu_cmd) : 0;
+    if (ok && !v2 && h.imu_cmd == static_cast<uint8_t>(protocol::Cmd::GetImuV3)) ok = false;
     if (ok && h.imu_count && !imu) ok = false;
     if (ok && d.size() != pos + motor + std::size_t(h.imu_count) * imu) ok = false;
 

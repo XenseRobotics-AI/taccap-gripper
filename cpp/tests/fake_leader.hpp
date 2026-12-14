@@ -111,7 +111,10 @@ private:
             std::memcpy(payload+28, &stamp, 8);
             std::memcpy(payload+36, &session, 8);
             native.observe(imu.seq, stamp, session);
-            emit_(tp::Cmd::GetImuV2, payload, sizeof(payload));
+            if (source_mask_.load() & tp::StreamSrc::ImuV3) {
+                auto full = native.extended(payload);
+                emit_(tp::Cmd::GetImuV3, full.data(), full.size());
+            } else emit_(tp::Cmd::GetImuV2, payload, sizeof(payload));
         } else {
             emit_(tp::Cmd::GetImu, &imu, sizeof(imu));
         }
@@ -171,6 +174,7 @@ private:
                 pty_.send_response(f.seq, f.cmd, data);
                 return;
             }
+            case tp::Cmd::GetImuV3: native.read_v3(pty_, f); return;
             case tp::Cmd::NativeImuStatus:
                 native.status(pty_, f);
                 return;

@@ -13,7 +13,25 @@ struct FakeNativeImu {
     std::atomic<bool> enabled{false}, fault{false}, wrong_generation{false};
     std::atomic<bool> lose_tail{false}, skip_seq{false}, wrong_mode{false};
     std::atomic<bool> change_session{false};
+    std::atomic<bool> v3{false}, bad_caps{false}, bad_fs{false}, change_fs{false};
     tp::NativeImuStatus s{};
+
+    std::vector<uint8_t> extended(const uint8_t* prefix) const {
+        std::vector<uint8_t> data(prefix, prefix + 44);
+        // Legacy gyro Z saturates at 327.67 dps. V3 is +1000 dps.
+        data[16] = 255; data[17] = 127;
+        data.insert(data.end(), {0,0, 0,0, 0,16, 0,224, 0,0, 0,64, 2,3});
+        if (change_fs) data.back() = 2;
+        if (bad_fs) data.back() = 4;
+        return data;
+    }
+
+    void read_v3(Pty& pty, const tb::Frame& f) {
+        if (!v3) { pty.send_nack(f.seq, tp::ErrorCode::InvalidCmd); return; }
+        uint8_t prefix[44]{};
+        prefix[4] = 3; prefix[36] = 42;
+        pty.send_response(f.seq, f.cmd, extended(prefix));
+    }
 
     void start(uint16_t rate) {
         auto generation = s.generation + 1;
@@ -44,6 +62,12 @@ struct FakeNativeImu {
         if (f.payload.size() != 5) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
         uint32_t generation;
         std::memcpy(&generation, f.payload.data()+1, 4);
+        if (f.payload[0] == 2) {
+            if (!v3) pty.send_nack(f.seq, tp::ErrorCode::InvalidParam);
+            else if (bad_caps) pty.send_response(f.seq, f.cmd, {0x60});
+            else pty.send_response(f.seq, f.cmd, {0x60, 0});
+            return;
+        }
         if (f.payload[0] == 1) {
             if (!generation || generation != s.generation) {
                 pty.send_nack(f.seq, tp::ErrorCode::InvalidParam);

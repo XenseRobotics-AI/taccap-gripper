@@ -535,3 +535,90 @@ TEST(ExchangeV2, ContinuousLateRepliesCannotStarveStatusOrSeal) {
         EXPECT_EQ(fw.overlaps(), 0u);
     }
 }
+
+TEST(NativeImuV3, LeaderPrefersCountsAndPreservesGenericCallbacks) {
+    Pty pty; FakeLeader fw(pty); fw.native.enabled = true; fw.native.v3 = true;
+    std::atomic<unsigned> rows{0}, full{0};
+    auto g = leader(pty);
+    EXPECT_EQ(g->imu().read_once_v3().gyro_raw[0], -8192);
+    auto a = g->imu().on_data([&](const tx::ImuSample& s) {
+        if (s.gyro_radps[2] > 17.f && s.raw.gyro_z == 32767) ++rows;
+    });
+    auto b = g->imu().on_data_v3([&](const tx::ImuSampleV3& s) {
+        if (s.gyro_fs == 3 && s.gyro_raw[2] == 16384 && !s.saturation_mask) ++full;
+    });
+    g->start_native_imu();
+    EXPECT_EQ(fw.stream_source_mask(), tp::StreamSrc::ImuV3 | tp::StreamSrc::Encoder);
+    auto done = g->finish_native_imu();
+    EXPECT_GT(done.published, 0u);
+    EXPECT_EQ(done.published, full.load());
+    EXPECT_EQ(done.published, rows.load());
+    g->imu().off(a); g->imu().off(b);
+    g->start_native_imu_v3();
+    EXPECT_GT(g->finish_native_imu().published, 0u);
+    EXPECT_EQ(done.published, full.load());
+    EXPECT_EQ(done.published, rows.load());
+}
+
+TEST(NativeImuV3, FollowerRequiresExchangeV2AndDrainsSixFullRecords) {
+    Pty pty; FakeFollower fw(pty); fw.native.enabled = true; fw.native.v3 = true;
+    fw.set_imu_v2_supported(true); fw.set_exchange_imu_count(6);
+    std::atomic<unsigned> rows{0};
+    auto g = open_follower(pty);
+    EXPECT_THROW(g->start_native_imu_v3(), tx::ProtocolError);
+    fw.exchange_v2 = true;
+    g->imu().on_data_v3([&](const tx::ImuSampleV3& s) {
+        if (s.accel_raw[2] == 4096 && s.gyro_raw[0] == -8192 && s.timestamp_valid) ++rows;
+    });
+    g->start_native_imu_v3();
+    EXPECT_TRUE(fw.stream_config().source_mask & tp::StreamSrc::ImuV3);
+    auto done = g->finish_native_imu();
+    EXPECT_GE(rows.load(), 6u);
+    EXPECT_EQ(done.published, rows.load());
+}
+
+TEST(NativeImuV3, StrictRefusesOldNativeAndAutoFailsClosedOnCorruption) {
+    Pty pty; FakeLeader fw(pty); fw.native.enabled = true;
+    auto g = leader(pty);
+    EXPECT_THROW(g->start_native_imu_v3(), tx::ProtocolError);
+    fw.native.v3 = true; fw.native.bad_caps = true;
+    EXPECT_THROW(g->start_native_imu(), tx::ProtocolError);
+    fw.native.bad_caps = false; fw.native.bad_fs = true;
+    EXPECT_THROW(g->start_native_imu(), tx::ProtocolError);
+    EXPECT_FALSE(g->is_exchanging());
+}
+
+TEST(NativeImuV3, ScaleChangeWithinIntervalRejectsSeal) {
+    Pty pty; FakeFollower fw(pty); fw.native.enabled = true; fw.native.v3 = true;
+    fw.set_imu_v2_supported(true); fw.exchange_v2 = true;
+    std::atomic<bool> changed{false};
+    auto g = open_follower(pty);
+    g->imu().on_data_v3([&](const tx::ImuSampleV3& s) { changed = s.gyro_fs == 2; });
+    g->start_native_imu();
+    fw.native.change_fs = true;
+    ASSERT_TRUE(wait_for([&] { return changed.load(); }, std::chrono::milliseconds(500)));
+    EXPECT_THROW(g->finish_native_imu(), tx::ProtocolError);
+    EXPECT_FALSE(g->is_exchanging());
+}
+
+TEST(NativeImuV3, FullScaleCodesRailsAndInvalidLengths) {
+    FakeNativeImu fw;
+    uint8_t prefix[44]{}; prefix[36] = 1;
+    auto bytes = fw.extended(prefix);
+    auto full = tx::IMU::decode_v3(bytes.data(), bytes.size());
+    EXPECT_NEAR(full.accel_mps2[2], 9.80665, 0.00001);
+    EXPECT_NEAR(full.gyro_radps[2], 17.45329252, 0.00001);
+    EXPECT_NEAR(full.gyro_radps[0], -8.72664626, 0.00001);
+    EXPECT_EQ(full.saturation_mask, 0u);
+    bytes[45] = 0x80; bytes[54] = 255; bytes[55] = 127;
+    for (unsigned fs = 0; fs < 4; ++fs) {
+        bytes[56] = bytes[57] = uint8_t(fs);
+        full = tx::IMU::decode_v3(bytes.data(), 58);
+        EXPECT_EQ(full.saturation_mask, 0x21);
+        EXPECT_NEAR(full.accel_mps2[0], -9.80665 * (2 << fs), 0.00002);
+        EXPECT_NEAR(full.gyro_radps[0], -1.09083078 * (1 << fs), 0.00001);
+    }
+    EXPECT_THROW(tx::IMU::decode_v3(bytes.data(), 44), tx::ProtocolError);
+    bytes[56] = 4;
+    EXPECT_THROW(tx::IMU::decode(bytes.data(), 58), tx::ProtocolError);
+}

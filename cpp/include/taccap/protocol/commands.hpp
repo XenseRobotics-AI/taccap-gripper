@@ -79,7 +79,7 @@ enum class Cmd : uint8_t {
     TimeSession     = 0x16,    // request nonce:u64; response time_us:u64, session:u64
     GetImuV2        = 0x17,    // legacy 28B + capture_us:u64 + session:u64
     NativeImuStatus = 0x1A,    // query or seal a native FIFO interval
-    GetImuV3        = 0x19,    // leader 1.3.2+: V2 44B + raw accel/gyro counts + full-scale codes (58B); not yet decoded by the SDK
+    GetImuV3        = 0x19,    // V2 44B + raw accel/gyro counts and full-scale codes (58B)
     TxTrace         = 0x18,    // RAM transmit trace; diagnostic firmware builds only
 
     // Stream control + calibration (0x20–0x2F)

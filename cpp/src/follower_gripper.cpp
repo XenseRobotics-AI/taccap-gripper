@@ -387,9 +387,17 @@ void FollowerGripper::start_exchange(unsigned motor_hz, unsigned imu_hz,
 }
 
 protocol::NativeImuStatus FollowerGripper::start_native_imu(unsigned divisor, unsigned motor_hz) {
+    return start_native_imu_(divisor, motor_hz, false);
+}
+
+protocol::NativeImuStatus FollowerGripper::start_native_imu_v3(unsigned divisor, unsigned motor_hz) {
+    return start_native_imu_(divisor, motor_hz, true);
+}
+
+protocol::NativeImuStatus FollowerGripper::start_native_imu_(unsigned divisor, unsigned motor_hz, bool require_v3) {
     if (streaming_ || exchange_) throw IoError("Stop the active stream before native IMU", EBUSY);
     if (motor_hz > 100) throw IoError("Invalid native IMU companion rate", EINVAL);
-    imu_.prepare_native_(divisor);
+    imu_.prepare_native_(divisor, require_v3);
     try {
         start_exchange_(motor_hz, 1125, 500, divisor);
         return imu_.await_native_(false, 1500);
@@ -462,7 +470,9 @@ void FollowerGripper::start_exchange_(unsigned motor_hz, unsigned imu_hz, unsign
     if (imu_hz > 100 && capacity * exchange_hz < imu_hz)
         throw IoError("FollowerGripper::start_exchange: negotiated IMU batch capacity too low", EINVAL);
 
-    if (imu_hz) (void)imu_.read_once(std::chrono::milliseconds{500});
+    if (divisor && imu_.native_v3_() && version != protocol::EXCHANGE_VERSION_V2)
+        throw ProtocolError("Follower native IMU V3 requires exchange V2");
+    if (imu_hz && !(divisor && imu_.native_v3_())) (void)imu_.read_once(std::chrono::milliseconds{500});
     try {
         t_.send_cmd(protocol::Cmd::StopStream, {}, std::chrono::milliseconds(500));
     } catch (...) { /* expected when fw is already idle */ }
@@ -478,6 +488,8 @@ void FollowerGripper::start_exchange_(unsigned motor_hz, unsigned imu_hz, unsign
     if (divisor) {
         if (!(sc.source_mask & protocol::StreamSrc::ImuV2))
             throw ProtocolError("Native IMU needs V2 timestamps");
+        if (imu_.native_v3_())
+            sc.source_mask = (sc.source_mask & ~protocol::StreamSrc::ImuV2) | protocol::StreamSrc::ImuV3;
         sc.imu_rate = uint16_t(protocol::NATIVE_IMU_FLAG | divisor);
     }
     auto ack = t_.send_cmd(protocol::Cmd::StartStream, protocol::encode(sc));

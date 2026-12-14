@@ -22,7 +22,7 @@
 // applying one twice is harmless.
 //
 // Replies are split back into the DATA frames a stream would have carried
-// (GetMotorStatus, GetImu/GetImuV2) and injected into the transport's normal
+// (GetMotorStatus, GetImu/GetImuV2/GetImuV3) and injected into the transport's normal
 // dispatch, so subscribers and the controllers' control lane see the same
 // samples as in streaming mode.
 //

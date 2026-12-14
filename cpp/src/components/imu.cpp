@@ -40,7 +40,9 @@ IMU::IMU(bus::Transport& transport) : t_(transport) {}
 // state alive if an in-flight dispatch races an abort. No user code here.
 struct IMU::Capture {
     std::mutex mu;
-    SubId sub{};
+    std::array<SubId, 3> subs{};
+    bool v3{};
+    uint8_t accel_fs{}, gyro_fs{};
     unsigned divisor{};
     uint32_t generation{};
     uint64_t dropped_at_start{}, count{}, session{}, first_us{}, last_us{};
@@ -50,7 +52,17 @@ struct IMU::Capture {
     void observe(const bus::Frame& f) {
         std::lock_guard<std::mutex> lock(mu);
         try {
+            const auto expected = v3 ? protocol::Cmd::GetImuV3 : protocol::Cmd::GetImuV2;
+            if (f.cmd != expected || f.payload.size() != (v3 ? sizeof(protocol::ImuDataV3) : 44u)) {
+                bad = true;
+                return;
+            }
             const auto s = IMU::decode(f.payload.data(), f.payload.size());
+            if (v3) {
+                if (count && (accel_fs != f.payload[56] || gyro_fs != f.payload[57])) bad = true;
+                accel_fs = f.payload[56];
+                gyro_fs = f.payload[57];
+            }
             constexpr auto axes = protocol::ImuValid::Accel | protocol::ImuValid::Gyro;
             if (!s.timestamp_is_64bit || (s.valid_flag & axes) != axes) bad = true;
             if (count == 0) {
@@ -83,21 +95,50 @@ protocol::NativeImuStatus IMU::query_native_(bool seal, uint32_t generation) {
     return s;
 }
 
-void IMU::prepare_native_(unsigned divisor) {
+bool IMU::native_v3_() const { return capture_ && capture_->v3; }
+
+void IMU::prepare_native_(unsigned divisor, bool require_v3) {
     if (divisor < 1 || divisor > protocol::NATIVE_IMU_MAX_DIVISOR)
         throw IoError("Native IMU divisor must be 1..11", EINVAL);
     (void)query_native_(false, 0);  // Reject older devices before changing streams.
     if (negotiate_time() != protocol::StreamSrc::ImuV2)
         throw ProtocolError("Native IMU requires a boot session and 64-bit sampling times");
     auto c = std::make_shared<Capture>();
+    // Older native firmware rejects op=2 with InvalidParam. Do not infer
+    // native support from GetImuV3 (available earlier on leaders only).
+    try {
+        const auto ack = t_.send_cmd(protocol::Cmd::NativeImuStatus, {2,0,0,0,0},
+                                     std::chrono::milliseconds(250));
+        const auto err = bus::ack_error_code(ack);
+        if (err == protocol::ErrorCode::Ok) {
+            if (ack.data.size() != 2) throw ProtocolError("Malformed native IMU capabilities");
+            const uint16_t formats = ack.data[0] | (uint16_t(ack.data[1]) << 8);
+            c->v3 = formats & protocol::StreamSrc::ImuV3;
+            if (!c->v3 && !(formats & protocol::StreamSrc::ImuV2))
+                throw ProtocolError("No supported native IMU format");
+        } else if (err != protocol::ErrorCode::InvalidParam) {
+            throw ProtocolError("Native IMU capability query failed");
+        }
+    } catch (const NackError& e) {
+        if (e.code() != uint8_t(protocol::ErrorCode::InvalidParam)) throw;
+    }
+    if (require_v3 && !c->v3) throw ProtocolError("Native IMU V3 is not supported by firmware");
     c->divisor = divisor;
     c->dropped_at_start = t_.stats().queue_dropped;
-    c->sub = t_.subscribe(protocol::Cmd::GetImuV2, [c](const bus::Frame& f) { c->observe(f); });
+    unsigned n = 0;
+    try {
+        for (auto cmd : {protocol::Cmd::GetImu, protocol::Cmd::GetImuV2, protocol::Cmd::GetImuV3})
+            c->subs[n++] = t_.subscribe(cmd, [c](const bus::Frame& f) { c->observe(f); });
+    } catch (...) {
+        while (n) t_.unsubscribe(c->subs[--n]);
+        throw;
+    }
     capture_ = std::move(c);
 }
 
 void IMU::cancel_native_() {
-    if (auto c = std::move(capture_)) t_.unsubscribe(c->sub);
+    if (auto c = std::move(capture_))
+        for (auto id : c->subs) t_.unsubscribe(id);
 }
 
 protocol::NativeImuStatus IMU::await_native_(bool seal, unsigned timeout_ms) {
@@ -118,7 +159,7 @@ protocol::NativeImuStatus IMU::await_native_(bool seal, unsigned timeout_ms) {
         {
             std::lock_guard<std::mutex> lock(c->mu);
             if (c->bad || (seal && c->count > s.valid_records))
-                throw ProtocolError("Native IMU sequence, session or timestamp discontinuity");
+                throw ProtocolError("Native IMU format, scale, sequence, session or timestamp discontinuity");
             if ((s.flags & flag::Ready) && c->count) {
                 if (c->session != s.session || c->first_seq != s.first_seq || c->first_us != s.first_us)
                     throw ProtocolError("Native IMU first record mismatch");
@@ -138,6 +179,7 @@ protocol::NativeImuStatus IMU::await_native_(bool seal, unsigned timeout_ms) {
 }
 
 ImuSample IMU::decode(const std::uint8_t* payload, std::size_t len) {
+    if (len == sizeof(protocol::ImuDataV3)) return decode_v3(payload, len);
     ImuSample s{};
     s.host_time = std::chrono::steady_clock::now();
     s.raw       = protocol::decode_imu(payload, len == 44 ? 28 : len);
@@ -172,9 +214,40 @@ ImuSample IMU::decode(const std::uint8_t* payload, std::size_t len) {
     return s;
 }
 
+ImuSampleV3 IMU::decode_v3(const uint8_t* p, std::size_t n) {
+    if (!p || n != sizeof(protocol::ImuDataV3) || p[56] > 3 || p[57] > 3)
+        throw ProtocolError("Invalid IMU V3 size or full-scale code");
+    ImuSampleV3 s{};
+    static_cast<ImuSample&>(s) = decode(p, 44);
+    s.accel_fs = p[56];
+    s.gyro_fs = p[57];
+    const float a = float(2u << s.accel_fs) * 9.80665f / 32768.f;
+    const float g = float(250u << s.gyro_fs) * float(M_PI) / (32768.f * 180.f);
+    // Counts already have the firmware's axis transform. Read unaligned LE.
+    const auto axis = [](const uint8_t* b) {
+        const int v = b[0] | (int(b[1]) << 8);
+        return int16_t(v >= 32768 ? v - 65536 : v);
+    };
+    const auto endpoint = [](int16_t v) { return v == INT16_MIN || v == INT16_MAX; };
+    for (unsigned i = 0; i < 3; ++i) {
+        s.accel_raw[i] = axis(p + 44 + 2*i);
+        s.gyro_raw[i] = axis(p + 50 + 2*i);
+        s.accel_mps2[i] = s.accel_raw[i] * a;
+        s.gyro_radps[i] = s.gyro_raw[i] * g;
+        if (endpoint(s.accel_raw[i])) s.saturation_mask |= uint8_t(1u << i);
+        if (endpoint(s.gyro_raw[i])) s.saturation_mask |= uint8_t(8u << i);
+    }
+    return s;
+}
+
 ImuSample IMU::Timeline::decode(const uint8_t* p, std::size_t n,
                               std::chrono::steady_clock::time_point arrival) {
     auto s = IMU::decode(p, n);
+    stamp(s, arrival);
+    return s;
+}
+
+void IMU::Timeline::stamp(ImuSample& s, std::chrono::steady_clock::time_point arrival) {
     s.host_time = arrival;
     if (seen_) {
         const auto gap = std::chrono::duration_cast<std::chrono::microseconds>(s.host_time - host_).count();
@@ -183,7 +256,7 @@ ImuSample IMU::Timeline::decode(const uint8_t* p, std::size_t n,
             if (!s.timestamp_discontinuity && s.mcu_timestamp_us < last_time_) {
                 s.timestamp_valid = false;
                 s.timestamp_discontinuity = true;
-                return s; // stale frame: do not move the high-water mark
+                return; // stale frame: do not move the high-water mark
             }
             legacy_faulted_ = false;
         } else {
@@ -208,7 +281,6 @@ ImuSample IMU::Timeline::decode(const uint8_t* p, std::size_t n,
     seq_ = s.seq;
     session_ = s.boot_session_id;
     host_ = s.host_time;
-    return s;
 }
 
 uint16_t IMU::negotiate_time(std::chrono::milliseconds timeout) {
@@ -245,6 +317,28 @@ ImuSample IMU::read_once(std::chrono::milliseconds timeout) {
     return polling_time_.decode(ack.data.data(), ack.data.size(), ack.receive_time);
 }
 
+ImuSampleV3 IMU::read_once_v3(std::chrono::milliseconds timeout) {
+    std::lock_guard<std::mutex> lock(read_mutex_);
+    if (negotiate_time(timeout) != protocol::StreamSrc::ImuV2)
+        throw ProtocolError("IMU V3 requires a boot session");
+    auto ack = t_.send_cmd(protocol::Cmd::GetImuV3, {}, timeout);
+    if (ack.is_nack) throw ProtocolError("IMU V3 read refused");
+    auto sample = decode_v3(ack.data.data(), ack.data.size());
+    polling_time_.stamp(sample, ack.receive_time);
+    return sample;
+}
+
+IMU::SubId IMU::on_data_v3(std::function<void(const ImuSampleV3&)> cb) {
+    auto timeline = std::make_shared<Timeline>();
+    return t_.subscribe(protocol::Cmd::GetImuV3, [cb = std::move(cb), timeline](const bus::Frame& f) {
+        try {
+            auto sample = IMU::decode_v3(f.payload.data(), f.payload.size());
+            timeline->stamp(sample, f.receive_time);
+            cb(sample);
+        } catch (...) {} // Same dispatcher isolation as on_data().
+    });
+}
+
 IMU::SubId IMU::on_data(Callback cb) {
     struct SubscriptionState {
         Timeline timeline;
@@ -257,7 +351,8 @@ IMU::SubId IMU::on_data(Callback cb) {
             // malformed frame; preserve the component's existing policy of
             // dropping malformed frames and containing callback exceptions.
             try {
-                if (f.payload.size() != (f.cmd == protocol::Cmd::GetImuV2 ? 44U : 28U))
+                if (f.payload.size() != (f.cmd == protocol::Cmd::GetImuV3 ? 58U :
+                                         f.cmd == protocol::Cmd::GetImuV2 ? 44U : 28U))
                     throw ProtocolError("IMU stream format mismatch");
                 // Legacy devices may send the identical cache at 1000 Hz
                 // although acquisition is 100 Hz. Do not integrate it twice.
@@ -271,7 +366,11 @@ IMU::SubId IMU::on_data(Callback cb) {
     auto legacy = t_.subscribe(protocol::Cmd::GetImu, callback);
     try {
         auto v2 = t_.subscribe(protocol::Cmd::GetImuV2, callback);
-        try { subscriptions_.emplace(legacy, v2); }
+        try {
+            auto v3 = t_.subscribe(protocol::Cmd::GetImuV3, callback);
+            try { subscriptions_.emplace(legacy, std::array<SubId, 2>{v2, v3}); }
+            catch (...) { t_.unsubscribe(v3); throw; }
+        }
         catch (...) { t_.unsubscribe(v2); throw; }
     } catch (...) { t_.unsubscribe(legacy); throw; }
     return legacy;
@@ -281,7 +380,7 @@ void IMU::off(SubId id) {
     std::lock_guard<std::mutex> lock(subscriptions_mutex_);
     auto it = subscriptions_.find(id);
     if (it != subscriptions_.end()) {
-        t_.unsubscribe(it->second);
+        for (auto sub : it->second) t_.unsubscribe(sub);
         subscriptions_.erase(it);
     }
     t_.unsubscribe(id);
