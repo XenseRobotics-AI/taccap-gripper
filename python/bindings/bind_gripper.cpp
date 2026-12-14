@@ -11,6 +11,28 @@ namespace xense::taccap::python {
 
 void bind_gripper(py::module_& m) {
     using namespace xense::taccap;
+
+    using Native = protocol::NativeImuStatus;
+    py::class_<Native>(m, "NativeImuStatus", "Native IMU FIFO interval and counters.")
+        .def_readonly("version", &Native::version)
+        .def_readonly("divisor", &Native::divisor)
+        .def_readonly("flags", &Native::flags)
+        .def_readonly("generation", &Native::generation)
+        .def_readonly("valid_records", &Native::valid_records)
+        .def_readonly("published", &Native::published)
+        .def_readonly("warmup", &Native::warmup)
+        .def_readonly("read_errors", &Native::read_errors)
+        .def_readonly("fifo_overflows", &Native::fifo_overflows)
+        .def_readonly("queue_drops", &Native::queue_drops)
+        .def_readonly("first_seq", &Native::first_seq)
+        .def_readonly("last_seq", &Native::last_seq)
+        .def_readonly("first_us", &Native::first_us)
+        .def_readonly("last_us", &Native::last_us)
+        .def_readonly("session", &Native::session)
+        .def_property_readonly("measured_hz", &Native::measured_hz)
+        .def_property_readonly("ready", [](const Native& s) { return bool(s.flags & protocol::NativeImuFlag::Ready); })
+        .def_property_readonly("sealed", [](const Native& s) { return bool(s.flags & protocol::NativeImuFlag::Sealed); })
+        .def_property_readonly("fault", [](const Native& s) { return bool(s.flags & protocol::NativeImuFlag::Fault); });
     // ---- discovery ------------------------------------------------------
     py::enum_<discovery::Side>(m, "Side",
         "Which end of the robot a gripper sits on.\n\n"
@@ -307,6 +329,15 @@ void bind_gripper(py::module_& m) {
             self.start_streaming(imu_hz, enc_hz, v2);
         }, py::arg("imu_hz") = 100u, py::arg("encoder_hz") = 100u, py::arg("imu_v2_time") = true,
            "Start the MCU sensor stream.\n\nimu_v2_time=True (default) streams IMU V2 with 64-bit capture time when the firmware supports it; False keeps the legacy 28-byte IMU frame. start_exchange() avoids host-write overlap with pushed frames.\n\nA rate of 0 turns that source OFF; raises IoError(EINVAL) if every rate is 0. IMU accepts 1..1125 Hz; above 100 requires high-rate firmware and remains experimental until hardware acceptance. A high-rate NACK is propagated without rate fallback. Measure mcu_timestamp_us intervals for actual rates. Magnetic values keep latest-value semantics (at most 100 Hz updates), and gyro units/range are unchanged. Encoder and <=100 Hz IMU retain the legacy 1 kHz integer divider and its SDK warnings.")
+        .def("start_native_imu", &LeaderGripper::start_native_imu,
+             py::arg("divisor") = 1u, py::arg("encoder_hz") = 100u,
+             py::call_guard<py::gil_scoped_release>(),
+             "Start polled native FIFO after subscribing. Hardware divisor 1..11. No fallback.")
+        .def("native_imu_status", &LeaderGripper::native_imu_status,
+             py::call_guard<py::gil_scoped_release>(), "Query the current or last native interval.")
+        .def("finish_native_imu", &LeaderGripper::finish_native_imu, py::arg("timeout_ms") = 2000u,
+             py::call_guard<py::gil_scoped_release>(),
+             "Seal, drain and validate native IMU records, then stop. Call outside callbacks.")
         .def("start_exchange", [](LeaderGripper& self, unsigned imu_hz, unsigned enc_hz,
                                   unsigned exchange_hz, bool fallback) {
             py::gil_scoped_release gil;
@@ -621,6 +652,15 @@ void bind_gripper(py::module_& m) {
            "without rate fallback. Measure actual capture-time intervals. Magnetic values\n"
            "keep latest-value semantics (<=100 Hz updates); gyro units/range are unchanged.\n"
            "Motor status and <=100 Hz IMU retain the legacy tick divider and its warnings.")
+        .def("start_native_imu", &FollowerGripper::start_native_imu,
+             py::arg("divisor") = 1u, py::arg("motor_hz") = 100u,
+             py::call_guard<py::gil_scoped_release>(),
+             "Start polled native FIFO after subscribing. Hardware divisor 1..11. No fallback.")
+        .def("native_imu_status", &FollowerGripper::native_imu_status,
+             py::call_guard<py::gil_scoped_release>(), "Query the current or last native interval.")
+        .def("finish_native_imu", &FollowerGripper::finish_native_imu, py::arg("timeout_ms") = 2000u,
+             py::call_guard<py::gil_scoped_release>(),
+             "Seal, drain and validate native IMU records, then stop. Call outside callbacks.")
         .def("start_exchange", [](FollowerGripper& self, unsigned motor_hz, unsigned imu_hz,
                                   unsigned exchange_hz) {
             py::gil_scoped_release gil;

@@ -551,6 +551,12 @@ public:
     // nothing is left running.
     void start_exchange(unsigned motor_hz = 100, unsigned imu_hz = 0,
                         unsigned exchange_hz = 0);
+    // Native V2 FIFO, hardware divisor 1..11. Register callbacks first.
+    // No fallback. finish seals the last batch, drains and verifies it,
+    // then stops. stop_streaming() alone aborts without validating.
+    protocol::NativeImuStatus start_native_imu(unsigned divisor = 1, unsigned motor_hz = 100);
+    protocol::NativeImuStatus native_imu_status();
+    protocol::NativeImuStatus finish_native_imu(unsigned timeout_ms = 2000);
     bool is_exchanging() const noexcept { return exchange_ != nullptr; }
     ExchangeStats exchange_stats() const;
 
@@ -593,6 +599,7 @@ private:
     bool                            streaming_ = false;
     uint16_t                        streaming_sources_ = 0;
     std::shared_ptr<detail::FollowerExchange> exchange_;
+    void start_exchange_(unsigned motor_hz, unsigned imu_hz, unsigned exchange_hz, unsigned divisor);
     void stop_exchange_() noexcept;
     GripperPosition                 pos_map_;             // raw<->position, cached
     bool                            pos_map_loaded_ = false;

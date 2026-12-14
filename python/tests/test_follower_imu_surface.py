@@ -21,3 +21,14 @@ def test_calibration_has_explicit_long_timeout():
     doc = t.IMU.calibrate_accel_gyro.__doc__
     assert "16000" in doc
     assert "disable" in doc
+
+
+def test_native_fifo_is_opt_in_for_both_roles():
+    for gripper in (t.LeaderGripper, t.FollowerGripper):
+        assert "divisor" in gripper.start_native_imu.__doc__
+        assert "timeout_ms" in gripper.finish_native_imu.__doc__
+        assert callable(gripper.native_imu_status)
+    assert int(t.Cmd.NativeImuStatus) == 0x1A
+    assert hasattr(t.NativeImuStatus, "fifo_overflows")
+    for field in ("valid_records", "published", "sealed", "fault", "measured_hz"):
+        assert hasattr(t.NativeImuStatus, field)

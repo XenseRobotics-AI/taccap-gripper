@@ -4,6 +4,8 @@
 #include <taccap/error.hpp>
 #include <taccap/protocol/codec.hpp>
 
+#include <thread>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -33,6 +35,107 @@ uint64_t read64(const uint8_t* p) {
 }  // namespace
 
 IMU::IMU(bus::Transport& transport) : t_(transport) {}
+
+// Subscribed after the application callbacks and before START. Keep the
+// state alive if an in-flight dispatch races an abort. No user code here.
+struct IMU::Capture {
+    std::mutex mu;
+    SubId sub{};
+    unsigned divisor{};
+    uint32_t generation{};
+    uint64_t dropped_at_start{}, count{}, session{}, first_us{}, last_us{};
+    uint16_t first_seq{}, last_seq{};
+    bool bad{};
+
+    void observe(const bus::Frame& f) {
+        std::lock_guard<std::mutex> lock(mu);
+        try {
+            const auto s = IMU::decode(f.payload.data(), f.payload.size());
+            constexpr auto axes = protocol::ImuValid::Accel | protocol::ImuValid::Gyro;
+            if (!s.timestamp_is_64bit || (s.valid_flag & axes) != axes) bad = true;
+            if (count == 0) {
+                session = s.boot_session_id;
+                first_us = s.mcu_timestamp_us;
+                first_seq = s.seq;
+            } else if (s.seq != uint16_t(last_seq + 1) ||
+                       s.mcu_timestamp_us <= last_us || s.boot_session_id != session) {
+                bad = true;
+            }
+            last_us = s.mcu_timestamp_us;
+            last_seq = s.seq;
+            ++count;
+        } catch (...) { bad = true; }
+    }
+};
+
+protocol::NativeImuStatus IMU::query_native_(bool seal, uint32_t generation) {
+    std::vector<uint8_t> req(5);
+    req[0] = uint8_t(seal);
+    for (unsigned i = 0; i < 4; ++i) req[i+1] = uint8_t(generation >> (8*i));
+    const auto ack = t_.send_cmd(protocol::Cmd::NativeImuStatus, req, std::chrono::milliseconds(250));
+    protocol::NativeImuStatus s{};
+    if (ack.is_nack || ack.data.size() != sizeof(s))
+        throw ProtocolError("Native IMU status unavailable or malformed");
+    std::memcpy(&s, ack.data.data(), sizeof(s));
+    if (s.version != 1 || s.divisor > protocol::NATIVE_IMU_MAX_DIVISOR ||
+        (generation && s.generation != generation) || (s.flags & ~7U))
+        throw ProtocolError("Native IMU status version, generation or flags mismatch");
+    return s;
+}
+
+void IMU::prepare_native_(unsigned divisor) {
+    if (divisor < 1 || divisor > protocol::NATIVE_IMU_MAX_DIVISOR)
+        throw IoError("Native IMU divisor must be 1..11", EINVAL);
+    (void)query_native_(false, 0);  // Reject older devices before changing streams.
+    if (negotiate_time() != protocol::StreamSrc::ImuV2)
+        throw ProtocolError("Native IMU requires a boot session and 64-bit sampling times");
+    auto c = std::make_shared<Capture>();
+    c->divisor = divisor;
+    c->dropped_at_start = t_.stats().queue_dropped;
+    c->sub = t_.subscribe(protocol::Cmd::GetImuV2, [c](const bus::Frame& f) { c->observe(f); });
+    capture_ = std::move(c);
+}
+
+void IMU::cancel_native_() {
+    if (auto c = std::move(capture_)) t_.unsubscribe(c->sub);
+}
+
+protocol::NativeImuStatus IMU::await_native_(bool seal, unsigned timeout_ms) {
+    using namespace std::chrono;
+    namespace flag = protocol::NativeImuFlag;
+    const auto c = capture_;
+    if (!c) throw ProtocolError("Native IMU capture not running");
+    const auto deadline = steady_clock::now() + milliseconds(timeout_ms);
+    // SEAL is generation-bound and idempotent. Keep exchanging while the
+    // already admitted tail passes through the MCU and dispatcher queues.
+    auto s = query_native_(seal, c->generation);
+    for (;;) {
+        if (!s.generation || s.divisor != c->divisor || (s.flags & flag::Fault) ||
+            bool(s.flags & flag::Sealed) != seal || s.queue_drops ||
+            t_.stats().queue_dropped != c->dropped_at_start)
+            throw ProtocolError("Native IMU mode, queue or acquisition fault");
+        c->generation = s.generation;
+        {
+            std::lock_guard<std::mutex> lock(c->mu);
+            if (c->bad || (seal && c->count > s.valid_records))
+                throw ProtocolError("Native IMU sequence, session or timestamp discontinuity");
+            if ((s.flags & flag::Ready) && c->count) {
+                if (c->session != s.session || c->first_seq != s.first_seq || c->first_us != s.first_us)
+                    throw ProtocolError("Native IMU first record mismatch");
+                if (!seal) return s;
+                if (c->count == s.valid_records && s.published == s.valid_records) {
+                    if (s.last_us != c->last_us || s.last_seq != c->last_seq)
+                        throw ProtocolError("Native IMU tail mismatch");
+                    return s;
+                }
+            }
+        }
+        if (steady_clock::now() >= deadline)
+            throw ProtocolError("Native IMU readiness or tail drain timed out");
+        std::this_thread::sleep_for(milliseconds(5));
+        s = query_native_(false, c->generation);
+    }
+}
 
 ImuSample IMU::decode(const std::uint8_t* payload, std::size_t len) {
     ImuSample s{};

@@ -267,3 +267,97 @@ TEST(ImuHighRate, PushedHighRateWarnsAboutLinkOverlapOnlyWhenPushed) {
         EXPECT_EQ(w.text.str().find(marker), std::string::npos);
     }
 }
+
+TEST(NativeImu, BothRolesRejectOldFirmwareBeforeStartAndInvalidDivisors) {
+    {
+        Pty pty; FakeLeader fw(pty); auto g = leader(pty);
+        EXPECT_THROW(g->start_native_imu(0), tx::IoError);
+        EXPECT_THROW(g->start_native_imu(12), tx::IoError);
+        EXPECT_THROW(g->start_native_imu(), tx::ProtocolError);
+        EXPECT_EQ(fw.stream_start_attempts(), 0u);
+        EXPECT_FALSE(g->is_exchanging());
+    }
+    {
+        Pty pty; FakeFollower fw(pty); auto g = open_follower(pty);
+        EXPECT_THROW(g->start_native_imu(), tx::ProtocolError);
+        EXPECT_EQ(fw.stream_start_attempts(), 0u);
+        EXPECT_FALSE(g->is_exchanging());
+    }
+}
+
+TEST(NativeImu, LeaderDrainsTailRejectsReconfigurationAndRestoresFixedMode) {
+    Pty pty; FakeLeader fw(pty); fw.native.enabled = true;
+    std::atomic<uint64_t> rows{0};
+    auto g = leader(pty);
+    g->imu().on_data([&](const tx::ImuSample&) { ++rows; });
+    auto first = g->start_native_imu(5);
+    EXPECT_EQ(first.divisor, 5u);
+    EXPECT_EQ(fw.imu_rate(), 0x8005u);
+    EXPECT_EQ(fw.stream_source_mask(), tp::StreamSrc::ImuV2 | tp::StreamSrc::Encoder);
+    EXPECT_THROW(g->start_native_imu(1), tx::IoError);
+    EXPECT_THROW(g->start_streaming(), tx::IoError);
+    EXPECT_THROW(g->start_exchange(), tx::IoError);
+    ASSERT_TRUE(wait_for([&] { return rows >= 4; }, std::chrono::milliseconds(500)));
+    auto done = g->finish_native_imu();
+    EXPECT_EQ(done.flags, tp::NativeImuFlag::Ready | tp::NativeImuFlag::Sealed);
+    EXPECT_EQ(done.generation, first.generation);
+    EXPECT_EQ(done.published, rows.load());
+    EXPECT_DOUBLE_EQ(done.measured_hz(), 100.);
+    EXPECT_FALSE(g->is_exchanging());
+    EXPECT_TRUE(g->start_exchange(200, 100));
+    EXPECT_EQ(fw.imu_rate(), 200u);
+    g->stop_streaming();
+}
+
+TEST(NativeImu, FollowerCountsEveryV2RecordAndRepeatedSessions) {
+    Pty pty; FakeFollower fw(pty); fw.native.enabled = true;
+    fw.set_imu_v2_supported(true);
+    fw.set_exchange_imu_count(3);
+    std::atomic<uint64_t> rows{0};
+    auto g = open_follower(pty);
+    g->imu().on_data([&](const tx::ImuSample&) { ++rows; });
+    for (unsigned d : {1u, 11u}) {
+        rows = 0;
+        const auto started = g->start_native_imu(d, 0);
+        EXPECT_EQ(fw.stream_config().imu_rate, 0x8000u | d);
+        EXPECT_EQ(fw.stream_config().source_mask, tp::StreamSrc::ImuV2);
+        EXPECT_EQ(started.divisor, d);
+        EXPECT_THROW(g->start_streaming(0, 200), tx::IoError);
+        EXPECT_THROW(g->start_exchange(), tx::IoError);
+        ASSERT_TRUE(wait_for([&] { return rows >= 30; }, std::chrono::milliseconds(500)));
+        EXPECT_EQ(g->native_imu_status().generation, started.generation);
+        const auto done = g->finish_native_imu();
+        EXPECT_EQ(done.published, rows.load());
+        EXPECT_EQ(done.valid_records, done.published);
+        EXPECT_FALSE(g->is_exchanging());
+    }
+}
+
+TEST(NativeImu, FollowerFailsClosedOnFaultGapWrongGenerationOrMissingTail) {
+    for (unsigned scenario = 0; scenario < 6; ++scenario) {
+        Pty pty; FakeFollower fw(pty); fw.native.enabled = true;
+        fw.set_imu_v2_supported(true);
+        auto g = open_follower(pty);
+        if (scenario == 0) {
+            fw.native.wrong_mode = true;
+            EXPECT_THROW(g->start_native_imu(), tx::ProtocolError);
+        } else {
+            g->start_native_imu();
+            if (scenario == 1) fw.native.fault = true;
+            if (scenario == 2) fw.native.wrong_generation = true;
+            if (scenario == 3) fw.native.lose_tail = true;
+            if (scenario == 4) {
+                fw.native.skip_seq = true;
+                ASSERT_TRUE(wait_for([&] { return !fw.native.skip_seq.load(); },
+                                     std::chrono::milliseconds(500)));
+            }
+            if (scenario == 5) {
+                fw.native.change_session = true;
+                ASSERT_TRUE(wait_for([&] { return !fw.native.change_session.load(); },
+                                     std::chrono::milliseconds(500)));
+            }
+            EXPECT_THROW(g->finish_native_imu(60), tx::ProtocolError);
+        }
+        EXPECT_FALSE(g->is_exchanging());
+    }
+}

@@ -327,6 +327,7 @@ void FollowerGripper::start_streaming(unsigned motor_hz) {
 
 void FollowerGripper::start_streaming(unsigned motor_hz, unsigned imu_hz) {
     if (imu_hz > detail::kImuMaxRateHz) throw IoError("Follower IMU rate must be 0..1125 Hz", EINVAL);
+    if (imu_.capture_) throw IoError("Finish native IMU before switching modes", EBUSY);
     if (streaming_) {
         const auto requested = detail::stream_source_mask(imu_hz, 0, motor_hz);
         if ((requested & streaming_sources_) != requested)
@@ -382,6 +383,49 @@ void FollowerGripper::start_streaming(unsigned motor_hz, unsigned imu_hz) {
 
 void FollowerGripper::start_exchange(unsigned motor_hz, unsigned imu_hz,
                                      unsigned exchange_hz) {
+    return start_exchange_(motor_hz, imu_hz, exchange_hz, 0);
+}
+
+protocol::NativeImuStatus FollowerGripper::start_native_imu(unsigned divisor, unsigned motor_hz) {
+    if (streaming_ || exchange_) throw IoError("Stop the active stream before native IMU", EBUSY);
+    if (motor_hz > 100) throw IoError("Invalid native IMU companion rate", EINVAL);
+    imu_.prepare_native_(divisor);
+    try {
+        start_exchange_(motor_hz, 1125, 500, divisor);
+        return imu_.await_native_(false, 1500);
+    } catch (...) {
+        streaming_ = true;
+        stop_streaming();
+        throw;
+    }
+}
+
+protocol::NativeImuStatus FollowerGripper::native_imu_status() {
+    return imu_.query_native_(false, 0);
+}
+
+protocol::NativeImuStatus FollowerGripper::finish_native_imu(unsigned timeout_ms) {
+    if (!exchange_ || !imu_.capture_) throw ProtocolError("Native IMU capture not running");
+    try {
+        auto result = imu_.await_native_(true, timeout_ms);
+        // Join before sampling exchange counters: the dispatcher may have
+        // seen the last record before the worker updated its statistics.
+        exchange_->stop();
+        auto stats = exchange_stats();
+        if (stats.imu_samples != result.published || stats.imu_dropped || stats.malformed)
+            throw ProtocolError("Native IMU exchange loss");
+        stop_exchange_();
+        t_.send_cmd(protocol::Cmd::StopStream, {}, std::chrono::milliseconds(500));
+        streaming_ = false;
+        imu_.cancel_native_();
+        return result;
+    } catch (...) {
+        stop_streaming();
+        throw;
+    }
+}
+
+void FollowerGripper::start_exchange_(unsigned motor_hz, unsigned imu_hz, unsigned exchange_hz, unsigned divisor) {
     if (imu_hz > detail::kImuMaxRateHz) throw IoError("Follower IMU rate must be 0..1125 Hz", EINVAL);
     if (motor_hz > 100) throw IoError("Follower motor status rate must be 0..100 Hz", EINVAL);
     if (motor_hz == 0 && imu_hz == 0)
@@ -405,6 +449,11 @@ void FollowerGripper::start_exchange(unsigned motor_hz, unsigned imu_hz,
     sc.imu_rate     = static_cast<uint16_t>(imu_hz);
     sc.motor_rate   = static_cast<uint16_t>(motor_hz);
     sc.output_iface = static_cast<uint8_t>(protocol::StreamInterface::Uart);
+    if (divisor) {
+        if (!(sc.source_mask & protocol::StreamSrc::ImuV2))
+            throw ProtocolError("Native IMU needs V2 timestamps");
+        sc.imu_rate = uint16_t(protocol::NATIVE_IMU_FLAG | divisor);
+    }
     auto ack = t_.send_cmd(protocol::Cmd::StartStream, protocol::encode(sc));
     if (ack.is_nack) {
         throw ProtocolError(std::string("FollowerGripper::start_exchange NACK (firmware "
@@ -447,6 +496,7 @@ void FollowerGripper::stop_exchange_() noexcept {
 }
 
 void FollowerGripper::stop_streaming() {
+    imu_.cancel_native_();
     stop_exchange_();
     if (!streaming_) return;
     streaming_ = false;

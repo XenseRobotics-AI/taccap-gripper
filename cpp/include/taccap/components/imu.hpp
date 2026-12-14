@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -120,6 +121,14 @@ public:
     static ImuSample decode(const std::uint8_t* payload, std::size_t len);
 
 private:
+    friend class LeaderGripper;
+    friend class FollowerGripper;
+    struct Capture;
+    std::shared_ptr<Capture> capture_;
+    protocol::NativeImuStatus query_native_(bool seal, uint32_t generation);
+    void prepare_native_(unsigned divisor);
+    void cancel_native_();
+    protocol::NativeImuStatus await_native_(bool seal, unsigned timeout_ms);
     bus::Transport& t_;
     std::mutex read_mutex_, subscriptions_mutex_;
     Timeline polling_time_;

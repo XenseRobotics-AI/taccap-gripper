@@ -12,6 +12,7 @@
 #pragma once
 
 #include "pty_helper.hpp"
+#include "fake_native_imu.hpp"
 
 #include <taccap/protocol/codec.hpp>
 #include <taccap/protocol/payloads.hpp>
@@ -36,6 +37,7 @@ public:
 
     // Firmware without 0x5E: InvalidCmd for the exchange, InvalidParam for mode 2.
     void set_exchange_supported(bool on) { exchange_supported_.store(on); }
+    FakeNativeImu native;
     void set_max_imu_rate(unsigned hz) { max_imu_rate_.store(hz); }
     unsigned stream_start_attempts() const { return stream_start_attempts_.load(); }
     unsigned imu_rate() const { return imu_rate_.load(); }
@@ -101,7 +103,18 @@ private:
         imu.accel_z = 1000;
         imu.seq = imu_seq_.load();
         imu.timestamp_us = 10000u * imu.seq + 1u;
-        emit_(tp::Cmd::GetImu, &imu, sizeof(imu));
+        if (native.s.divisor) {
+            if (native.sealed()) return;
+            const uint64_t stamp = imu.timestamp_us, session = 42;
+            uint8_t payload[44];
+            std::memcpy(payload, &imu, 28);
+            std::memcpy(payload+28, &stamp, 8);
+            std::memcpy(payload+36, &session, 8);
+            native.observe(imu.seq, stamp, session);
+            emit_(tp::Cmd::GetImuV2, payload, sizeof(payload));
+        } else {
+            emit_(tp::Cmd::GetImu, &imu, sizeof(imu));
+        }
         tp::EncoderData enc{};
         enc.seq = imu.seq;
         enc.timestamp_us = imu.timestamp_us;
@@ -150,10 +163,21 @@ private:
                 pty_.send_ack_ok(f.seq, f.cmd);
                 return;
             }
+            case tp::Cmd::TimeSession: {
+                ++time_sessions_;
+                if (!native.enabled) { pty_.send_nack(f.seq, tp::ErrorCode::InvalidCmd); return; }
+                std::vector<uint8_t> data(16);
+                data[8] = 42;
+                pty_.send_response(f.seq, f.cmd, data);
+                return;
+            }
+            case tp::Cmd::NativeImuStatus:
+                native.status(pty_, f);
+                return;
             case tp::Cmd::StartStream: {
                 const auto sc = tp::decode_stream_config(f.payload.data(), f.payload.size());
                 ++stream_start_attempts_;
-                if (sc.imu_rate > max_imu_rate_.load()) {
+                if (sc.imu_rate > max_imu_rate_.load() && !native.enabled) {
                     pty_.send_nack(f.seq, tp::ErrorCode::InvalidParam);
                     return;
                 }
@@ -167,6 +191,7 @@ private:
                     polled_.store(sc.mode == static_cast<uint8_t>(tp::StreamMode::Polled));
                     if (polled_.load()) ++polled_starts_;
                 }
+                native.start(sc.imu_rate);
                 mode_.store(sc.mode);
                 imu_rate_.store(sc.imu_rate);
                 source_mask_.store(sc.source_mask);
@@ -212,8 +237,6 @@ private:
                 pty_.send_response(f.seq, f.cmd, {1, 0, 0, 0, 1, 2, 6, 0});
                 return;
             default:
-                // TimeSession and anything else: legacy firmware.
-                if (f.cmd == tp::Cmd::TimeSession) ++time_sessions_;
                 pty_.send_nack(f.seq, tp::ErrorCode::InvalidCmd);
                 return;
         }

@@ -63,6 +63,7 @@ STRUCT_MAP = {
     "firmware_version_t": "FirmwareVersion",
     "sn_info_t": "SnInfo",
     "imu_data_packet_t": "ImuData",
+    "native_imu_status_t": "NativeImuStatus",
     "imu_config_t": "ImuConfig",
     "imu_mag_cal_t": "ImuMagCal",
     "encoder_data_packet_t": "EncoderData",
@@ -125,6 +126,22 @@ WIRE_SIZE_MACRO = {
 # firmware that lacks a listed macro fails the probe build, which is the point:
 # the SDK then speaks an op the firmware does not define.
 CONSTANT_MAP = [
+    # 0x1A Native IMU v1. Include offsets to catch same-size field changes.
+    ("IMU_NATIVE_FLAG", "tp::NATIVE_IMU_FLAG"),
+    ("IMU_NATIVE_MAX_DIVISOR", "tp::NATIVE_IMU_MAX_DIVISOR"),
+    ("IMU_NATIVE_READY", "tp::NativeImuFlag::Ready"),
+    ("IMU_NATIVE_SEALED", "tp::NativeImuFlag::Sealed"),
+    ("IMU_NATIVE_FAULT", "tp::NativeImuFlag::Fault"),
+    *[
+        (
+            f"offsetof(native_imu_status_t, {field})",
+            f"offsetof(tp::NativeImuStatus, {field})",
+        )
+        for field in (
+            "version divisor flags generation valid_records published warmup read_errors "
+            "fifo_overflows queue_drops first_seq last_seq first_us last_us session"
+        ).split()
+    ],
     # 0x2B CameraFisheyeCal -- legacy (V2.0) ops and lengths.
     ("CAMERA_FISHEYE_CAL_OP_READ", "(unsigned)tp::CalOp::Read"),
     ("CAMERA_FISHEYE_CAL_OP_WRITE", "(unsigned)tp::CalOp::Write"),
@@ -315,7 +332,12 @@ def check_sizes(firmware: Path, cc: str, cxx: str) -> list[str]:
 def check_constants(firmware: Path, cc: str, cxx: str) -> list[str]:
     """Compare every CONSTANT_MAP row's value, as the compiler sees it."""
     c_src = "\n".join(
-        ["#include <stdio.h>", '#include "protocol_data.h"', "int main(void) {"]
+        [
+            "#include <stddef.h>",
+            "#include <stdio.h>",
+            '#include "protocol_data.h"',
+            "int main(void) {",
+        ]
         + [
             f'  printf("c{i}=%lu\\n", (unsigned long)({fw}));'
             for i, (fw, _) in enumerate(CONSTANT_MAP)

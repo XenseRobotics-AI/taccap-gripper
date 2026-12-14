@@ -1142,10 +1142,36 @@ enum class StreamInterface : uint8_t {
     Uart = 1,  // canonical for v1.2 (single USART3 path)
 };
 
+constexpr uint16_t NATIVE_IMU_FLAG = 0x8000;
+constexpr unsigned NATIVE_IMU_MAX_DIVISOR = 11;
+namespace NativeImuFlag {
+    constexpr uint16_t Ready = 1, Sealed = 2, Fault = 4;
+}
+
+// Cmd 0x1A v1. Little endian, one generation per START_STREAM.
+struct NativeImuStatus {
+    uint8_t version, divisor;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t valid_records, published;
+    uint32_t warmup;
+    uint16_t read_errors, fifo_overflows;
+    uint32_t queue_drops;
+    uint16_t first_seq, last_seq;
+    uint64_t first_us, last_us, session;
+
+    double measured_hz() const noexcept {
+        return valid_records > 1 && last_us > first_us
+            ? 1e6 * double(valid_records - 1) / double(last_us - first_us) : 0.0;
+    }
+};
+static_assert(sizeof(NativeImuStatus) == 64);
+static_assert(offsetof(NativeImuStatus, fifo_overflows) == 30);
+
 struct StreamConfig {
     uint16_t source_mask;     // StreamSrc::* bits
     uint8_t  mode;            // StreamMode
-    uint16_t imu_rate;        // Hz
+    uint16_t imu_rate;        // Hz, or NATIVE_IMU_FLAG | divisor in polled V2
     uint16_t encoder_rate;
     uint16_t eskin_rate;
     uint16_t motor_rate;

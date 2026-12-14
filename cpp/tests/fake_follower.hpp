@@ -9,6 +9,7 @@
 #pragma once
 
 #include "pty_helper.hpp"
+#include "fake_native_imu.hpp"
 
 #include <taccap/follower_gripper.hpp>
 #include <taccap/protocol/codec.hpp>
@@ -98,6 +99,7 @@ public:
     unsigned disable_count() const { return disables_.load(); }
     void set_imu_supported(bool on) { imu_supported_.store(on); }
     void set_imu_v2_supported(bool on) { imu_v2_supported_.store(on); imu_supported_.store(on); }
+    FakeNativeImu native;
     void set_max_imu_rate(unsigned hz) { max_imu_rate_.store(hz); }
     void set_exchange_imu_count(unsigned count) { exchange_imu_count_.store(count); }
     // IMU V2 timestamps as 1.3.0-rc3 publishes 1125 Hz from a +1.6% chip on
@@ -494,6 +496,9 @@ private:
                 }
                 return;
             }
+            case tp::Cmd::NativeImuStatus:
+                native.status(pty_, f);
+                return;
             case tp::Cmd::StartStream: {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (f.payload.size() != sizeof(stream_config_)) {
@@ -503,7 +508,7 @@ private:
                 tp::StreamConfig requested{};
                 std::memcpy(&requested, f.payload.data(), sizeof(requested));
                 ++stream_start_attempts_;
-                if (requested.imu_rate > max_imu_rate_.load()) {
+                if (requested.imu_rate > max_imu_rate_.load() && !native.enabled) {
                     pty_.send_nack(f.seq, tp::ErrorCode::InvalidParam);
                     return;
                 }
@@ -512,6 +517,7 @@ private:
                     pty_.send_nack(f.seq, tp::ErrorCode::InvalidParam);
                     return;
                 }
+                native.start(requested.imu_rate);
                 stream_config_ = requested;
                 polled_.store(want_polled);
                 streaming_.store(!want_polled);
@@ -779,8 +785,9 @@ private:
             }
             if (stream_config_.source_mask & tp::StreamSrc::ImuV2) {
                 r.imu_cmd = static_cast<uint8_t>(tp::Cmd::GetImuV2);
-                r.imu_count = static_cast<uint8_t>(exchange_imu_count_.load());
+                r.imu_count = native.sealed() ? 0 : static_cast<uint8_t>(exchange_imu_count_.load());
                 for (unsigned i = 0; i < r.imu_count; ++i) {
+                    if (native.skip_seq.exchange(false)) ++imu_seq_;
                     auto imu = imu_v2_packet_();
                     out.insert(out.end(), imu.begin(), imu.end());
                 }
@@ -830,6 +837,11 @@ private:
     std::vector<uint8_t> imu_v2_packet_() {
         imu_time_ += imu_grid_steps_.load() ? (imu_seq_ % 64 == 63 ? 1750 : 875) : 10000;
         tp::ImuData raw{};raw.accel_z=1000;raw.timestamp_us=uint32_t(imu_time_);raw.seq=imu_seq_++;
+        if (native.s.divisor) {
+            raw.valid_flag = 3;
+            if (native.change_session.exchange(false)) ++imu_session_;
+            native.observe(raw.seq, imu_time_, imu_session_);
+        }
         auto p=pod_bytes(&raw,sizeof(raw));
         for(auto value:{imu_time_,imu_session_})
             for(unsigned i=0;i<8;i++)p.push_back(uint8_t(value>>(i*8)));

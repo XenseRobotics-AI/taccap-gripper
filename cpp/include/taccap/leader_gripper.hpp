@@ -283,6 +283,12 @@ public:
     // the exchange is running.
     bool start_exchange(unsigned imu_hz = 100, unsigned encoder_hz = 100,
                         unsigned exchange_hz = 0, bool fallback_to_streaming = true);
+    // Native V2 FIFO, hardware divisor 1..11. Register callbacks first.
+    // No fallback. finish seals the last batch, drains and verifies it,
+    // then stops. stop_streaming() alone aborts without validating.
+    protocol::NativeImuStatus start_native_imu(unsigned divisor = 1, unsigned encoder_hz = 100);
+    protocol::NativeImuStatus native_imu_status();
+    protocol::NativeImuStatus finish_native_imu(unsigned timeout_ms = 2000);
     bool is_exchanging() const noexcept { return exchange_ != nullptr; }
     LeaderExchangeStats exchange_stats() const;
 
@@ -323,6 +329,7 @@ private:
     std::unique_ptr<Camera>         wrist_;
     bool                            streaming_ = false;
     std::shared_ptr<detail::LeaderExchange> exchange_;
+    bool start_exchange_(unsigned imu_hz, unsigned encoder_hz, unsigned exchange_hz, bool fallback_to_streaming, unsigned divisor);
     void stop_exchange_() noexcept;
     GripperPosition                 pos_map_;             // raw<->position, cached
     bool                            pos_map_loaded_ = false;
