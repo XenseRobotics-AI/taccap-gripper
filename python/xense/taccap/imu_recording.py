@@ -1,0 +1,594 @@
+"""Strict two-wrist IMU V3 recording. No clock extrapolation or synthetic samples."""
+
+import csv
+import hashlib
+import json
+import math
+import os
+import queue
+import secrets
+import statistics
+import struct
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from . import Cmd
+
+AXES = "ax ay az gx gy gz".split()
+RAW = ["raw_" + k for k in AXES]
+HEADER = (
+    "seq mcu_us arrival_ns callback_ns session flags is64 valid discontinuity".split()
+    + AXES
+    + RAW
+    + "accel_fs gyro_fs saturation_mask temperature_c sample_index".split()
+)
+
+
+def _check(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def probe_clock(gripper, count=3):
+    """Call from a control thread. Record the complete RTT bracket for every request."""
+    out = []
+    for _ in range(count):
+        request = struct.pack("<Q", secrets.randbits(64) or 1)
+        left = time.monotonic_ns()
+        ack = gripper.transport.send_cmd(Cmd.TimeSession, request, 500)
+        right = time.monotonic_ns()
+        _check(not ack.is_nack and len(ack.data) == 16, "Invalid TimeSession reply")
+        us, session = struct.unpack("<QQ", bytes(ack.data))
+        out.append([left, right, us, session])
+    return out
+
+
+def wall_probe():
+    a = time.monotonic_ns()
+    b = time.time_ns()
+    c = time.monotonic_ns()
+    return [(a + c) // 2, b, c - a]
+
+
+def utc_offset(probes, limit_ns=1_000_000):
+    """One common UTC epoch for both devices, video and host-stamped anchors."""
+    offsets = [wall - mono for mono, wall, width in probes if 0 <= width <= limit_ns]
+    _check(
+        len(offsets) >= 2 and max(offsets) - min(offsets) <= limit_ns,
+        "Host UTC step or insufficient stable probes",
+    )
+    return statistics.median_low(offsets)
+
+
+def _percentile(values, p):
+    return sorted(values)[math.ceil(p * len(values)) - 1]
+
+
+class ClockMap:
+    """Fit MCU microseconds to host monotonic nanoseconds using burst minima.
+
+    Fit only centered differences, retaining integer epoch precision. A broken
+    clock must fail rather than produce adjusted, apparently monotone samples.
+    """
+
+    def __init__(
+        self, groups, session, *, max_rtt_ns=5_000_000, max_residual_ns=1_000_000
+    ):
+        points = []
+        seen = 0
+        _check(session and len(groups) >= 3, "Need start, in-stream and end probes")
+        for group in groups:
+            _check(
+                group and all(s == session and r >= left for left, r, _, s in group),
+                "Clock session changed",
+            )
+            seen += len(group)
+            left, r, u, _ = min(group, key=lambda x: x[1] - x[0])
+            if r - left > max_rtt_ns:
+                continue
+            _check(not points or u > points[-1][0], "MCU clock reset")
+            points.append((u, (left + r) // 2, r - left))
+        _check(len(points) >= 3, "Not enough low-RTT probes")
+        self.lo, self.origin, _ = points[0]
+        self.hi = points[-1][0]
+        xs = [p[0] - self.lo for p in points]
+        ys = [p[1] - self.origin for p in points]
+        x0 = statistics.fmean(xs)
+        y0 = statistics.fmean(ys)
+        self.scale = sum((x - x0) * (y - y0) for x, y in zip(xs, ys)) / sum(
+            (x - x0) ** 2 for x in xs
+        )
+        self.shift = y0 - self.scale * x0
+        _check(990 < self.scale < 1010, "Implausible MCU clock scale")
+        residual = [abs(self(u) - mid) for u, mid, _ in points]
+        rtts = [p[2] for p in points]
+        self.report = dict(
+            used=len(points),
+            rejected=seen - len(points),
+            ppm=(self.scale / 1000 - 1) * 1e6,
+            origin_us=self.lo,
+            origin_ns=self.origin,
+            scale=self.scale,
+            shift_ns=self.shift,
+            end_us=self.hi,
+            rtt_p95_ns=_percentile(rtts, 0.95),
+            rtt_max_ns=max(rtts),
+            residual_p95_ns=_percentile(residual, 0.95),
+            residual_p99_ns=_percentile(residual, 0.99),
+            residual_max_ns=max(residual),
+            max_bracket_violation_ns=max(
+                0, max(e - r // 2 for e, r in zip(residual, rtts))
+            ),
+        )
+        _check(max(residual) <= max_residual_ns, "Clock mapping residual too large")
+
+    def __call__(self, mcu_us):
+        _check(self.lo <= mcu_us <= self.hi, "Sample outside clock probes")
+        return self.origin + round((mcu_us - self.lo) * self.scale + self.shift)
+
+
+class ImuWriter:
+    """Start before subscribing. Unsubscribe/drain the SDK before closing.
+    A failed writer never blocks the callback or silently loses data.
+    """
+
+    def __init__(self, path, capacity=20000):
+        _check(capacity > 0, "Invalid IMU queue size")
+        self.queue = queue.Queue(capacity)
+        self.count = 0
+        self.error = None
+        self.closed = False
+        self.file = Path(path).open("x", buffering=512 * 1024, newline="")
+        self.thread = threading.Thread(target=self._save, daemon=True)
+        self.thread.start()
+
+    def __call__(self, sample):
+        if self.closed:
+            self.error = RuntimeError("Late IMU callback")
+        elif self.error is None:
+            try:
+                self.queue.put_nowait((sample, time.monotonic_ns()))
+            except queue.Full:
+                self.error = RuntimeError("IMU writer queue full")
+
+    def _save(self):
+        try:
+            with self.file as f:
+                w = csv.writer(f, lineterminator="\n")
+                w.writerow(HEADER)
+                while (pair := self.queue.get()) is not None:
+                    x, now = pair
+                    w.writerow(
+                        [
+                            x.seq,
+                            x.mcu_timestamp_us,
+                            round(x.host_time * 1e9),
+                            now,
+                            x.boot_session_id,
+                            x.valid_flag,
+                            int(x.timestamp_is_64bit),
+                            int(x.timestamp_valid),
+                            int(x.timestamp_discontinuity),
+                            *x.accel_mps2,
+                            *x.gyro_radps,
+                            *x.accel_raw,
+                            *x.gyro_raw,
+                            x.accel_fs,
+                            x.gyro_fs,
+                            x.saturation_mask,
+                            x.temperature_c,
+                            self.count,
+                        ]
+                    )
+                    self.count += 1
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception as exc:
+            self.error = exc
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            while self.thread.is_alive():
+                try:
+                    self.queue.put(None, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+            self.thread.join()
+        if self.error is not None:
+            raise RuntimeError("IMU write incomplete") from self.error
+        return self.count
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+def _sha(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _json(path, obj):
+    path.write_text(
+        json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+        encoding="utf8",
+    )
+
+
+def _verify_segment(cap, role):
+    info = cap[role]
+    a, b, d = info["start"], info["finish"], info["trace"]
+    _check(cap["imu_format"] == 3 and 1 <= cap["divisor"] <= 11, "Require native V3")
+    _check(
+        b["ready"]
+        and b["sealed"]
+        and not b["fault"]
+        and b["generation"]
+        and a["generation"] == b["generation"] == d["generation"]
+        and a["session"] == b["session"] == d["session"],
+        "Unsealed or discontinuous segment",
+    )
+    _check(
+        b["divisor"] == cap["divisor"]
+        and d["config_valid"]
+        and d["accel_div"] == d["gyro_div"] == b["divisor"] - 1
+        and d["odr_align"] == 1
+        and d["version"] == 1
+        and d["role"] == (1 if role == "master" else 2)
+        and d["build_id"] == cap["firmware_commit"]
+        and len(d["build_id"]) == 40,
+        "Firmware or sensor configuration mismatch",
+    )
+    _check(
+        b["valid_records"] == b["published"] == cap["counts"][role] > 1
+        and not info["callback_errors"]
+        and not any(b[k] for k in ("queue_drops", "fifo_overflows", "read_errors"))
+        and not d["queue_pending"],
+        "Incomplete IMU stream",
+    )
+    for key in (
+        "queue_dropped",
+        "control_queue_dropped",
+        "callback_exceptions",
+        "crc_errors",
+        "ack_timeouts",
+    ):
+        if "transport_before" in info:
+            _check(
+                info["transport_after"][key] == info["transport_before"][key],
+                "Transport fault: " + key,
+            )
+    _check(
+        not any(
+            d[k]
+            for k in ("spi_errors", "fifo_restarts", "event_overflows", "reinit_count")
+        ),
+        "Sensor transport failure or restart",
+    )
+    _check(
+        d["drdy_events"] > 0
+        and d["period_q8"] > 0
+        and d["queue_capacity"] > 0
+        and d["queue_high_water"] <= d["queue_capacity"],
+        "Missing IMU timing or queue evidence",
+    )
+    if "exchange" in info:
+        _check(
+            not any(
+                info["exchange"][k]
+                for k in (
+                    "records_dropped" if role == "master" else "imu_dropped",
+                    "malformed",
+                    "timeouts",
+                    "nacks",
+                )
+            ),
+            "Exchange data loss",
+        )
+    return ClockMap([info["pre"], *info["during"], info["post"]], b["session"])
+
+
+def _export_samples(path, target, info, clock, offset):
+    status = info["finish"]
+    trace = info["trace"]
+    af = (trace["accel_cfg"] >> 1) & 3
+    gf = (trace["gyro_cfg"] >> 1) & 3
+    factors = [(2 << af) * 9.80665 / 32768] * 3 + [
+        (250 << gf) * math.pi / (180 * 32768)
+    ] * 3
+    n = 0
+    sums = [0.0] * 6
+    squares = [0.0] * 6
+    gravity = gyro2 = peak = 0.0
+    intervals = {}
+    dt_min, dt_max = 2**63, 0
+    previous_us = previous_ns = None
+    first_ns = None
+    with path.open(newline="") as f, target.open("x", newline="") as out:
+        reader = csv.DictReader(f)
+        _check(reader.fieldnames == HEADER, "Unexpected IMU record header")
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(["time_ns", *AXES])
+        for row in reader:
+            us = int(row["mcu_us"])
+            seq = int(row["seq"])
+            ns = clock(us) + offset
+            _check(
+                int(row["sample_index"]) == n
+                and seq == (status["first_seq"] + n) % 65536
+                and int(row["session"]) == status["session"],
+                "Sequence/session mismatch",
+            )
+            _check(
+                0 < ns < 2**63
+                and int(row["flags"]) & 3 == 3
+                and row["is64"] == row["valid"] == "1"
+                and row["discontinuity"] == "0",
+                "Invalid timestamp or axes",
+            )
+            if n:
+                dt = us - previous_us
+                _check(
+                    ns > previous_ns and 0 < dt <= 1500000 * status["divisor"] / 1125,
+                    "Time discontinuity",
+                )
+                intervals[dt] = intervals.get(dt, 0) + 1
+                dt_min = min(dt_min, dt)
+                dt_max = max(dt_max, dt)
+            else:
+                first_ns = ns
+                _check(us == status["first_us"], "First timestamp mismatch")
+            _check(
+                int(row["accel_fs"]) == af and int(row["gyro_fs"]) == gf,
+                "Range changed",
+            )
+            raw = [int(row[k]) for k in RAW]
+            _check(
+                not int(row["saturation_mask"])
+                and all(-32768 < x < 32767 for x in raw),
+                "Raw endpoint or clipping",
+            )
+            values = [float(row[k]) for k in AXES]
+            for i, (x, v, k) in enumerate(zip(raw, values, factors)):
+                _check(
+                    math.isfinite(v)
+                    and math.isclose(x * k, v, rel_tol=3e-7, abs_tol=1e-8),
+                    "Invalid SI conversion",
+                )
+                sums[i] += v
+                squares[i] += v * v
+            gravity += math.hypot(*values[:3])
+            gyro = math.hypot(*values[3:])
+            gyro2 += gyro * gyro
+            peak = max(peak, gyro)
+            writer.writerow([ns, *values])
+            n += 1
+            previous_ns, previous_us = ns, us
+    _check(
+        n == status["published"]
+        and previous_us == status["last_us"]
+        and seq == status["last_seq"],
+        "Raw file truncated or wrong tail",
+    )
+    rate = (n - 1) * 1e6 / (previous_us - status["first_us"])
+    _check(
+        rate >= 100 and abs(rate * status["divisor"] / 1125 - 1) <= 0.05,
+        "IMU rate outside test profile",
+    )
+
+    def interval_percentile(p):
+        rank = math.ceil(p * (n - 1))
+        for interval, k in sorted(intervals.items()):
+            rank -= k
+            if rank <= 0:
+                return interval
+        raise ValueError("Missing sample intervals")
+
+    # Reopen after close so a full count in memory cannot certify a short file.
+    with target.open(newline="") as saved:
+        rows = csv.reader(saved)
+        _check(next(rows) == ["time_ns", *AXES], "Wrong IMU columns")
+        verified = last = 0
+        for line in rows:
+            stamp = int(line[0])
+            _check(
+                len(line) == 7 and stamp > last and (verified or stamp == first_ns),
+                "Invalid saved IMU row",
+            )
+            verified += 1
+            last = stamp
+        _check(verified == n and last == previous_ns, "Saved IMU length mismatch")
+    return dict(
+        rows=n,
+        verified_rows=verified,
+        timing_warnings={
+            k: trace[k]
+            for k in ("drdy_late", "drdy_missed", "clock_bounds")
+            if trace[k]
+        },
+        calibration_verified=bool(trace["calibration_valid"]),
+        first_ns=first_ns,
+        last_ns=previous_ns,
+        measured_hz=rate,
+        mapped_hz=(n - 1) * 1e9 / (previous_ns - first_ns),
+        dt_min_us=dt_min,
+        dt_p50_us=interval_percentile(0.50),
+        dt_p95_us=interval_percentile(0.95),
+        dt_p99_us=interval_percentile(0.99),
+        gyro_mean_norm_radps=math.hypot(*sums[3:]) / n,
+        dt_max_us=dt_max,
+        gravity_mean_mps2=gravity / n,
+        gyro_rms_radps=math.sqrt(gyro2 / n),
+        gyro_peak_radps=peak,
+        axis_mean=[s / n for s in sums],
+        axis_std=[
+            math.sqrt(max(0, q / n - (s / n) ** 2)) for s, q in zip(sums, squares)
+        ],
+        clock=clock.report,
+        trace=trace,
+        finish=status,
+    )
+
+
+def _export_frames(path, target, offset, quality):
+    prev = seq = None
+    soe = n = 0
+    with path.open(newline="") as f, target.open("x", newline="") as out:
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(["seq", "time_ns", "v4l2_flags"])
+        for row in csv.DictReader(f):
+            i = int(row["seq"])
+            ns = int(row["mono_ns"]) + offset
+            flags = int(row["flags"])
+            _check(
+                flags & 0xE000 == 0x2000
+                and not (flags & 0x40)
+                and not int(row["error"])
+                and int(row["bytes"]) > 0,
+                "Invalid V4L2 frame or clock",
+            )
+            _check(
+                prev is None or (i == (seq + 1) % 2**32 and ns > prev),
+                "Video sequence or time gap",
+            )
+            _check(
+                quality["first_ns"] <= ns <= quality["last_ns"],
+                "IMU does not cover video",
+            )
+            if n == 0:
+                quality["frame_first_ns"] = ns
+            writer.writerow([i, ns, flags])
+            soe += int(flags & 0x70000 == 0x10000)
+            n += 1
+            prev, seq = ns, i
+    _check(n >= 2, "Missing video timestamps")
+    quality.update(frames=n, soe_flags=soe, frame_last_ns=prev)
+
+
+def _extrinsic(t):
+    _check(
+        len(t) == 4
+        and all(len(r) == 4 and all(math.isfinite(x) for x in r) for r in t)
+        and list(t[3]) == [0, 0, 0, 1],
+        "Invalid T_cam_imu",
+    )
+    a, b, c = [r[:3] for r in t[:3]]
+    cross = [
+        a[(i + 1) % 3] * b[(i + 2) % 3] - a[(i + 2) % 3] * b[(i + 1) % 3]
+        for i in range(3)
+    ]
+    _check(
+        all(abs(math.hypot(*v) - 1) < 1e-5 for v in (a, b, c))
+        and abs(sum(x * y for x, y in zip(a, b))) < 1e-5
+        and math.dist(c, cross) < 1e-5,
+        "T_cam_imu must be a rigid right-handed transform",
+    )
+
+
+def export_wrist(
+    source, destination, capture, *, bindings=None, world_anchor_mono_ns=None
+):
+    """Publish both wrists together after validation. Keep the raw directory.
+    In side-bound mode require per-device measured extrinsics and a host-stamped anchor.
+    This never certifies the head camera/IMU or supplies invented calibration values.
+    """
+    source, dest = Path(source), Path(destination)
+    if dest.exists():
+        raise FileExistsError(dest)
+    roles = ("master", "slave")
+    offset = utc_offset(capture["host_clock"])
+    if bindings is not None:
+        _check(
+            set(bindings) == set(roles)
+            and {bindings[r]["side"] for r in roles} == {"left", "right"}
+            and capture["master"].get("camera_serial")
+            != capture["slave"].get("camera_serial")
+            and type(world_anchor_mono_ns) is int,
+            "Missing wrist bindings or anchor",
+        )
+    metadata = dict(
+        imu={},
+        clock="Unix UTC ns",
+        host_offset_ns=offset,
+        scope="wrists_only",
+        firmware_commit=capture["firmware_commit"],
+        sdk_commit=capture["sdk_commit"],
+        notes="One aligned six-axis FIFO record per row. Gravity retained. No resampling or interpolation.",
+    )
+    if world_anchor_mono_ns is not None:
+        _check(
+            type(world_anchor_mono_ns) is int
+            and 0 < world_anchor_mono_ns + offset < 2**63,
+            "Invalid host monotonic anchor",
+        )
+        metadata["world_anchor"] = {"time_ns": world_anchor_mono_ns + offset}
+    quality = {}
+    _check(capture["master"]["sn"] != capture["slave"]["sn"], "Duplicate device")
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".imu-") as tmp:
+        stage = Path(tmp)
+        for role in roles:
+            clock = _verify_segment(capture, role)
+            info = capture[role]
+            label = role
+            item = dict(
+                serial=info["sn"],
+                axes="device = (-chip_y, chip_x, chip_z)",
+                units=["m/s^2", "rad/s"],
+            )
+            if bindings is not None:
+                binding = bindings[role]
+                _check(binding["serial"] == info["sn"], "Calibration serial mismatch")
+                _check(
+                    info.get("camera_serial")
+                    and binding["camera_serial"] == info["camera_serial"],
+                    "Wrong camera calibration",
+                )
+                item["camera_serial"] = info["camera_serial"]
+                _extrinsic(binding["T_cam_imu"])
+                label = "umi_" + binding["side"]
+                item.update(T_cam_imu=binding["T_cam_imu"])
+            item["file"] = f"imu_{label}.csv"
+            raw = source / f"raw_{role}.csv"
+            frames = source / f"frames_{role}.csv"
+            q = _export_samples(raw, stage / item["file"], info, clock, offset)
+            _export_frames(frames, stage / f"video_{label}_timestamps.csv", offset, q)
+            if capture.get("stationary"):
+                _check(
+                    abs(q["gravity_mean_mps2"] / 9.80665 - 1) <= 0.02
+                    and q["gyro_mean_norm_radps"] <= 0.01,
+                    "Stationary gravity or angular rate outside screening limits",
+                )
+            if bindings is not None:
+                _check(
+                    q["calibration_verified"] and info["trace"]["clock_locked"],
+                    "Unverified hardware offsets or clock not locked",
+                )
+            q.update(raw_sha256=_sha(raw), frames_sha256=_sha(frames))
+            item["update_rate"] = q["mapped_hz"]
+            quality[role] = q
+            metadata["imu"][label] = item
+        _check(
+            max(q["first_ns"] for q in quality.values())
+            <= min(q["frame_first_ns"] for q in quality.values())
+            and min(q["last_ns"] for q in quality.values())
+            >= max(q["frame_last_ns"] for q in quality.values()),
+            "Both IMUs must span the full video interval",
+        )
+        _json(stage / "quality.json", quality)
+        _json(stage / "metadata.json", metadata)
+        _json(stage / "capture.json", capture)
+        files = sorted(stage.iterdir())
+        (stage / "SHA256SUMS").write_text(
+            "".join(f"{_sha(p)}  {p.name}\n" for p in files)
+        )
+        stage.rename(dest)
+    return quality

@@ -80,6 +80,25 @@ struct IMU::Capture {
     }
 };
 
+protocol::NativeImuTrace IMU::native_trace(uint32_t generation) {
+    std::vector<uint8_t> req(5);
+    req[0] = 3;
+    std::memcpy(req.data() + 1, &generation, sizeof(generation));
+    auto ack = t_.send_cmd(protocol::Cmd::NativeImuStatus, req, std::chrono::milliseconds(250));
+    protocol::NativeImuTrace t{};
+    if (ack.is_nack || ack.data.size() != sizeof(t))
+        throw ProtocolError("Native IMU trace unsupported or malformed");
+    std::memcpy(&t, ack.data.data(), sizeof(t));
+    if (t.version != 1 || (generation && t.generation != generation) ||
+        (t.role != 1 && t.role != 2) || t.config_valid > 1 || t.calibration_valid > 1 ||
+        t.clock_locked > 1 || t.reserved || t.queue_pending > t.queue_high_water ||
+        t.queue_high_water > t.queue_capacity ||
+        (t.config_valid && (t.odr_align != 1 || t.accel_div != t.gyro_div ||
+         t.accel_div >= protocol::NATIVE_IMU_MAX_DIVISOR || !t.period_q8)))
+        throw ProtocolError("Native IMU trace version, generation or configuration mismatch");
+    return t;
+}
+
 protocol::NativeImuStatus IMU::query_native_(bool seal, uint32_t generation) {
     std::vector<uint8_t> req(5);
     req[0] = uint8_t(seal);

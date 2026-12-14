@@ -1,0 +1,261 @@
+"""Offline tests. No serial devices, cameras or host clock changes."""
+
+import csv
+import json
+from types import SimpleNamespace
+
+import pytest
+from xense.taccap import NativeImuTrace
+from xense.taccap import imu_recording as rec
+
+SID = 2**63 + 7
+MONO = 2**49
+UTC = 1_800_000_000_000_000_000
+
+
+def probes(us):
+    mid = MONO + us * 1000 + round(us * 0.01)
+    return [[mid - 30000, mid + 30000, us, SID], [mid - 20000, mid + 8000000, us, SID]]
+
+
+def test_map():
+    assert NativeImuTrace
+    clock = rec.ClockMap([probes(t) for t in (1, 500001, 1000001)], SID)
+    assert clock(100001) == MONO + 100002000
+    assert clock.report["ppm"] == pytest.approx(10)
+    assert clock.report["rejected"] == 3
+    with pytest.raises(ValueError):
+        clock(0)
+    with pytest.raises(ValueError):
+        rec.ClockMap([probes(0), probes(500000), probes(999999)], SID + 1)
+    with pytest.raises(ValueError):
+        rec.utc_offset([[0, UTC, 20], [20, UTC + 50000000, 40]])
+
+
+def make_run(root):
+    c = dict(
+        host_clock=[[MONO, UTC, 20], [MONO + 100000000, UTC + 100000000, 30]],
+        counts={},
+        divisor=1,
+        imu_format=3,
+        firmware_commit="f" * 40,
+        sdk_commit="a" * 40,
+    )
+    for i, role in enumerate(("master", "slave"), 1):
+        with rec.ImuWriter(root / f"raw_{role}.csv") as writer:
+            for k in range(4):
+                writer(
+                    SimpleNamespace(
+                        seq=(65534 + k) % 65536,
+                        mcu_timestamp_us=1000 + 889 * k,
+                        host_time=0.001,
+                        boot_session_id=SID,
+                        valid_flag=11,
+                        timestamp_is_64bit=True,
+                        timestamp_valid=True,
+                        timestamp_discontinuity=False,
+                        accel_mps2=(0, 0, 9.80665),
+                        gyro_radps=(0, 0, 0),
+                        accel_raw=(0, 0, 4096),
+                        gyro_raw=(0, 0, 0),
+                        accel_fs=2,
+                        gyro_fs=3,
+                        saturation_mask=0,
+                        temperature_c=26.5,
+                    )
+                )
+        c["counts"][role] = writer.count
+        status = dict(
+            generation=4,
+            session=SID,
+            ready=True,
+            sealed=True,
+            fault=False,
+            divisor=1,
+            queue_drops=0,
+            valid_records=4,
+            published=4,
+            first_us=1000,
+            last_us=3667,
+            first_seq=65534,
+            last_seq=1,
+            fifo_overflows=0,
+            read_errors=0,
+        )
+        trace = dict(
+            version=1,
+            role=i,
+            generation=4,
+            session=SID,
+            build_id="f" * 40,
+            accel_cfg=5,
+            gyro_cfg=7,
+            accel_div=0,
+            gyro_div=0,
+            spi_errors=0,
+            fifo_restarts=0,
+            event_overflows=0,
+            reinit_count=0,
+            drdy_events=4,
+            period_q8=227584,
+            queue_capacity=512,
+            queue_high_water=4,
+            drdy_late=0,
+            drdy_missed=0,
+            clock_bounds=0,
+            calibration_valid=1,
+            clock_locked=1,
+            config_valid=1,
+            odr_align=1,
+            queue_pending=0,
+        )
+        c[role] = dict(
+            start=status.copy(),
+            finish=status,
+            trace=trace,
+            sn=role,
+            camera_serial="camera-" + role,
+            pre=probes(10),
+            during=[probes(2300)],
+            post=probes(5000),
+            callback_errors=[],
+        )
+        (root / f"frames_{role}.csv").write_text(
+            f"seq,mono_ns,deque_ns,bytes,flags,error\n0,{MONO + 1100000},0,100,73729,0\n1,{MONO + 3500000},0,100,73729,0\n"
+        )
+    return c
+
+
+def test_export(tmp_path):
+    c = make_run(tmp_path)
+    output = tmp_path / "derived"
+    rec.export_wrist(tmp_path, output, c)
+    rows = list(csv.reader((output / "imu_master.csv").open()))
+    assert rows[0] == ["time_ns", "ax", "ay", "az", "gx", "gy", "gz"]
+    assert len(rows) == 5 and int(rows[1][0]) == UTC + 1000010
+    assert json.loads((output / "quality.json").read_text())["slave"]["rows"] == 4
+    assert not (output / "imu_umi_left.csv").exists()
+    assert (output / "SHA256SUMS").exists()
+    with pytest.raises(FileExistsError):
+        rec.export_wrist(tmp_path, output, c)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "count",
+        "drop",
+        "session",
+        "seq",
+        "range",
+        "time",
+        "video",
+        "utc",
+        "config",
+        "callback",
+        "build",
+        "saturation",
+    ],
+)
+def test_reject(tmp_path, bad):
+    c = make_run(tmp_path)
+    s = c["slave"]
+    if bad == "count":
+        s["finish"]["published"] += 1
+    if bad == "drop":
+        s["finish"]["queue_drops"] = 1
+    if bad == "session":
+        s["trace"]["session"] += 1
+    if bad == "config":
+        s["trace"]["gyro_cfg"] = 5
+    if bad == "callback":
+        s["callback_errors"].append("write")
+    if bad == "build":
+        s["trace"]["build_id"] = "e" * 40
+    if bad == "utc":
+        c["host_clock"][1][1] += 100000000
+    if bad == "video":
+        p = tmp_path / "frames_slave.csv"
+        p.write_text(p.read_text().replace(str(MONO + 3500000), str(MONO + 7000000)))
+    if bad in ("seq", "range", "time", "saturation"):
+        p = tmp_path / "raw_slave.csv"
+        rows = list(csv.reader(p.open()))
+        field = {
+            "seq": "seq",
+            "range": "gyro_fs",
+            "time": "mcu_us",
+            "saturation": "saturation_mask",
+        }[bad]
+        rows[2][rows[0].index(field)] = "1"
+        with p.open("w") as f:
+            csv.writer(f).writerows(rows)
+    with pytest.raises(ValueError):
+        rec.export_wrist(tmp_path, tmp_path / "out", c)
+    assert not (tmp_path / "out").exists()
+
+
+def test_bound_wrist_export(tmp_path):
+    c = make_run(tmp_path)
+    transform = [[1, 0, 0, 0.02], [0, 1, 0, 0], [0, 0, 1, 0.1], [0, 0, 0, 1]]
+    binding = {
+        r: dict(side=s, serial=r, camera_serial="camera-" + r, T_cam_imu=transform)
+        for r, s in (("master", "right"), ("slave", "left"))
+    }
+    dst = tmp_path / "customer"
+    with pytest.raises(ValueError):
+        rec.export_wrist(tmp_path, dst, c, bindings=binding)
+    rec.export_wrist(
+        tmp_path, dst, c, bindings=binding, world_anchor_mono_ns=MONO + 2_000_000
+    )
+    meta = json.loads((dst / "metadata.json").read_text())
+    assert meta["world_anchor"]["time_ns"] == UTC + 2_000_000
+    assert meta["imu"]["umi_left"]["serial"] == "slave"
+    assert (dst / "imu_umi_left.csv").exists() and (dst / "imu_umi_right.csv").exists()
+    assert meta["imu"]["umi_right"]["T_cam_imu"] == transform
+    transform[0][0] = -1
+    with pytest.raises(ValueError):
+        rec.export_wrist(
+            tmp_path, tmp_path / "other", c, bindings=binding, world_anchor_mono_ns=MONO
+        )
+
+
+def test_writer_failure_visible(tmp_path):
+    with pytest.raises(RuntimeError, match="write incomplete"):
+        with rec.ImuWriter(tmp_path / "broken.csv") as writer:
+            writer(object())
+
+
+def test_time_quality_and_overflow(tmp_path):
+    c = make_run(tmp_path)
+    c["master"]["exchange"] = dict(records_dropped=0, malformed=0, nacks=0, timeouts=0)
+    c["slave"]["exchange"] = dict(imu_dropped=0, malformed=0, nacks=0, timeouts=0)
+    c["slave"]["trace"]["drdy_missed"] = 1
+    quality = rec.export_wrist(tmp_path, tmp_path / "out", c)
+    assert quality["slave"]["timing_warnings"] == {"drdy_missed": 1}
+    c["slave"]["trace"]["event_overflows"] = 1
+    with pytest.raises(ValueError, match="restart"):
+        rec.export_wrist(tmp_path, tmp_path / "bad", c)
+
+
+def test_clock_residual():
+    groups = [probes(t) for t in (0, 500000, 1000000)]
+    for sample in groups[1]:
+        sample[0] += 2_000_000
+        sample[1] += 2_000_000
+    with pytest.raises(ValueError, match="residual"):
+        rec.ClockMap(groups, SID)
+
+
+def test_stationary_profile_is_explicit(tmp_path):
+    c = make_run(tmp_path)
+    c["stationary"] = True
+    path = tmp_path / "raw_master.csv"
+    rows = list(csv.reader(path.open()))
+    for row in rows[1:]:
+        row[rows[0].index("raw_az")] = "0"
+        row[rows[0].index("az")] = "0"
+    with path.open("w") as f:
+        csv.writer(f).writerows(rows)
+    with pytest.raises(ValueError, match="gravity"):
+        rec.export_wrist(tmp_path, tmp_path / "bad", c)
+    assert not (tmp_path / "bad").exists()

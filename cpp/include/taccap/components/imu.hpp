@@ -60,6 +60,10 @@ public:
 
     explicit IMU(bus::Transport& transport);
 
+    // Generation zero identifies the build even before streaming. Older firmware
+    // rejects this optional request and remains usable through the existing APIs.
+    protocol::NativeImuTrace native_trace(uint32_t generation);
+
     // Negotiate time format, then GetImu/GetImuV2. Timeout is per command
     // (plus transport retries). Throws on timeout / NACK / size mismatch.
     ImuSampleV3 read_once_v3(std::chrono::milliseconds timeout = std::chrono::milliseconds{100});

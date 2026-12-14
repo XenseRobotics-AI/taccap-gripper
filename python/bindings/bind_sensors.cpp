@@ -6,6 +6,9 @@
 // bindings_common.hpp for why the call order in bind_components() matters.
 
 #include "bindings_common.hpp"
+#include <algorithm>
+#include <cstring>
+
 
 namespace xense::taccap::python {
 
@@ -132,10 +135,49 @@ void bind_sensors(py::module_& m) {
                                "or not 8-bit 3-channel.");
 
     // ---- IMU ------------------------------------------------------------
+    using Trace = protocol::NativeImuTrace;
+    py::class_<Trace>(m, "NativeImuTrace")
+        .def_readonly("version", &Trace::version)
+        .def_readonly("role", &Trace::role)
+        .def_readonly("config_valid", &Trace::config_valid)
+        .def_readonly("calibration_valid", &Trace::calibration_valid)
+        .def_readonly("generation", &Trace::generation)
+        .def_readonly("session", &Trace::session)
+        .def_readonly("accel_cfg", &Trace::accel_cfg)
+        .def_readonly("gyro_cfg", &Trace::gyro_cfg)
+        .def_readonly("accel_div", &Trace::accel_div)
+        .def_readonly("gyro_div", &Trace::gyro_div)
+        .def_readonly("odr_align", &Trace::odr_align)
+        .def_readonly("clock_locked", &Trace::clock_locked)
+        .def_readonly("last_reason", &Trace::last_reason)
+        .def_readonly("period_q8", &Trace::period_q8)
+        .def_readonly("drdy_events", &Trace::drdy_events)
+        .def_readonly("drdy_late", &Trace::drdy_late)
+        .def_readonly("drdy_missed", &Trace::drdy_missed)
+        .def_readonly("clock_bounds", &Trace::clock_bounds)
+        .def_readonly("spi_errors", &Trace::spi_errors)
+        .def_readonly("fifo_restarts", &Trace::fifo_restarts)
+        .def_readonly("event_overflows", &Trace::event_overflows)
+        .def_readonly("reinit_count", &Trace::reinit_count)
+        .def_readonly("model_records", &Trace::model_records)
+        .def_readonly("temperature_age_us", &Trace::temperature_age_us)
+        .def_readonly("queue_high_water", &Trace::queue_high_water)
+        .def_readonly("queue_capacity", &Trace::queue_capacity)
+        .def_readonly("queue_pending", &Trace::queue_pending)
+        .def_property_readonly("build_id", [](const Trace& s) {
+            return std::string(s.build_id, std::find(s.build_id, s.build_id + sizeof(s.build_id), char(0)));
+        })
+        .def_property_readonly("offset_words", [](const Trace& s) {
+            std::array<uint16_t, 6> words;
+            std::memcpy(words.data(), s.offset_words, sizeof(words));
+            return words;
+        });
     py::class_<IMU>(m, "IMU",
         "Inertial unit: accelerometer, gyroscope, magnetometer and temperature.\n\n"
         "read_once() polls a single sample over the command channel; on_data()\n"
         "subscribes to the stream that start_streaming() drives.")
+        .def("native_trace", &IMU::native_trace, py::arg("generation") = 0,
+             py::call_guard<py::gil_scoped_release>())
         .def("read_once_v3", [](IMU& self, unsigned timeout_ms) {
             py::gil_scoped_release release;
             return self.read_once_v3(std::chrono::milliseconds(timeout_ms));

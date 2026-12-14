@@ -1,0 +1,346 @@
+"""Dual V3 bench, no motion or firmware update. Linux V4L2 and local SDK required."""
+
+import argparse
+import csv
+import hashlib
+import json
+import shutil
+import subprocess
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+from xense import taccap as t
+from xense.taccap import imu_recording as rec
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def fields(obj):
+    return {
+        k: getattr(obj, k)
+        for k in dir(obj)
+        if not k.startswith("_")
+        and isinstance(getattr(obj, k), (int, float, str, list, tuple))
+    }
+
+
+def inspect_pair(stack, config):
+    ports = [
+        str(Path(config[r][key]).resolve(strict=True))
+        for r in ("master", "slave")
+        for key in ("port", "video")
+    ]
+    require(len(set(ports)) == 4, "Duplicated serial or video node")
+    busy = subprocess.run(["fuser", *ports], capture_output=True)
+    require(
+        busy.returncode == 1 and not busy.stdout.strip() and not busy.stderr.strip(),
+        "Device busy or fuser failed",
+    )
+    dev = {}
+    for i, (role, cls) in enumerate(
+        (("master", t.LeaderGripper), ("slave", t.FollowerGripper)), 1
+    ):
+        spec = config[role]
+        require(
+            spec["camera_serial"] and spec["camera_serial"] in Path(spec["video"]).name,
+            "Use the serial-specific camera path under /dev/v4l/by-id",
+        )
+        g = stack.enter_context(cls(mcu_device=spec["port"], open_cameras=False))
+        require(
+            g.firmware_sn == spec["sn"] and g.ota.get_status().state == 0,
+            "Wrong device or OTA in progress",
+        )
+        trace = g.imu.native_trace()
+        require(
+            trace.role == i and trace.build_id == config["firmware_commit"],
+            "Wrong firmware build or role",
+        )
+        sample = g.imu.read_once_v3(timeout_ms=500)
+        require(
+            sample.timestamp_valid
+            and sample.valid_flag & 3 == 3
+            and (sample.accel_fs, sample.gyro_fs) == (2, 3),
+            "Expected +/-8 g and +/-2000 dps V3",
+        )
+        require(g.native_imu_status().version == 1, "Unknown native status")
+        dev[role] = g
+        print(role, g.firmware_sn, trace.build_id, spec["video"], flush=True)
+    return dev
+
+
+def stop_camera(p):
+    if p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+
+def diagnostics(g):
+    d = g.exchange_diagnostics()
+    return dict(fields(d), imu_per_reply=list(d.imu_per_reply))
+
+
+def capture(root, config, seconds, d, frames, images, stationary=False):
+    require(
+        4 <= seconds <= 5400 and 1 <= d <= 11, "Invalid duration or hardware divisor"
+    )
+    root.mkdir(parents=True, exist_ok=False)
+    reserve = int((seconds + 12) * 1125 / d * 2 * 540 + 1_500_000_000)
+    if images:
+        reserve += seconds * 60 * 1_000_000
+    require(
+        shutil.disk_usage(root).free >= reserve,
+        f"Reserve {reserve} bytes before recording",
+    )
+    cap = dict(
+        imu_format=3,
+        divisor=d,
+        firmware_commit=config["firmware_commit"],
+        sdk_commit=config["sdk_commit"],
+        sdk=t.__version__,
+        host_clock=[],
+        counts={},
+        images=images,
+        stationary=stationary,
+        seconds=seconds,
+        sdk_binary_sha256=hashlib.sha256(
+            Path(t._taccap_native.__file__).read_bytes()
+        ).hexdigest(),
+    )
+    writers = {}
+    started = set()
+    cams = {}
+    try:
+        with ExitStack() as devices, ExitStack() as files:
+            dev = inspect_pair(devices, config)
+            cap["host_clock"].append(rec.wall_probe())
+            for r, g in dev.items():
+                spec = config[r]
+                version = g.firmware_version
+                info = cap[r] = dict(
+                    spec,
+                    callback_errors=[],
+                    during=[],
+                    pre=rec.probe_clock(g, 16),
+                    fw=f"{version.major}.{version.minor}.{version.patch}.{version.build}",
+                )
+                writers[r] = files.enter_context(rec.ImuWriter(root / f"raw_{r}.csv"))
+                sub = g.imu.on_data_v3(writers[r])
+                files.callback(g.imu.off, sub)
+                info["transport_before"] = fields(g.transport.stats)
+            cap["slave"]["control_before"] = fields(
+                dev["slave"].motor.control_stats(timeout_ms=500)
+            )
+            try:
+                for r, g in dev.items():
+                    cap[r]["start"] = fields(g.start_native_imu_v3(d, 100))
+                    started.add(r)
+                    require(
+                        g.exchange_diagnostics().protocol_version
+                        == (1 if r == "master" else 2),
+                        "Wrong exchange protocol",
+                    )
+                time.sleep(1)
+                for r, g in dev.items():
+                    require(writers[r].count > 0, "No samples after READY")
+                    cap[r]["during"].append(rec.probe_clock(g))
+                    f = files.enter_context((root / f"frames_{r}.csv").open("x"))
+                    args = [str(frames), config[r]["video"], str(seconds), "1080"]
+                    if images:
+                        folder = root / f"images_{r}"
+                        folder.mkdir()
+                        args.append(str(folder))
+                    cams[r] = subprocess.Popen(args, stdout=f)
+                    files.callback(stop_camera, cams[r])
+                start = time.monotonic()
+                tick = 0
+                with (root / "diagnostics.jsonl").open("x") as log:
+                    while any(p.poll() is None for p in cams.values()):
+                        time.sleep(0.25)
+                        tick += 1
+                        require(
+                            time.monotonic() - start < seconds + 8, "Camera timeout"
+                        )
+                        require(
+                            all(p.poll() in (None, 0) for p in cams.values()),
+                            "Camera read failure",
+                        )
+                        require(
+                            all(w.error is None for w in writers.values()),
+                            "Writer stopped",
+                        )
+                        if tick % 4:
+                            continue
+                        cap["host_clock"].append(rec.wall_probe())
+                        require(
+                            shutil.disk_usage(root).free >= 1_000_000_000,
+                            "Disk reserve reached",
+                        )
+                        snapshot = {r: diagnostics(g) for r, g in dev.items()}
+                        if tick % 40 == 0:
+                            for r, g in dev.items():
+                                status = g.native_imu_status()
+                                snapshot[r]["status"] = fields(status)
+                                snapshot[r]["trace"] = fields(
+                                    g.imu.native_trace(status.generation)
+                                )
+                                cap[r]["during"].append(rec.probe_clock(g))
+                                require(
+                                    not status.fault and not status.sealed,
+                                    "IMU capture fault",
+                                )
+                            print(
+                                "saved",
+                                {k: w.count for k, w in writers.items()},
+                                flush=True,
+                            )
+                        print(
+                            json.dumps([time.monotonic_ns(), snapshot]),
+                            file=log,
+                            flush=True,
+                        )
+                require(
+                    all(p.wait() == 0 for p in cams.values()), "Video capture failed"
+                )
+                time.sleep(1)
+                for r, g in dev.items():
+                    info = cap[r]
+                    info["diagnostics"] = diagnostics(g)
+                    info["exchange"] = fields(g.exchange_stats())
+                    info["finish"] = fields(g.finish_native_imu(timeout_ms=3000))
+                    started.remove(r)
+                    info["trace"] = fields(
+                        g.imu.native_trace(info["finish"]["generation"])
+                    )
+                    info["transport_after"] = fields(g.transport.stats)
+                    info["post"] = rec.probe_clock(g, 16)
+                cap["slave"]["control_after"] = fields(
+                    dev["slave"].motor.control_stats(timeout_ms=500)
+                )
+                cap["host_clock"].append(rec.wall_probe())
+            finally:
+                for r in started:
+                    g = dev[r]
+                    try:
+                        cap[r]["interrupted"] = fields(g.native_imu_status())
+                        cap[r]["failure_trace"] = fields(
+                            g.imu.native_trace(cap[r]["start"]["generation"])
+                        )
+                    except Exception as exc:
+                        cap[r]["trace_error"] = str(exc)
+                    try:
+                        g.stop_streaming()
+                    except Exception as exc:
+                        cap[r]["stop_error"] = str(exc)
+    finally:
+        cap["counts"] = {r: w.count for r, w in writers.items()}
+        for r, w in writers.items():
+            if w.error is not None:
+                cap[r]["callback_errors"].append(str(w.error))
+        (root / "capture.json").write_text(json.dumps(cap, indent=2, allow_nan=False))
+    return cap
+
+
+def audit(root, cap):
+    slave = cap["slave"]
+    require(
+        slave["control_before"]["deadline_miss_count"]
+        == slave["control_after"]["deadline_miss_count"],
+        "New control deadline miss",
+    )
+    for r in ("master", "slave"):
+        info = cap[r]
+        status = info["finish"]
+        trace = info["trace"]
+        require(
+            status["last_us"] - status["first_us"] >= cap["seconds"] * 1_000_000,
+            "Short IMU interval",
+        )
+        require(
+            trace["calibration_valid"] and trace["clock_locked"],
+            "Check offset registers or DRDY clock lock",
+        )
+        require(
+            (trace["accel_cfg"] >> 1 & 3, trace["gyro_cfg"] >> 1 & 3) == (2, 3),
+            "Unexpected range",
+        )
+        with (root / f"frames_{r}.csv").open() as f:
+            rows = list(csv.DictReader(f))
+        require(len(rows) >= cap["seconds"] * 29, "Short camera interval")
+        if cap["images"]:
+            with (root / f"images_{r}.sha256").open("x") as sums:
+                for row in rows:
+                    seq = int(row["seq"])
+                    path = root / f"images_{r}" / f"{seq}.jpg"
+                    data = path.read_bytes()
+                    require(
+                        len(data) == int(row["bytes"]) and data[:2] == b"\xff\xd8",
+                        "Missing JPEG",
+                    )
+                    print(
+                        hashlib.sha256(data).hexdigest(),
+                        path.relative_to(root),
+                        sep="  ",
+                        file=sums,
+                    )
+    quality = rec.export_wrist(root, root / "derived", cap)
+    for r, q in quality.items():
+        print(
+            r,
+            q["rows"],
+            q["measured_hz"],
+            q["gravity_mean_mps2"],
+            q["clock"],
+            q["timing_warnings"],
+        )
+    return quality
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("config", type=Path)
+    parser.add_argument(
+        "--output", type=Path, help="New directory. Omit for preflight only."
+    )
+    parser.add_argument("--seconds", type=int, default=30)
+    parser.add_argument("--divisor", type=int, default=1)
+    parser.add_argument(
+        "--images",
+        action="store_true",
+        help="Also retain MJPEG images for calibration replay",
+    )
+    parser.add_argument(
+        "--stationary",
+        action="store_true",
+        help="Check mean gravity within 2% and angular mean norm <= 0.01 rad/s",
+    )
+    args = parser.parse_args()
+    config = json.loads(args.config.read_text())
+    if args.output is None:
+        with ExitStack() as stack:
+            inspect_pair(stack, config)
+        return
+    cap = capture(
+        args.output,
+        config,
+        args.seconds,
+        args.divisor,
+        Path(__file__).with_name("frames"),
+        args.images,
+        args.stationary,
+    )
+    audit(args.output, cap)
+    print(
+        "Complete wrist recording. Physical accuracy and calibration require separate tests."
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -1169,6 +1169,20 @@ namespace NativeImuFlag {
 }
 
 // Cmd 0x1A v1. Little endian, one generation per START_STREAM.
+// 0x1A op 3. Optional snapshot, outside the V3 sample payload.
+struct NativeImuTrace {
+    uint8_t version, role, config_valid, calibration_valid;
+    uint32_t generation;
+    uint64_t session;
+    char build_id[40];
+    uint8_t accel_cfg, gyro_cfg, accel_div, gyro_div, odr_align, clock_locked, last_reason, reserved;
+    uint16_t offset_words[6];
+    uint32_t period_q8, drdy_events, drdy_late, drdy_missed, clock_bounds, spi_errors;
+    uint32_t fifo_restarts, event_overflows, reinit_count, model_records, temperature_age_us;
+    uint32_t queue_high_water, queue_capacity, queue_pending;
+};
+static_assert(sizeof(NativeImuTrace) == 132);
+
 struct NativeImuStatus {
     uint8_t version, divisor;
     uint16_t flags;

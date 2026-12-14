@@ -99,3 +99,17 @@ print(d.motor_omitted, d.motor_alerts)
 `telemetry_hz` 统计首末有效遥测应答之间的完成率。RTT 分位数取最近 1024 次有效遥测，最大值覆盖本次会话。直方图第 k 项统计携带 k 条 IMU 的应答。主爪记录区共 504 字节，每条有 2 字节前缀。只含 IMU 时，V3 每条 58 字节，最多 8 条，V2 每条 44 字节，最多 10 条，旧 28 字节格式最多 16 条。附加编码器等记录时可用空间相应减少。pending 表示剩余条数，主爪包含混合记录。从爪 V2 才报告队列峰值和 MCU 处理耗时，其他模式相应字段为 0。MCU 处理耗时不含串口传输。overruns 统计常规轮询跨过下一截止时刻的次数，电机控制超期另取从爪 `g.motor.control_stats().deadline_miss_count` 的起止差。
 
 台架复验应分别记录空载、双摄并发和主机负载变化。保留每秒诊断、原始序号、MCU 时标和视频帧时标。对比不同协议时固定设备、采样档和摄像头设置。长测至少 90 分钟，要求 FIFO、交换、SDK 和文件各层计数一致，无缺号、重复、倒退、未覆盖帧或新增控制超期。超限停读的单独故障注入必须触发拒收。
+
+## 可追溯的双腕采集
+
+C++ 使用 `g.imu().native_trace(generation)`，Python 使用 `g.imu.native_trace(generation)`。可选 0x1A 子操作 3 独立查询 132 字节诊断。generation 为零可在开流前核对角色及 40 位构建标识。封口并成功停止后用本段代次再读一次，与 session、真实分频、量程、偏置、队列和时间诊断交叉核对。旧固件不支持该查询时单独报错，旧 API 与 V3 采样报文不变。不要只通过相同的版本字符串识别镜像。
+
+Linux 采集入口为 `scripts/imu_trace/capture.py`。先编译同目录下的 frames.c 为 frames，使用本次构建的 Python 扩展。传入 JSON 配置，顶层包含完整的 firmware_commit 和 sdk_commit，master 与 slave 各含 sn、port、video、camera_serial，使用固定设备路径。省略 --output 只做设备预检。指定新目录 --output 后按 --divisor 和 --seconds 采集，默认最高档 30 秒。--stationary 启用静态初筛，要求重力模长均值偏差不超过 2%，角速度均值向量模长不超过 0.01 rad/s。--images 另存按 V4L2 序号命名的 MJPEG 图像及校验值，适用于短时联合标定输入。未加此参数只留帧时标，无法回放 VIO。相机数据须与对应夹爪刚性固定。
+
+1. `from xense.taccap import imu_recording as rec`。每爪使用一个 rec.ImuWriter，先订阅 on_data_v3，再调用 start_native_imu_v3。回调只入有界队列。先停相机，覆盖末帧后 finish_native_imu，再取消订阅并关闭 writer。写入失败拒收。捕获目录保留原始序号、展开的段内索引、设备轴计数、量程、温度最近值、有效标记、MCU 采样时间及主机到达时间。
+2. 每个设备用 rec.probe_clock 在采集前、中、后记录多组主机单调时间往返区间、MCU 微秒及会话。取每组最低 RTT 点，剔除超过 5 ms 的组，至少保留 3 点。用相对时间拟合一次比例及偏移，不外推。最大中点残差超过 1 ms 或共用的主机 UTC 偏移跨度超过 1 ms 时拒收。阈值为内部检查。保留原探测值和残差，拟合结果不代表曝光精度，驱动 SOE 标记也不证明物理同步。
+3. rec.export_wrist(source, destination, capture) 流式复核原始计数对应的 SI 值、采样率、队列、首尾、序号回绕及两爪对全部视频时标的覆盖，复读 CSV 后一次发布到新目录。质量文件单列 DRDY 迟到、漏边沿及时间模型修正，需结合动态参考复核。原始目录及其派生目录一并保留，失败段不可补行发布。
+4. 缺省按 master 和 slave 输出。需要左右格式时传 bindings，分别以 master 和 slave 为键，每项包含 serial、camera_serial、side（left 或 right）及实测 T_cam_imu（IMU 到相机，平移单位米，齐次 4×4 矩阵），另传同一主机单调时钟下的 world_anchor_mono_ns。检查两侧唯一性、设备序列号、时钟锁定、偏置匹配、右手旋转和齐次矩阵后输出 imu_umi_left.csv、imu_umi_right.csv 和 metadata.json。世界锚点和视频使用同一 UTC 偏移。只输出腕部范围，不生成头部数据或虚构外参。
+5. 客户 CSV 固定 time_ns,ax,ay,az,gx,gy,gz。加速度含重力，角速度为 rad/s。使用真实时间戳积分。按设备和滤波配置实测噪声密度、偏置随机游走，按相机组合标定内外参与时间偏移。向 Kalibr、OpenVINS 或 VINS-Fusion 转换时检查轴定义、外参方向和时间偏移符号。不要把本表列顺序直接当成 EuRoC 的角速度在前格式。
+
+运行 scripts/imu_trace/check_offline.py 可验证合成双爪数据。该测试不连接设备，不能代替最高档并发长测及动态标定。

@@ -65,6 +65,7 @@ STRUCT_MAP = {
     "imu_data_packet_t": "ImuData",
     "imu_data_v3_t": "ImuDataV3",
     "native_imu_status_t": "NativeImuStatus",
+    "native_imu_trace_t": "NativeImuTrace",
     "imu_config_t": "ImuConfig",
     "imu_mag_cal_t": "ImuMagCal",
     "encoder_data_packet_t": "EncoderData",
@@ -147,6 +148,23 @@ CONSTANT_MAP = [
     *[
         (f"offsetof(imu_data_v3_t, {field})", f"offsetof(tp::ImuDataV3, {field})")
         for field in ("accel_raw", "gyro_raw", "accel_fs", "gyro_fs")
+    ],
+    *[
+        (
+            f"offsetof(native_imu_trace_t, {field})",
+            f"offsetof(tp::NativeImuTrace, {field})",
+        )
+        for field in (
+            "generation",
+            "session",
+            "build_id",
+            "accel_cfg",
+            "offset_words",
+            "period_q8",
+            "drdy_missed",
+            "temperature_age_us",
+            "queue_pending",
+        )
     ],
     # 0x1A Native IMU v1. Include offsets to catch same-size field changes.
     ("IMU_NATIVE_FLAG", "tp::NATIVE_IMU_FLAG"),

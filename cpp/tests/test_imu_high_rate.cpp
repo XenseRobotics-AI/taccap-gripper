@@ -536,6 +536,22 @@ TEST(ExchangeV2, ContinuousLateRepliesCannotStarveStatusOrSeal) {
     }
 }
 
+TEST(NativeImuV3, TraceIsOptionalAndGenerationBound) {
+    Pty pty; FakeLeader fw(pty); fw.native.enabled = true; fw.native.v3 = true;
+    auto g = leader(pty);
+    EXPECT_THROW(g->imu().native_trace(0), tx::ProtocolError);
+    fw.native.trace_enabled = true;
+    EXPECT_EQ(g->imu().native_trace(0).role, 1);
+    auto start = g->start_native_imu_v3();
+    auto done = g->finish_native_imu();
+    auto diag = g->imu().native_trace(start.generation);
+    EXPECT_EQ(diag.session, done.session);
+    EXPECT_EQ(diag.drdy_events, 80000u);
+    EXPECT_THROW(g->imu().native_trace(start.generation + 1), tx::ProtocolError);
+    fw.native.bad_trace = true;
+    EXPECT_THROW(g->imu().native_trace(start.generation), tx::ProtocolError);
+}
+
 TEST(NativeImuV3, LeaderPrefersCountsAndPreservesGenericCallbacks) {
     Pty pty; FakeLeader fw(pty); fw.native.enabled = true; fw.native.v3 = true;
     std::atomic<unsigned> rows{0}, full{0};

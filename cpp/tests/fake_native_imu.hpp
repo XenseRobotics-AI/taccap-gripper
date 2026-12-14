@@ -10,6 +10,7 @@ namespace taccap_test {
 // Fake firmware owns state on its PTY thread. Fault injection from the
 // client only changes atomic controls. Keep older fixtures opt-in.
 struct FakeNativeImu {
+    std::atomic<bool> trace_enabled{false}, bad_trace{false};
     std::atomic<bool> enabled{false}, fault{false}, wrong_generation{false};
     std::atomic<bool> lose_tail{false}, skip_seq{false}, wrong_mode{false};
     std::atomic<bool> change_session{false};
@@ -62,6 +63,19 @@ struct FakeNativeImu {
         if (f.payload.size() != 5) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
         uint32_t generation;
         std::memcpy(&generation, f.payload.data()+1, 4);
+        if (f.payload[0] == 3) {
+            if (!trace_enabled) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
+            tp::NativeImuTrace t{};
+            t.version = bad_trace ? 2 : 1;
+            t.role = 1;
+            t.generation = s.generation;
+            t.session = s.session;
+            t.drdy_events = 80000;
+            std::vector<uint8_t> bytes(sizeof(t));
+            std::memcpy(bytes.data(), &t, sizeof(t));
+            pty.send_response(f.seq, f.cmd, bytes);
+            return;
+        }
         if (f.payload[0] == 2) {
             if (!v3) pty.send_nack(f.seq, tp::ErrorCode::InvalidParam);
             else if (bad_caps) pty.send_response(f.seq, f.cmd, {0x60});
