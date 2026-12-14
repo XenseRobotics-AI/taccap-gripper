@@ -65,6 +65,7 @@ STRUCT_MAP = {
     "imu_data_packet_t": "ImuData",
     "imu_data_v3_t": "ImuDataV3",
     "native_imu_status_t": "NativeImuStatus",
+    "imu_capture_trace_t": "ImuCaptureTrace",
     "native_imu_trace_t": "NativeImuTrace",
     "imu_config_t": "ImuConfig",
     "imu_mag_cal_t": "ImuMagCal",
@@ -165,6 +166,16 @@ CONSTANT_MAP = [
             "temperature_age_us",
             "queue_pending",
         )
+    ],
+    *[
+        (
+            f"offsetof(imu_capture_trace_t, {field})",
+            f"offsetof(tp::ImuCaptureTrace, {field})",
+        )
+        for field in (
+            "version source flags generation session edges paired overcaptures dma_errors "
+            "overruns time_errors pair_errors peak_pending max_age_us arms"
+        ).split()
     ],
     # 0x1A Native IMU v1. Include offsets to catch same-size field changes.
     ("IMU_NATIVE_FLAG", "tp::NATIVE_IMU_FLAG"),

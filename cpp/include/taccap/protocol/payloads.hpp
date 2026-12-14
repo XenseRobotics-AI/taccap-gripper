@@ -1183,6 +1183,17 @@ struct NativeImuTrace {
 };
 static_assert(sizeof(NativeImuTrace) == 132);
 
+// 0x1A op 4, optional leader hardware timestamps. Counts include settling.
+struct ImuCaptureTrace {
+    uint8_t version, source;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session;
+    uint32_t edges, paired, overcaptures, dma_errors, overruns;
+    uint32_t time_errors, pair_errors, peak_pending, max_age_us, arms;
+};
+static_assert(sizeof(ImuCaptureTrace) == 56);
+
 struct NativeImuStatus {
     uint8_t version, divisor;
     uint16_t flags;

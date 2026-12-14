@@ -24,7 +24,10 @@ def main():
         host_clock=[[0, anchor, 0], [6 * 10**9, anchor + 6 * 10**9, 0]],
     )
     require(
-        hasattr(t.IMU, "native_trace") and hasattr(t.IMU, "on_data_v3"), "Wrong SDK"
+        hasattr(t.IMU, "native_trace")
+        and hasattr(t.IMU, "capture_trace")
+        and hasattr(t.IMU, "on_data_v3"),
+        "Wrong SDK",
     )
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)

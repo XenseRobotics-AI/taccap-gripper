@@ -80,6 +80,23 @@ struct IMU::Capture {
     }
 };
 
+protocol::ImuCaptureTrace IMU::capture_trace(uint32_t generation) {
+    if (!generation) throw ProtocolError("Capture diagnostics require an active or sealed generation");
+    std::vector<uint8_t> req(5);
+    req[0] = 4;
+    std::memcpy(req.data() + 1, &generation, sizeof(generation));
+    auto ack = t_.send_cmd(protocol::Cmd::NativeImuStatus, req, std::chrono::milliseconds(250));
+    protocol::ImuCaptureTrace t{};
+    if (ack.is_nack || ack.data.size() != sizeof(t))
+        throw ProtocolError("Hardware IMU capture unavailable or malformed");
+    std::memcpy(&t, ack.data.data(), sizeof(t));
+    if (t.version != 1 || t.source != 1 || t.generation != generation ||
+        (t.flags & ~7u) || t.paired > t.edges || t.peak_pending > 128 ||
+        ((t.flags & protocol::NativeImuFlag::Ready) && (!t.session || !t.arms)))
+        throw ProtocolError("Invalid hardware capture generation, source or counters");
+    return t;
+}
+
 protocol::NativeImuTrace IMU::native_trace(uint32_t generation) {
     std::vector<uint8_t> req(5);
     req[0] = 3;

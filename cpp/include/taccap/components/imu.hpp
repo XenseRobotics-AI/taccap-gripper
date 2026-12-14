@@ -64,6 +64,9 @@ public:
     // rejects this optional request and remains usable through the existing APIs.
     protocol::NativeImuTrace native_trace(uint32_t generation);
 
+    // Explicit opt-in. A missing hardware backend never implies zero errors.
+    protocol::ImuCaptureTrace capture_trace(uint32_t generation);
+
     // Negotiate time format, then GetImu/GetImuV2. Timeout is per command
     // (plus transport retries). Throws on timeout / NACK / size mismatch.
     ImuSampleV3 read_once_v3(std::chrono::milliseconds timeout = std::chrono::milliseconds{100});

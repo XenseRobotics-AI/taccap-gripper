@@ -224,6 +224,42 @@ def _json(path, obj):
     )
 
 
+def expected_firmware(config, role):
+    if role == "slave" and "slave_commit" in config:
+        return config["slave_commit"]
+    return config["firmware_commit"]
+
+
+def _verify_hardware(info):
+    hw = info.get("capture_trace")
+    b, d = info["finish"], info["trace"]
+    _check(isinstance(hw, dict), "Missing master hardware capture evidence")
+    _check(
+        hw.get("version") == hw.get("source") == hw.get("arms") == 1
+        and hw.get("flags") == 3
+        and hw.get("generation") == b["generation"]
+        and hw.get("session") == b["session"]
+        and "warmup" in b
+        and hw.get("paired") == d["drdy_events"] == b["valid_records"] + b["warmup"]
+        and 0 <= hw.get("edges", -1) - hw["paired"] <= 64
+        and 0 < hw.get("peak_pending", 0) <= 128
+        and 0 <= hw.get("max_age_us", -1) <= 20000
+        and d.get("model_records") == 0
+        and not any(d[k] for k in ("drdy_late", "drdy_missed", "clock_bounds"))
+        and all(
+            hw.get(key) == 0
+            for key in (
+                "overcaptures",
+                "dma_errors",
+                "overruns",
+                "time_errors",
+                "pair_errors",
+            )
+        ),
+        "Invalid master hardware capture or FIFO pairing",
+    )
+
+
 def _verify_segment(cap, role):
     info = cap[role]
     a, b, d = info["start"], info["finish"], info["trace"]
@@ -244,7 +280,7 @@ def _verify_segment(cap, role):
         and d["odr_align"] == 1
         and d["version"] == 1
         and d["role"] == (1 if role == "master" else 2)
-        and d["build_id"] == cap["firmware_commit"]
+        and d["build_id"] == expected_firmware(cap, role)
         and len(d["build_id"]) == 40,
         "Firmware or sensor configuration mismatch",
     )
@@ -281,6 +317,8 @@ def _verify_segment(cap, role):
         and d["queue_high_water"] <= d["queue_capacity"],
         "Missing IMU timing or queue evidence",
     )
+    if role == "master" and (cap.get("require_tim1") or "capture_trace" in info):
+        _verify_hardware(info)
     if "exchange" in info:
         _check(
             not any(
@@ -541,6 +579,7 @@ def export_wrist(
             label = role
             item = dict(
                 serial=info["sn"],
+                firmware_commit=expected_firmware(capture, role),
                 axes="device = (-chip_y, chip_x, chip_z)",
                 units=["m/s^2", "rad/s"],
             )
@@ -574,6 +613,9 @@ def export_wrist(
                 )
             q.update(raw_sha256=_sha(raw), frames_sha256=_sha(frames))
             item["update_rate"] = q["mapped_hz"]
+            if role == "master" and "capture_trace" in info:
+                item["time_source"] = "TIM1_CH1"
+                q["capture_trace"] = info["capture_trace"]
             quality[role] = q
             metadata["imu"][label] = item
         _check(

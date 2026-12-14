@@ -237,6 +237,65 @@ def test_time_quality_and_overflow(tmp_path):
         rec.export_wrist(tmp_path, tmp_path / "bad", c)
 
 
+def test_master_capture_matches_sealed_fifo_and_per_device_build(tmp_path):
+    c = make_run(tmp_path)
+    c["require_tim1"] = True
+    c["slave_commit"] = "b" * 40
+    master = c["master"]
+    master["finish"]["warmup"] = 1
+    master["trace"].update(model_records=0, drdy_events=5)
+    with pytest.raises(ValueError, match="hardware capture"):
+        rec.export_wrist(tmp_path, tmp_path / "missing", c)
+    hw = master["capture_trace"] = dict(
+        version=1,
+        source=1,
+        generation=4,
+        session=SID,
+        flags=3,
+        arms=1,
+        edges=6,
+        paired=5,
+        peak_pending=2,
+        max_age_us=1600,
+        overcaptures=0,
+        dma_errors=0,
+        overruns=0,
+        time_errors=0,
+        pair_errors=0,
+    )
+    with pytest.raises(ValueError, match="configuration"):
+        rec.export_wrist(tmp_path, tmp_path / "wrong-build", c)
+    c["slave"]["trace"]["build_id"] = c["slave_commit"]
+    report = rec.export_wrist(tmp_path, tmp_path / "ok", c)
+    assert report["master"]["capture_trace"] == hw
+    meta = json.loads((tmp_path / "ok" / "metadata.json").read_text())
+    assert meta["imu"]["slave"]["firmware_commit"] == "b" * 40
+    assert meta["imu"]["master"]["time_source"] == "TIM1_CH1"
+    master["trace"]["drdy_missed"] = 1
+    with pytest.raises(ValueError, match="hardware capture"):
+        rec.export_wrist(tmp_path, tmp_path / "edge", c)
+    master["trace"]["drdy_missed"] = 0
+    for key, bad in [
+        ("source", 0),
+        ("paired", 4),
+        ("edges", 4),
+        ("flags", 1),
+        ("session", SID + 1),
+        ("generation", 5),
+        ("dma_errors", 1),
+        ("overcaptures", 1),
+        ("overruns", 1),
+        ("time_errors", 1),
+        ("pair_errors", 1),
+        ("arms", 2),
+    ]:
+        saved = hw[key]
+        hw[key] = bad
+        with pytest.raises(ValueError, match="hardware capture"):
+            rec.export_wrist(tmp_path, tmp_path / key, c)
+        hw[key] = saved
+
+
 def test_clock_residual():
     groups = [probes(t) for t in (0, 500000, 1000000)]
     for sample in groups[1]:

@@ -56,7 +56,7 @@ def inspect_pair(stack, config):
         )
         trace = g.imu.native_trace()
         require(
-            trace.role == i and trace.build_id == config["firmware_commit"],
+            trace.role == i and trace.build_id == rec.expected_firmware(config, role),
             "Wrong firmware build or role",
         )
         sample = g.imu.read_once_v3(timeout_ms=500)
@@ -114,6 +114,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
             Path(t._taccap_native.__file__).read_bytes()
         ).hexdigest(),
     )
+    if "slave_commit" in config:
+        cap["slave_commit"] = config["slave_commit"]
+    cap["require_tim1"] = config.get("require_tim1", False)
+    require(type(cap["require_tim1"]) is bool, "require_tim1 must be a boolean")
     writers = {}
     started = set()
     cams = {}
@@ -142,6 +146,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                 for r, g in dev.items():
                     cap[r]["start"] = fields(g.start_native_imu_v3(d, 100))
                     started.add(r)
+                    if r == "master" and cap["require_tim1"]:
+                        cap[r]["initial_capture"] = fields(
+                            g.imu.capture_trace(cap[r]["start"]["generation"])
+                        )
                     require(
                         g.exchange_diagnostics().protocol_version
                         == (1 if r == "master" else 2),
@@ -191,6 +199,13 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                                 snapshot[r]["trace"] = fields(
                                     g.imu.native_trace(status.generation)
                                 )
+                                if r == "master" and cap["require_tim1"]:
+                                    snapshot[r]["capture_trace"] = fields(
+                                        g.imu.capture_trace(status.generation)
+                                    )
+                                    print(
+                                        "TIM1", snapshot[r]["capture_trace"], flush=True
+                                    )
                                 cap[r]["during"].append(rec.probe_clock(g))
                                 require(
                                     not status.fault and not status.sealed,
@@ -219,6 +234,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     info["trace"] = fields(
                         g.imu.native_trace(info["finish"]["generation"])
                     )
+                    if r == "master" and cap["require_tim1"]:
+                        info["capture_trace"] = fields(
+                            g.imu.capture_trace(info["finish"]["generation"])
+                        )
                     info["transport_after"] = fields(g.transport.stats)
                     info["post"] = rec.probe_clock(g, 16)
                 cap["slave"]["control_after"] = fields(
@@ -233,6 +252,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                         cap[r]["failure_trace"] = fields(
                             g.imu.native_trace(cap[r]["start"]["generation"])
                         )
+                        if r == "master" and cap["require_tim1"]:
+                            cap[r]["failure_capture"] = fields(
+                                g.imu.capture_trace(cap[r]["start"]["generation"])
+                            )
                     except Exception as exc:
                         cap[r]["trace_error"] = str(exc)
                     try:

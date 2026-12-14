@@ -113,3 +113,11 @@ Linux 采集入口为 `scripts/imu_trace/capture.py`。先编译同目录下的 
 5. 客户 CSV 固定 time_ns,ax,ay,az,gx,gy,gz。加速度含重力，角速度为 rad/s。使用真实时间戳积分。按设备和滤波配置实测噪声密度、偏置随机游走，按相机组合标定内外参与时间偏移。向 Kalibr、OpenVINS 或 VINS-Fusion 转换时检查轴定义、外参方向和时间偏移符号。不要把本表列顺序直接当成 EuRoC 的角速度在前格式。
 
 运行 scripts/imu_trace/check_offline.py 可验证合成双爪数据。该测试不连接设备，不能代替最高档并发长测及动态标定。
+
+## 主爪 TIM1 验证
+
+在 scripts/imu_trace/capture.py 的配置顶层设置 require_tim1 为 true，firmware_commit 填主爪完整提交号。从爪保留旧版时用 slave_commit 单独指定从爪完整提交号。未指定 slave_commit 时沿用双爪同一提交号的检查。普通采集默认不请求新增诊断。预检只能核对提交和角色，同一提交的编译选项要在原生流启动后验证。
+
+主爪 g.imu.capture_trace(generation) 读取可选的 0x1A/4。旧固件不支持时抛出 ProtocolError，不会返回全零。诊断与 58 字节 V3 样本、0x5E V1 和从爪 0x5D V2 独立。启用 require_tim1 时，启动后、定期和封口后均读取硬件快照。在 capture.json、传感器日志和 quality.json 保存统计，metadata.json 按设备记录构建号和已验证的 TIM1_CH1 时间来源。
+
+硬件模式核对代次、会话、封口状态、一次启动、零硬件错误、零模型替代时间戳，要求 paired 等于有效记录加预热数，另核对 FIFO、发布、接收和复读数量。边沿可能比已配对记录超前一小批。max_age_us 表示软件取走捕获值的延迟。DRDY 迟到、估计漏沿或时钟边界修正非零时，严格验证拒收。旧模式仍按原规则记录时钟告警。数据就绪时间不等于相机曝光时刻，绝对误差仍需外部测量。

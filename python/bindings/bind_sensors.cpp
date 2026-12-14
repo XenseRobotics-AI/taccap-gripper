@@ -135,6 +135,24 @@ void bind_sensors(py::module_& m) {
                                "or not 8-bit 3-channel.");
 
     // ---- IMU ------------------------------------------------------------
+    using Capture = protocol::ImuCaptureTrace;
+    py::class_<Capture>(m, "ImuCaptureTrace")
+        .def_readonly("version", &Capture::version)
+        .def_readonly("source", &Capture::source)
+        .def_readonly("flags", &Capture::flags)
+        .def_readonly("generation", &Capture::generation)
+        .def_readonly("session", &Capture::session)
+        .def_readonly("edges", &Capture::edges)
+        .def_readonly("paired", &Capture::paired)
+        .def_readonly("overcaptures", &Capture::overcaptures)
+        .def_readonly("dma_errors", &Capture::dma_errors)
+        .def_readonly("overruns", &Capture::overruns)
+        .def_readonly("time_errors", &Capture::time_errors)
+        .def_readonly("pair_errors", &Capture::pair_errors)
+        .def_readonly("peak_pending", &Capture::peak_pending)
+        .def_readonly("max_age_us", &Capture::max_age_us)
+        .def_readonly("arms", &Capture::arms);
+
     using Trace = protocol::NativeImuTrace;
     py::class_<Trace>(m, "NativeImuTrace")
         .def_readonly("version", &Trace::version)
@@ -176,6 +194,9 @@ void bind_sensors(py::module_& m) {
         "Inertial unit: accelerometer, gyroscope, magnetometer and temperature.\n\n"
         "read_once() polls a single sample over the command channel; on_data()\n"
         "subscribes to the stream that start_streaming() drives.")
+        .def("capture_trace", &IMU::capture_trace, py::arg("generation"),
+             py::call_guard<py::gil_scoped_release>(),
+             "Read optional TIM1/DMA counters for this generation. Raises on unsupported firmware.")
         .def("native_trace", &IMU::native_trace, py::arg("generation") = 0,
              py::call_guard<py::gil_scoped_release>())
         .def("read_once_v3", [](IMU& self, unsigned timeout_ms) {
