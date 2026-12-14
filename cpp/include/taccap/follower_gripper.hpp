@@ -32,6 +32,7 @@
 #pragma once
 
 #include <taccap/bus/transport.hpp>
+#include <taccap/exchange_diagnostics.hpp>
 #include <taccap/components/calibration.hpp>
 #include <taccap/components/diagnostics.hpp>
 #include <taccap/components/device.hpp>
@@ -545,8 +546,8 @@ public:
     // the same frames as with start_streaming(); is_streaming() is true and
     // stop_streaming() ends the exchange. At <=100 Hz IMU, exchange_hz=0 means
     // max(motor_hz, imu_hz, 1). Above 100 it is min(500, max(motor_hz,
-    // ceil(imu_hz*4/9))). Explicit rates must satisfy 3*exchange_hz >= imu_hz
-    // at high rates, because 0x5D still carries at most three IMU packets.
+    // ceil(imu_hz*4/9))). Explicit high rates require capacity*exchange_hz
+    // >= imu_hz. Negotiated capacity is 3 for V1, 6 for V2.
     // Firmware without the polled mode NACKs: ProtocolError, and
     // nothing is left running.
     void start_exchange(unsigned motor_hz = 100, unsigned imu_hz = 0,
@@ -559,6 +560,7 @@ public:
     protocol::NativeImuStatus finish_native_imu(unsigned timeout_ms = 2000);
     bool is_exchanging() const noexcept { return exchange_ != nullptr; }
     ExchangeStats exchange_stats() const;
+    ExchangeDiagnostics exchange_diagnostics() const;
 
     const Config& config() const noexcept { return cfg_; }
 

@@ -2,6 +2,7 @@
 #include "fake_leader.hpp"
 #include "stream_rate.hpp"
 #include "leader_exchange.hpp"
+#include "exchange_timing.hpp"
 
 #include <gtest/gtest.h>
 #include <spdlog/sinks/ostream_sink.h>
@@ -359,5 +360,144 @@ TEST(NativeImu, FollowerFailsClosedOnFaultGapWrongGenerationOrMissingTail) {
             EXPECT_THROW(g->finish_native_imu(60), tx::ProtocolError);
         }
         EXPECT_FALSE(g->is_exchanging());
+    }
+}
+
+TEST(ImuHighRate, LateReplyDoesNotCostAnotherWholePeriod) {
+    // FakeFollower waits 1 ms and watches for overlapping writes for 1 ms.
+    Pty pty; FakeFollower fw(pty); fw.set_imu_v2_supported(true);
+    fw.set_exchange_reply_delay_ms(1);
+    auto g = open_follower(pty);
+    g->start_exchange(100, 1125);
+    const auto t = std::chrono::steady_clock::now();
+    const auto first = g->exchange_stats();
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    const auto last = g->exchange_stats();
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now()-t).count();
+    g->close();
+    EXPECT_GT((last.telemetry_exchanges-first.telemetry_exchanges)/dt, 300.0);
+    EXPECT_EQ(fw.overlaps(), 0u);
+}
+
+TEST(ExchangeV2, GridDoesNotReplayExpiredTicksAndErrorsBackOff) {
+    using namespace std::chrono_literals;
+    using tx::detail::next_exchange_tick;
+    const auto t = std::chrono::steady_clock::time_point{};
+    EXPECT_EQ(next_exchange_tick(t, 2ms, t+1500us, true), t+2ms);
+    EXPECT_EQ(next_exchange_tick(t, 2ms, t+2100us, true), t+2100us);
+    EXPECT_EQ(next_exchange_tick(t, 2ms, t+100ms, true), t+100ms);
+    EXPECT_EQ(next_exchange_tick(t, 2ms, t+100ms, false), t+102ms);
+}
+
+TEST(ExchangeV2, NegotiatedCapacityAndStrictProbe) {
+    Pty pty; FakeFollower fw(pty); fw.set_imu_v2_supported(true);
+    fw.exchange_v2 = true;
+    auto g = open_follower(pty);
+    fw.corrupt_probe = true;
+    EXPECT_THROW(g->start_exchange(100,1125), tx::ProtocolError);
+    EXPECT_EQ(fw.stream_start_attempts(), 0u);
+    fw.corrupt_probe = false;
+    fw.stale_probe = true;
+    EXPECT_THROW(g->start_exchange(100,1125), tx::ProtocolError);
+    EXPECT_EQ(fw.stream_start_attempts(), 0u);
+    fw.stale_probe = false;
+    EXPECT_THROW(g->start_exchange(100,1125,187), tx::IoError);
+    EXPECT_EQ(fw.stream_start_attempts(), 0u);
+    g->start_exchange(100,1125,200);
+    EXPECT_EQ(g->exchange_diagnostics().protocol_version, 2);
+    g->stop_streaming();
+    fw.exchange_v2 = false;
+    g->start_exchange(100,1125);
+    EXPECT_EQ(g->exchange_diagnostics().protocol_version, 1);
+    g->stop_streaming();
+}
+
+TEST(ExchangeV2, SixSamplesBacklogRecoverySealAndSameSeqReplay) {
+    using namespace std::chrono_literals;
+    Pty pty; FakeFollower fw(pty);
+    fw.native.enabled = true; fw.exchange_v2 = true;
+    fw.set_imu_v2_supported(true); fw.set_exchange_imu_count(6);
+    fw.exchange_pending = 30;
+    std::atomic<uint64_t> rows{0};
+    auto g = open_follower(pty);
+    g->imu().on_data([&](const tx::ImuSample&){ ++rows; });
+    g->start_native_imu(1, 100);
+    ASSERT_TRUE(wait_for([&]{ return g->exchange_diagnostics().continuation_exchanges >= 4; }, 1s));
+    g->motor().submit_impedance(0.2f, 1.0f, 0.1f, 0, 0);
+    ASSERT_TRUE(wait_for([&]{ return fw.exchange_targets() == 1; }, 1s));
+    fw.lose_exchange_replies(1);
+    ASSERT_TRUE(wait_for([&]{ return fw.exchange_replays() == 1; }, 1s));
+    const auto d = g->exchange_diagnostics();
+    EXPECT_EQ(d.pending, 30);
+    EXPECT_EQ(d.max_pending, 30);
+    EXPECT_EQ(d.queue_high_water, 36);
+    EXPECT_EQ(d.max_prepare_us, 17);
+    EXPECT_EQ(d.imu_per_reply[6], d.completed);
+    EXPECT_LE(d.continuation_exchanges, 2*(d.completed-d.continuation_exchanges));
+    EXPECT_LE(d.rtt_p50_us, d.rtt_p95_us);
+    EXPECT_LE(d.rtt_p95_us, d.rtt_p99_us);
+    EXPECT_LE(d.rtt_p99_us, d.max_rtt_us);
+    fw.exchange_pending = 0;
+    ASSERT_TRUE(wait_for([&]{ return g->exchange_diagnostics().pending == 0; }, 1s));
+    const auto done = g->finish_native_imu();
+    EXPECT_EQ(done.valid_records, done.published);
+    EXPECT_EQ(done.valid_records, rows.load());
+    EXPECT_EQ(fw.overlaps(), 0u);
+}
+
+TEST(ExchangeV2, OmitsSurplusMotorPayloadButReportsANewAlertImmediately) {
+    using namespace std::chrono_literals;
+    Pty pty; FakeFollower fw(pty); fw.exchange_v2 = true;
+    fw.set_imu_v2_supported(true);
+    auto g = open_follower(pty);
+    g->start_exchange(1,1125);
+    ASSERT_TRUE(wait_for([&]{ return fw.omitted_motor >= 20; }, 500ms));
+    EXPECT_EQ(g->exchange_stats().motor_samples, 1u);
+    EXPECT_GE(g->exchange_diagnostics().motor_omitted, 19u);
+    fw.exchange_alert = true;
+    ASSERT_TRUE(wait_for([&]{ return g->exchange_diagnostics().motor_alerts != 0; }, 500ms));
+    const auto after = fw.omitted_motor.load();
+    ASSERT_TRUE(wait_for([&]{ return fw.omitted_motor >= after + 10; }, 500ms));
+    EXPECT_EQ(g->exchange_stats().motor_samples, 2u);
+    EXPECT_EQ(g->exchange_diagnostics().motor_alerts, 1u);
+    fw.exchange_alert = false;
+    ASSERT_TRUE(wait_for([&]{ return g->exchange_stats().motor_samples == 3; }, 500ms));
+    g->close();
+}
+
+TEST(ExchangeV2, InvalidBatchesAreRejectedWithoutPartialDispatchOrContinuation) {
+    using namespace std::chrono_literals;
+    for (unsigned count : {3u, 6u, 7u}) {
+        Pty pty; FakeFollower fw(pty); fw.exchange_v2 = true;
+        fw.set_imu_v2_supported(true); fw.set_exchange_imu_count(count);
+        fw.exchange_pending = count == 7 ? 0 : count == 3 ? 5 : 512;
+        auto g = open_follower(pty);
+        g->start_exchange(100,1125);
+        ASSERT_TRUE(wait_for([&]{ return g->exchange_stats().malformed >= 2; }, 500ms));
+        EXPECT_EQ(g->exchange_diagnostics().continuation_exchanges, 0u);
+        EXPECT_EQ(g->exchange_stats().imu_samples, 0u);
+        EXPECT_EQ(g->exchange_stats().motor_samples, 0u);
+        g->close();
+    }
+}
+
+TEST(ExchangeV2, ContinuousLateRepliesCannotStarveStatusOrSeal) {
+    for (bool v2 : {false, true}) {
+        Pty pty; FakeFollower fw(pty);
+        fw.native.enabled = true; fw.exchange_v2 = v2;
+        fw.set_imu_v2_supported(true); fw.set_exchange_imu_count(v2 ? 6 : 3);
+        fw.set_exchange_reply_delay_ms(2);
+        auto g = open_follower(pty);
+        auto start = g->start_native_imu(1,100);
+        for (int i=0; i<12; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            EXPECT_EQ(g->native_imu_status().generation, start.generation);
+        }
+        auto d = g->exchange_diagnostics();
+        EXPECT_GT(d.overruns, 0u);
+        EXPECT_GT(d.max_interval_us, 0u);
+        auto done = g->finish_native_imu();
+        EXPECT_EQ(done.valid_records, done.published);
+        EXPECT_EQ(fw.overlaps(), 0u);
     }
 }

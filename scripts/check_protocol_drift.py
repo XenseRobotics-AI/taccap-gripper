@@ -92,6 +92,7 @@ STRUCT_MAP = {
     "stream_config_t": "StreamConfig",
     "exchange_request_header_t": "ExchangeRequestHeader",
     "exchange_response_header_t": "ExchangeResponseHeader",
+    "exchange_diagnostics_t": "ExchangeDiagnosticsWire",
     "leader_exchange_request_t": "LeaderExchangeRequest",
     "leader_exchange_response_header_t": "LeaderExchangeResponseHeader",
     "key_status_payload_t": "KeyStatusPayload",
@@ -126,6 +127,21 @@ WIRE_SIZE_MACRO = {
 # firmware that lacks a listed macro fails the probe build, which is the point:
 # the SDK then speaks an op the firmware does not define.
 CONSTANT_MAP = [
+    ("EXCHANGE_VERSION", "tp::EXCHANGE_VERSION"),
+    ("EXCHANGE_VERSION_V2", "tp::EXCHANGE_VERSION_V2"),
+    ("EXCHANGE_IMU_MAX", "tp::EXCHANGE_IMU_MAX"),
+    ("EXCHANGE_IMU_MAX_V2", "tp::EXCHANGE_IMU_MAX_V2"),
+    ("EXCHANGE_FLAG_TELEMETRY", "tp::ExchangeFlag::Telemetry"),
+    ("EXCHANGE_FLAG_OMIT_MOTOR", "tp::ExchangeFlag::OmitMotor"),
+    ("EXCHANGE_RESP_MOTOR", "tp::ExchangeRespFlag::Motor"),
+    ("EXCHANGE_RESP_ALERT", "tp::ExchangeRespFlag::Alert"),
+    *[
+        (
+            f"offsetof(exchange_diagnostics_t, {field})",
+            f"offsetof(tp::ExchangeDiagnosticsWire, {field})",
+        )
+        for field in ("pending", "high_water", "prepare_us")
+    ],
     # 0x1A Native IMU v1. Include offsets to catch same-size field changes.
     ("IMU_NATIVE_FLAG", "tp::NATIVE_IMU_FLAG"),
     ("IMU_NATIVE_MAX_DIVISOR", "tp::NATIVE_IMU_MAX_DIVISOR"),

@@ -1109,15 +1109,19 @@ struct LeaderExchangeResponseHeader {
 
 // ---- Follower half-duplex exchange (Cmd::SlaveExchange, 0x5D) -------------
 // Request: ExchangeRequestHeader + the target struct for target_kind, exact
-// length. Reply: ExchangeResponseHeader, then MotorStatus V2 (59 B) when
+// length. Reply: ExchangeResponseHeader, ExchangeDiagnosticsWire (V2 only),
+// then MotorStatus V2 (59 B) when
 // ExchangeRespFlag::Motor is set, then imu_count IMU packets whose format is
 // imu_cmd (GetImu 28 B or GetImuV2 44 B), oldest first.
-namespace ExchangeFlag    { constexpr uint8_t Telemetry = 0x01; }
-namespace ExchangeRespFlag { constexpr uint8_t Motor = 0x01; }
+namespace ExchangeFlag     { constexpr uint8_t Telemetry = 0x01, OmitMotor = 0x02; }
+namespace ExchangeRespFlag { constexpr uint8_t Motor = 0x01, Alert = 0x02; }
 enum class ExchangeTarget : uint8_t {
     None = 0, Position = 1, Velocity = 2, Torque = 3, Impedance = 4,
 };
 constexpr uint8_t EXCHANGE_VERSION            = 1;
+constexpr uint8_t EXCHANGE_VERSION_V2         = 2;
+constexpr uint8_t EXCHANGE_IMU_MAX            = 3;
+constexpr uint8_t EXCHANGE_IMU_MAX_V2         = 6;
 constexpr uint8_t EXCHANGE_TARGET_RESULT_NONE = 0xFF;
 
 struct ExchangeRequestHeader {
@@ -1136,6 +1140,13 @@ struct ExchangeResponseHeader {
     uint8_t imu_dropped;   // firmware queue overflow since the previous take
     uint8_t reserved[2];
 };
+
+struct ExchangeDiagnosticsWire {
+    uint16_t pending;
+    uint16_t high_water;
+    uint16_t prepare_us;
+};
+static_assert(sizeof(ExchangeDiagnosticsWire) == 6);
 
 enum class StreamInterface : uint8_t {
     Usb  = 0,

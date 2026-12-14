@@ -32,3 +32,19 @@ def test_native_fifo_is_opt_in_for_both_roles():
     assert hasattr(t.NativeImuStatus, "fifo_overflows")
     for field in ("valid_records", "published", "sealed", "fault", "measured_hz"):
         assert hasattr(t.NativeImuStatus, field)
+
+
+def test_exchange_diagnostics_are_available_on_both_roles():
+    for gripper in (t.LeaderGripper, t.FollowerGripper):
+        assert callable(gripper.exchange_diagnostics)
+    for field in (
+        "protocol_version",
+        "queue_high_water",
+        "max_prepare_us",
+        "pending",
+        "rtt_p99_us",
+        "telemetry_hz",
+        "imu_per_reply",
+        "motor_alerts",
+    ):
+        assert hasattr(t.ExchangeDiagnostics, field)

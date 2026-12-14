@@ -199,6 +199,26 @@ void bind_gripper(py::module_& m) {
           "Unknown and never matches.");
 
     // ---- LeaderGripper --------------------------------------------------
+    py::class_<ExchangeDiagnostics>(m, "ExchangeDiagnostics")
+        .def_readonly("protocol_version", &ExchangeDiagnostics::protocol_version)
+        .def_readonly("completed", &ExchangeDiagnostics::completed)
+        .def_readonly("continuation_exchanges", &ExchangeDiagnostics::continuation_exchanges)
+        .def_readonly("overruns", &ExchangeDiagnostics::overruns)
+        .def_readonly("max_start_late_us", &ExchangeDiagnostics::max_start_late_us)
+        .def_readonly("max_interval_us", &ExchangeDiagnostics::max_interval_us)
+        .def_readonly("telemetry_hz", &ExchangeDiagnostics::telemetry_hz)
+        .def_readonly("rtt_p50_us", &ExchangeDiagnostics::rtt_p50_us)
+        .def_readonly("rtt_p95_us", &ExchangeDiagnostics::rtt_p95_us)
+        .def_readonly("rtt_p99_us", &ExchangeDiagnostics::rtt_p99_us)
+        .def_readonly("max_rtt_us", &ExchangeDiagnostics::max_rtt_us)
+        .def_readonly("imu_per_reply", &ExchangeDiagnostics::imu_per_reply)
+        .def_readonly("pending", &ExchangeDiagnostics::pending)
+        .def_readonly("max_pending", &ExchangeDiagnostics::max_pending)
+        .def_readonly("queue_high_water", &ExchangeDiagnostics::queue_high_water)
+        .def_readonly("max_prepare_us", &ExchangeDiagnostics::max_prepare_us)
+        .def_readonly("motor_omitted", &ExchangeDiagnostics::motor_omitted)
+        .def_readonly("motor_alerts", &ExchangeDiagnostics::motor_alerts);
+
     py::class_<LeaderExchangeStats>(m, "LeaderExchangeStats",
         "Counters of LeaderGripper's half-duplex exchange since start_exchange().")
         .def_readonly("exchanges",              &LeaderExchangeStats::exchanges)
@@ -361,6 +381,8 @@ void bind_gripper(py::module_& m) {
            "always propagates without mode/rate fallback. stop_streaming() ends it.")
         .def_property_readonly("is_exchanging", &LeaderGripper::is_exchanging,
                                "True between a successful start_exchange() and stop_streaming().")
+        .def("exchange_diagnostics", &LeaderGripper::exchange_diagnostics,
+             "Active stream timing and backlog. RTT percentiles cover up to 1024 completed telemetry replies.")
         .def("exchange_stats", &LeaderGripper::exchange_stats,
              "LeaderExchangeStats of the running exchange (zeros when not exchanging).")
         .def("stop_streaming", [](LeaderGripper& self) {
@@ -673,11 +695,13 @@ void bind_gripper(py::module_& m) {
            "request on this link takes turns, so host and follower never transmit\n"
            "at the same time. At <=100 Hz IMU, exchange_hz=0 means max(motor_hz, imu_hz).\n"
            "Above 100 it means min(500, max(motor_hz, ceil(imu_hz*4/9))). Explicit rates\n"
-           "must satisfy 3*exchange_hz >= imu_hz at high rates; each unchanged 0x5D batch\n"
-           "still carries at most three IMU packets. End it with\n"
+           "must satisfy capacity*exchange_hz >= imu_hz at high rates. 0x5D V1 carries\n"
+           "up to three IMU samples, V2 up to six. End it with\n"
            "stop_streaming(). Old firmware raises ProtocolError.")
         .def_property_readonly("is_exchanging", &FollowerGripper::is_exchanging,
                                "True between start_exchange() and stop_streaming().")
+        .def("exchange_diagnostics", &FollowerGripper::exchange_diagnostics,
+             "Active stream timing and backlog. RTT percentiles cover up to 1024 completed telemetry replies.")
         .def("exchange_stats", &FollowerGripper::exchange_stats,
              "ExchangeStats of the running exchange (zeros when not exchanging).")
         .def("stop_streaming", [](FollowerGripper& self) {

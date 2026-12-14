@@ -115,6 +115,9 @@ public:
     }
     // ---- Half-duplex exchange (StreamMode::Polled + Cmd::SlaveExchange) ----
     // Firmware older than the polled mode NACKs StartStream mode 2.
+    std::atomic<bool> exchange_v2{false}, exchange_alert{false}, corrupt_probe{false};
+    std::atomic<unsigned> exchange_pending{0}, omitted_motor{0};
+    std::atomic<bool> stale_probe{false};
     void set_exchange_supported(bool on) { exchange_supported_.store(on); }
     bool polled() const { return polled_.load(); }
     unsigned exchanges() const { return exchanges_.load(); }
@@ -746,6 +749,11 @@ private:
         tp::ExchangeRequestHeader h{};
         if (f.payload.size() < sizeof(h)) { pty_.send_nack(f.seq, tp::ErrorCode::LengthMismatch); return; }
         std::memcpy(&h, f.payload.data(), sizeof(h));
+        const bool v2 = h.version == tp::EXCHANGE_VERSION_V2;
+        if (v2 && !exchange_v2) {
+            pty_.send_nack(f.seq, tp::ErrorCode::InvalidParam);
+            return;
+        }
         ++exchanges_;
         const bool telemetry = h.flags & tp::ExchangeFlag::Telemetry;
         if (telemetry) ++telemetry_exchanges_;
@@ -772,13 +780,24 @@ private:
         while (drop && !drop_replies_.compare_exchange_weak(drop, drop - 1)) {}
         if (drop) return;
         tp::ExchangeResponseHeader r{};
-        r.version = tp::EXCHANGE_VERSION;
+        r.version = h.version;
         r.target_result = result;
         std::vector<uint8_t> out(sizeof(r));
+        if (v2 && !(corrupt_probe && !telemetry)) {
+            out.resize(sizeof(r) + sizeof(tp::ExchangeDiagnosticsWire));
+            if (!telemetry && stale_probe) out[sizeof(r)] = 1;
+        }
         if (telemetry) {
             std::lock_guard<std::mutex> lk(mu_);
-            if (stream_config_.source_mask & tp::StreamSrc::MotorStatus) {
+            const bool alert = v2 && exchange_alert.load();
+            const uint8_t token = alert ? 1 : 0;
+            if (v2 && (h.flags & tp::ExchangeFlag::OmitMotor) && h.reserved == token) ++omitted_motor;
+            else if (stream_config_.source_mask & tp::StreamSrc::MotorStatus) {
                 r.flags |= tp::ExchangeRespFlag::Motor;
+                if (alert) {
+                    r.flags |= tp::ExchangeRespFlag::Alert;
+                    r.reserved[0] = token;
+                }
                 auto s = pod_bytes(&status_, sizeof(status_));
                 s.resize(tp::MOTOR_STATUS_V2_SIZE, 0);
                 out.insert(out.end(), s.begin(), s.end());
@@ -805,6 +824,13 @@ private:
             }
         }
         std::memcpy(out.data(), &r, sizeof(r));
+        if (v2 && telemetry) {
+            tp::ExchangeDiagnosticsWire diag{};
+            diag.pending = native.sealed() ? 0 : static_cast<uint16_t>(exchange_pending.load());
+            diag.high_water = static_cast<uint16_t>(diag.pending + r.imu_count);
+            diag.prepare_us = 17;
+            std::memcpy(out.data() + sizeof(r), &diag, sizeof(diag));
+        }
         last_exchange_reply_ = out;
         if (drop_after_build_) { --drop_after_build_; return; }   // reply lost on the wire
         pty_.send_response(f.seq, f.cmd, out);

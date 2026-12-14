@@ -26,6 +26,7 @@
 #pragma once
 
 #include <taccap/bus/transport.hpp>
+#include <taccap/exchange_diagnostics.hpp>
 #include <taccap/components/calibration.hpp>
 #include <taccap/components/diagnostics.hpp>
 #include <taccap/components/device.hpp>
@@ -291,6 +292,7 @@ public:
     protocol::NativeImuStatus finish_native_imu(unsigned timeout_ms = 2000);
     bool is_exchanging() const noexcept { return exchange_ != nullptr; }
     LeaderExchangeStats exchange_stats() const;
+    ExchangeDiagnostics exchange_diagnostics() const;
 
     const Config& config() const noexcept { return cfg_; }
 

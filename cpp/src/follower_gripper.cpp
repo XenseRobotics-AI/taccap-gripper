@@ -425,6 +425,29 @@ protocol::NativeImuStatus FollowerGripper::finish_native_imu(unsigned timeout_ms
     }
 }
 
+// No telemetry and no target: the probe cannot consume IMU records or actuate.
+// A corrupt reply or a timeout is a link error, never a reason to downgrade.
+static uint8_t probe_exchange_version(bus::Transport& t) {
+    namespace p = protocol;
+    try {
+        const auto ack = t.send_cmd(p::Cmd::SlaveExchange, {p::EXCHANGE_VERSION_V2, 0, 0, 0});
+        p::ExchangeResponseHeader h{};
+        if (ack.data.size() != sizeof(h) + sizeof(p::ExchangeDiagnosticsWire))
+            throw ProtocolError("Invalid 0x5D V2 probe length");
+        std::memcpy(&h, ack.data.data(), sizeof(h));
+        p::ExchangeDiagnosticsWire diag{};
+        std::memcpy(&diag, ack.data.data() + sizeof(h), sizeof(diag));
+        if (diag.pending || diag.high_water || h.version != p::EXCHANGE_VERSION_V2 ||
+            h.flags || h.imu_count || h.imu_dropped ||
+            h.imu_cmd || h.target_result != p::EXCHANGE_TARGET_RESULT_NONE || h.reserved[0] || h.reserved[1])
+            throw ProtocolError("Invalid 0x5D V2 probe reply");
+        return p::EXCHANGE_VERSION_V2;
+    } catch (const NackError& e) {
+        if (e.code() != static_cast<uint8_t>(p::ErrorCode::InvalidParam)) throw;
+        return p::EXCHANGE_VERSION;
+    }
+}
+
 void FollowerGripper::start_exchange_(unsigned motor_hz, unsigned imu_hz, unsigned exchange_hz, unsigned divisor) {
     if (imu_hz > detail::kImuMaxRateHz) throw IoError("Follower IMU rate must be 0..1125 Hz", EINVAL);
     if (motor_hz > 100) throw IoError("Follower motor status rate must be 0..100 Hz", EINVAL);
@@ -432,9 +455,12 @@ void FollowerGripper::start_exchange_(unsigned motor_hz, unsigned imu_hz, unsign
         throw IoError("FollowerGripper::start_exchange: both rates are 0", EINVAL);
     if (exchange_hz == 0) exchange_hz = detail::follower_default_exchange_hz(motor_hz, imu_hz);
     if (exchange_hz > 500) throw IoError("FollowerGripper::start_exchange: exchange_hz must be <= 500", EINVAL);
-    if (imu_hz > 100 && 3u * exchange_hz < imu_hz)
-        throw IoError("FollowerGripper::start_exchange: three IMU samples per exchange cannot carry imu_hz", EINVAL);
     if (streaming_) throw IoError("FollowerGripper: stop streaming before start_exchange", EBUSY);
+    auto version = imu_hz > 100 ? probe_exchange_version(t_) : protocol::EXCHANGE_VERSION;
+    const auto capacity = version == protocol::EXCHANGE_VERSION_V2
+                        ? protocol::EXCHANGE_IMU_MAX_V2 : protocol::EXCHANGE_IMU_MAX;
+    if (imu_hz > 100 && capacity * exchange_hz < imu_hz)
+        throw IoError("FollowerGripper::start_exchange: negotiated IMU batch capacity too low", EINVAL);
 
     if (imu_hz) (void)imu_.read_once(std::chrono::milliseconds{500});
     try {
@@ -474,13 +500,17 @@ void FollowerGripper::start_exchange_(unsigned motor_hz, unsigned imu_hz, unsign
         15, std::chrono::duration_cast<std::chrono::milliseconds>(4 * period).count()));
     const auto motor_period = motor_hz ? std::chrono::microseconds(1'000'000 / motor_hz)
                                        : std::chrono::microseconds{0};
-    exchange_ = std::make_shared<detail::FollowerExchange>(t_, period, timeout, motor_period);
+    exchange_ = std::make_shared<detail::FollowerExchange>(t_, period, timeout, motor_period, version);
     std::weak_ptr<detail::FollowerExchange> weak = exchange_;
     motor_.set_target_router_([weak](protocol::Cmd cmd, std::vector<uint8_t> payload) {
         if (auto ex = weak.lock()) ex->submit(cmd, std::move(payload));
     });
     streaming_sources_ = logical_sources;
     streaming_ = true;
+}
+
+ExchangeDiagnostics FollowerGripper::exchange_diagnostics() const {
+    return exchange_ ? exchange_->diagnostics() : ExchangeDiagnostics{};
 }
 
 ExchangeStats FollowerGripper::exchange_stats() const {

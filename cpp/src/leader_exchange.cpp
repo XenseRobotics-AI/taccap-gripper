@@ -121,6 +121,9 @@ void LeaderExchange::run_() {
         }
 
         lk.lock();
+        timing_.data.protocol_version = protocol::LEADER_EXCHANGE_VERSION;
+        timing_.record(next_tick, started, clock::now(), period_, continuations != 0,
+                       ok, rtt_us, add.imu_samples, h.pending);
         ++stats_.exchanges;
         if (continuations) ++stats_.continuation_exchanges;
         if (ok) {
@@ -159,9 +162,7 @@ void LeaderExchange::run_() {
             continue;
         }
         continuations = 0;
-        next_tick += period_;
-        const auto now = clock::now();
-        if (next_tick <= now) next_tick = now + period_;   // never burst to catch up
+        next_tick = next_exchange_tick(next_tick, period_, clock::now(), ok);
     }
 }
 

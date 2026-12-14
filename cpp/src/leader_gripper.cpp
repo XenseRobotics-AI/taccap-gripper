@@ -343,6 +343,10 @@ bool LeaderGripper::start_exchange_(unsigned imu_hz, unsigned encoder_hz, unsign
     return true;
 }
 
+ExchangeDiagnostics LeaderGripper::exchange_diagnostics() const {
+    return exchange_ ? exchange_->diagnostics() : ExchangeDiagnostics{};
+}
+
 LeaderExchangeStats LeaderGripper::exchange_stats() const {
     return exchange_ ? exchange_->stats() : LeaderExchangeStats{};
 }

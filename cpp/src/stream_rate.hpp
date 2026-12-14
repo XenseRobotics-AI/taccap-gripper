@@ -116,7 +116,7 @@ inline unsigned leader_default_exchange_hz(unsigned imu_hz, unsigned encoder_hz)
     return hz < 1 ? 1 : (hz > 200 ? 200 : hz);
 }
 
-// 0x5D carries at most three IMUs. High rates reserve 25% of that capacity
+// Budget for 0x5D V1 (three IMUs per reply) even on V2. Reserve 25%
 // for jitter/backlog; preserve the old default at <=100 Hz.
 inline unsigned follower_default_exchange_hz(unsigned motor_hz, unsigned imu_hz) {
     if (imu_hz <= 100) return std::max({motor_hz, imu_hz, 1u});
