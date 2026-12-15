@@ -144,6 +144,46 @@ def _percentile(values, p):
     return sorted(values)[math.ceil(p * len(values)) - 1]
 
 
+_RAW_MAX_WIDTH_NS = 100_000
+_RAW_ATTEMPTS = 3
+
+
+def _check_raw_interval(prev, current):
+    mono, raw, width = current
+    dt, dr = mono - prev[0], raw - prev[1]
+    # Two read brackets, 1 us of rounding/jitter and at most 600 ppm slew.
+    tolerance = (width + prev[2]) // 2 + 1000 + dt * 600 // 1_000_000
+    if not (0 < dt <= 1_500_000_000 and dr > 0 and abs(dt - dr) <= tolerance):
+        raise ValueError("Host RAW clock reset, gap or step")
+
+
+def _verify_raw_retries(readings, retries):
+    """Rejected brackets are diagnostics only. Never use one for mapping."""
+    if not isinstance(retries, list):
+        raise ValueError("Invalid host RAW retry log")
+    index, count, previous = -1, 0, None
+    for item in retries:
+        if not (
+            isinstance(item, list)
+            and len(item) == 4
+            and all(type(x) is int and x >= 0 for x in item)
+        ):
+            raise ValueError("Invalid host RAW retry")
+        i, *probe = item
+        if i < index or i >= len(readings) or probe[2] <= _RAW_MAX_WIDTH_NS:
+            raise ValueError("Invalid host RAW retry index or width")
+        if i != index:
+            index, count = i, 0
+            previous = readings[i - 1] if i else None
+        count += 1
+        if count >= _RAW_ATTEMPTS:
+            raise ValueError("Host RAW retry budget exhausted")
+        if previous is not None:
+            _check_raw_interval(previous, probe)
+        _check_raw_interval(probe, readings[i])
+        previous = probe
+
+
 class _HostClock:
     """MONOTONIC ↔ MONOTONIC_RAW. Both columns are host nanoseconds."""
 
@@ -151,23 +191,18 @@ class _HostClock:
         self.mono = []
         self.raw = []
         self.width = []
+        previous = None
         for mono, raw, width in readings:
             if (
                 any(type(v) is not int for v in (mono, raw, width))
                 or min(mono, raw, width) < 0
-                or width > 100_000
+                or width > _RAW_MAX_WIDTH_NS
             ):
                 raise ValueError("Invalid host RAW probe")
-            if self.mono:
-                dt = mono - self.mono[-1]
-                dr = raw - self.raw[-1]
-                # Bound unsupported intervals and reject host steps, allowing
-                # for two read brackets and up to 600 ppm relative slew.
-                tolerance = (width + self.width[-1]) // 2 + 1000 + dt * 600 // 1_000_000
-                if not (
-                    0 < dt <= 1_500_000_000 and dr > 0 and abs(dt - dr) <= tolerance
-                ):
-                    raise ValueError("Host RAW clock reset, gap or step")
+            current = mono, raw, width
+            if previous is not None:
+                _check_raw_interval(previous, current)
+            previous = current
             self.mono.append(mono)
             self.raw.append(raw)
             self.width.append(width)

@@ -159,7 +159,8 @@ Linux 采集入口为 `scripts/imu_trace/capture.py`。先编译同目录下的 
 
 在提供 `CLOCK_MONOTONIC_RAW` 的系统上，采集脚本在起止和循环内（约每 250 ms）读取主机时钟，不增加串口请求。`host_raw_clock` 每项保存单调时钟中点、RAW 时间、读取窗口宽度，单位均为 ns。两爪各自用低 RTT 探测把 MCU 时间映射到 RAW，再通过共用的主机探测映射回视频使用的 MONOTONIC，最后加上同一个 UTC 偏移。RAW 自身没有 Unix 纪元，不直接写入客户 CSV。只有时间坐标经过插值。
 
-- 任一 RAW 读取窗口大于 100 μs、时钟倒退、相邻探测相隔超过 1.5 s、无法包围校时点或两时钟增量差超过 600 ppm 加读取余量时拒收。标记需要 RAW 的记录丢失该列时拒收。无此时钟的平台和早期采集默认沿用 MONOTONIC 校验。
+- 单次 RAW 读取窗口大于 100 μs 时立即重读主机时钟，每个校时点最多尝试 3 次，不重读 IMU 或增加串口请求。超限尝试按 `[目标索引, MONOTONIC 中点, RAW 时间, 窗口宽度]` 写入 `host_raw_retries`（索引从 0 开始，时间单位 ns），不参与插值。连续 3 次超限即报错。复读同时检查重试记录的顺序与时间连续性，报告在 `validation_detail` 中给出重读次数与最大拒收窗口。
+- 用于映射的 `host_raw_clock` 仍独立校验。任一保留窗口大于 100 μs、时钟倒退、相邻探测相隔超过 1.5 s、无法包围校时点或两时钟增量差超过 600 ppm 加读取余量时拒收。标记需要 RAW 的记录丢失该列时拒收。无此时钟的平台和早期采集默认沿用 MONOTONIC 校验。
 - `quality.json` 记录 `validation_basis` 和 `validation_detail`。原始 MONOTONIC 指标仍用于对比。带 RAW 的记录在 MCU 到 RAW 的插值域执行下述三项 1 ms 校验，查看 `validated_residual_max_ns`、`validated_directional_max_ns` 和 `validated_step_with_margin_max_ns`。用 `clock_*.csv` 的 `host_raw_ns` 和 `capture.json` 的主机探测复现第二段时间转换。相机仍使用驱动时标，未测物理曝光偏差。
 
 ### 旧记录的双爪诊断

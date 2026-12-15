@@ -15,7 +15,13 @@ import time
 from pathlib import Path
 
 from . import Cmd
-from ._imu_clock import ClockMap
+from ._imu_clock import (
+    _RAW_ATTEMPTS,
+    _RAW_MAX_WIDTH_NS,
+    ClockMap,
+    _check_raw_interval,
+    _verify_raw_retries,
+)
 
 AXES = "ax ay az gx gy gz".split()
 RAW = ["raw_" + k for k in AXES]
@@ -297,12 +303,29 @@ def probe_clock(gripper, count=3):
 
 def record_raw_clock(cap):
     """Record the local slew reference without adding serial transactions."""
-    if hasattr(time, "CLOCK_MONOTONIC_RAW"):
+    if not hasattr(time, "CLOCK_MONOTONIC_RAW"):
+        return
+    cap["host_raw_required"] = True
+    readings = cap.setdefault("host_raw_clock", [])
+    previous = readings[-1] if readings else None
+    for attempt in range(_RAW_ATTEMPTS):
         a = time.monotonic_ns()
         raw = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
         b = time.monotonic_ns()
-        cap["host_raw_required"] = True
-        cap.setdefault("host_raw_clock", []).append([(a + b) // 2, raw, b - a])
+        probe = [(a + b) // 2, raw, b - a]
+        _check(0 <= a <= b and raw >= 0, "Invalid host RAW clock order")
+        if previous is not None:
+            _check_raw_interval(previous, probe)
+        if b - a <= _RAW_MAX_WIDTH_NS:
+            # The retained samples must pass the original slew budget on
+            # their own, regardless of any wide intermediate bracket.
+            if attempt and readings:
+                _check_raw_interval(readings[-1], probe)
+            readings.append(probe)
+            return
+        cap.setdefault("host_raw_retries", []).append([len(readings), *probe])
+        previous = probe
+    raise ValueError(f"Host RAW retry budget exhausted at probe {len(readings)}")
 
 
 def wall_probe():
@@ -1133,7 +1156,11 @@ def _verify_segment(cap, role, *, verify_shared_rate=False):
         )
     try:
         options = {}
-        if "host_raw_clock" in cap or cap.get("host_raw_required"):
+        if (
+            "host_raw_clock" in cap
+            or "host_raw_retries" in cap
+            or cap.get("host_raw_required")
+        ):
             _check(
                 isinstance(cap.get("host_raw_clock"), list), "Invalid host RAW probes"
             )
@@ -1144,9 +1171,17 @@ def _verify_segment(cap, role, *, verify_shared_rate=False):
                 [peer["pre"], *peer["during"], peer["post"]],
                 peer["finish"]["session"],
             )
-        return ClockMap(
+        clock = ClockMap(
             [info["pre"], *info["during"], info["post"]], b["session"], **options
         )
+        if "host_raw_retries" in cap:
+            retries = cap["host_raw_retries"]
+            _verify_raw_retries(cap["host_raw_clock"], retries)
+            clock.report["validation_detail"].update(
+                host_raw_retry_count=len(retries),
+                host_raw_retry_max_ns=max((p[3] for p in retries), default=0),
+            )
+        return clock
     except ValueError as exc:
         raise ValueError(f"{role}: {exc}") from exc
 

@@ -815,3 +815,77 @@ def test_live_rejects_dirty_start_before_seal():
             rec.verify_live_imu(
                 dict(frame, **{name: dict(frame[name], **{k: v})}), status
             )
+
+
+def _replay_host_reads(monkeypatch, *probes):
+    ticks = iter(t for start, _, width in probes for t in (start, start + width))
+    raw = iter(r for _, r, _ in probes)
+    monkeypatch.setattr(rec.time, "CLOCK_MONOTONIC_RAW", 23, raising=False)
+    monkeypatch.setattr(
+        rec.time, "clock_gettime_ns", lambda _: next(raw), raising=False
+    )
+    monkeypatch.setattr(rec.time, "monotonic_ns", lambda: next(ticks))
+
+
+def test_host_raw_retry_at_observed_width(monkeypatch):
+    # 3 h bench, attempt 91480. The first two brackets are from capture.json.
+    a = [459328241883098, 459317029301066, 2357]
+    b = [459328342054447, 459317129521735, 110017]
+    cap = {"host_raw_clock": [a]}
+    t = b[0] + 65000
+    good = [t, a[1] + (t - a[0]) - 2600, 1800]
+    _replay_host_reads(
+        monkeypatch, (b[0] - b[2] // 2, b[1], b[2]), (t - 900, good[1], 1800)
+    )
+    rec.record_raw_clock(cap)
+    assert cap["host_raw_clock"] == [a, good]
+    assert cap["host_raw_retries"] == [[1, *b]]
+
+
+def test_raw_retry_budget_and_step(monkeypatch):
+    cap = {}
+    _replay_host_reads(
+        monkeypatch, *[(i * 200000, i * 200000 + 60000, 100001) for i in range(3)]
+    )
+    with pytest.raises(ValueError, match="RAW"):
+        rec.record_raw_clock(cap)
+    assert cap["host_raw_clock"] == [] and len(cap["host_raw_retries"]) == 3
+    for shift in (-100000001, 1000000):
+        cap = {"host_raw_clock": [[MONO, MONO, 200]]}
+        _replay_host_reads(
+            monkeypatch, (MONO + 100000000, MONO + 100000000 + shift, 100)
+        )
+        with pytest.raises(ValueError, match="RAW"):
+            rec.record_raw_clock(cap)
+
+
+def test_raw_retry_replay_keeps_strict_limits(tmp_path):
+    cap = make_run(tmp_path)
+    a, b = [MONO, 42, 100], [MONO + 100_000_000, 100_000_042, 100000]
+    cap["host_raw_clock"] = [a, b]
+    first = [1, MONO + 99_600_000, 99_600_042, 110017]
+    second = [1, MONO + 99_800_000, 99_800_042, 110000]
+    cap["host_raw_retries"] = [first, second]
+    result = rec.export_wrist(tmp_path, tmp_path / "retry", cap)
+    for role in ("master", "slave"):
+        detail = result[role]["clock"]["validation_detail"]
+        assert detail["host_raw_retry_count"] == 2
+        assert detail["host_raw_retry_max_ns"] == 110017
+        assert (
+            detail["host_raw_count"] == 2 and detail["host_raw_width_max_ns"] == 100000
+        )
+    for bad in (
+        [first, second, second],
+        [second, first],
+        [[2, *first[1:]]],
+        [[1, *first[1:3], 90000]],
+        [[1, first[1], first[2] - 500000, first[3]]],
+        [None],
+    ):
+        cap["host_raw_retries"] = bad
+        with pytest.raises(ValueError, match="RAW"):
+            rec.export_wrist(tmp_path, tmp_path / "invalid", cap)
+    cap["host_raw_retries"] = [first]
+    b[2] = 100001
+    with pytest.raises(ValueError, match="RAW"):
+        rec.export_wrist(tmp_path, tmp_path / "invalid", cap)
