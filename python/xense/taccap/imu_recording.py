@@ -99,15 +99,24 @@ class MagWriter:
         target = None
         while True:
             page = imu.read_mag_batch(self.generation, self.session, self.cursor)
-            _check(
-                page.session == self.session
-                and page.generation == self.generation
-                and page.sealed == sealed
-                and not page.fault
-                and not page.dropped
-                and page.first == self.cursor,
-                "Magnetic history fault, reader overrun or wrong epoch",
-            )
+            reason = None
+            if page.session != self.session or page.generation != self.generation:
+                reason = "wrong epoch"
+            elif page.sealed != sealed:
+                reason = (
+                    "stream sealed unexpectedly" if page.sealed else "stream not sealed"
+                )
+            elif page.fault:
+                reason = "device fault"
+            elif page.dropped or page.first != self.cursor:
+                reason = "reader overrun or cursor mismatch"
+            if reason:
+                raise ValueError(
+                    f"Magnetic history: {reason}, session={page.session} "
+                    f"generation={page.generation} expected={self.session}/{self.generation} "
+                    f"sealed={page.sealed} fault={page.fault} cursor={self.cursor} "
+                    f"first={page.first} dropped={page.dropped} published={page.published}"
+                )
             counters = {
                 key: getattr(page, key)
                 for key in (

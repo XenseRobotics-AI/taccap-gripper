@@ -694,3 +694,25 @@ def test_shadow_read_schedule_is_proved_by_both_snapshots(divisor, path):
     )
     with pytest.raises(ValueError, match="startup changed"):
         rec.verify_mag_io(change, divisor, True)
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ({"sealed": True, "fault": True}, "stream sealed.*fault=True"),
+        ({"fault": True}, "device fault"),
+        ({"session": 43}, "wrong epoch"),
+        ({"dropped": 1, "first": 1}, "reader overrun"),
+    ],
+)
+def test_mag_page_failure_identifies_stream_boundary(change, reason):
+    imu = FakeImu()
+    writer = rec.MagWriter(io.StringIO(), SimpleNamespace(generation=376, session=42))
+    page = imu.read_mag_batch(376, 42, 0)
+    vars(page).update(change)
+    imu.read_mag_batch = lambda *_: page
+    with pytest.raises(ValueError, match=reason) as error:
+        writer.poll(imu)
+    assert "generation=376" in str(error.value)
+    assert "cursor=0" in str(error.value)
+    assert writer.cursor == 0
