@@ -133,9 +133,16 @@ def test_profile_archive_and_reject_mismatched_readback(tmp_path):
     for role in ("master", "slave"):
         for key in ("initial_profile", "final_profile"):
             c[role][key] = dict(
-                profile=p.copy(), generation=4, session=SID, divisor=1,
-                sample_us=3667, mag_us=932, mag_valid=True, mag_status=1,
-                mag_raw=[32000, -32000, 0], mag_uT=[4800, -4800, 0],
+                profile=p.copy(),
+                generation=4,
+                session=SID,
+                divisor=1,
+                sample_us=3667,
+                mag_us=932,
+                mag_valid=True,
+                mag_status=1,
+                mag_raw=[32000, -32000, 0],
+                mag_uT=[4800, -4800, 0],
             )
     output = tmp_path / "export"
     rec.export_wrist(tmp_path, output, c)
@@ -506,3 +513,124 @@ def test_clock_rejects_resets_spikes_and_uncovered_samples(tmp_path):
     with pytest.raises(ValueError, match="slave: Sample outside"):
         rec.export_wrist(tmp_path, tmp_path / "bad", c)
     assert not (tmp_path / "bad").exists()
+
+
+def slew(rate=140, sid=SID, start=85):
+    # Rate in ppm, time in seconds. No change to the system clock.
+    def mono(t):
+        return 2**61 + 17 + t * 1_000_000_000 + max(0, t - start) * rate * 1000
+
+    groups = [
+        [[mono(t) - 30_000, mono(t) + 30_000, t * 1_000_000, sid]]
+        for t in range(0, 181, 10)
+    ]
+    raw = [[mono(t), 2**60 + t * 1_000_000_000, 400] for t in range(181)]
+    return groups, raw, mono
+
+
+@pytest.mark.parametrize("rate", [-490, -140, 140, 490])
+def test_raw_mapping_tracks_slew_inside_probe_interval(rate):
+    groups, raw, mono = slew(rate)
+    with pytest.raises(ValueError, match="residual|step"):
+        rec.ClockMap(groups, SID)
+    clock = rec.ClockMap(groups, SID, host_raw_clock=raw)
+    assert clock.report["directional_max_ns"] > 1_000_000
+    assert clock.report["validation_basis"] == "monotonic_raw"
+    assert clock.report["validated_directional_max_ns"] == 0
+    assert clock.report["validated_step_with_margin_max_ns"] == 60_000
+    for t in range(181):
+        assert clock(t * 1_000_000) == mono(t)
+    assert clock(85_500_000) == (mono(85) + mono(86)) // 2
+
+
+def test_raw_rejects_bad_reference_and_device_steps():
+    groups, raw, _ = slew()
+    for bad in ([], raw[1:], raw[:-1], raw[:80] + raw[81:], raw[:30] + raw[29:]):
+        with pytest.raises(ValueError, match="RAW"):
+            rec.ClockMap(groups, SID, host_raw_clock=bad)
+    for k, delta in ((1, 1_050_000), (0, -1_100_000), (2, 101_000), (1, 0.5)):
+        bad = [r.copy() for r in raw]
+        bad[90][k] += delta
+        with pytest.raises(ValueError, match="RAW"):
+            rec.ClockMap(groups, SID, host_raw_clock=bad)
+    for sign in (-1, 1):
+        for boundary in range(1, len(groups)):
+            bad = [
+                [[left, right, us + (sign * 1100 if i >= boundary else 0), sid]]
+                for i, ((left, right, us, sid),) in enumerate(groups)
+            ]
+            with pytest.raises(ValueError, match="residual|step"):
+                rec.ClockMap(bad, SID, host_raw_clock=raw)
+
+
+def test_raw_replay_and_missing_reference(tmp_path):
+    cap = make_run(tmp_path)
+    cap["host_raw_required"] = True
+    with pytest.raises(ValueError, match="RAW"):
+        rec.export_wrist(tmp_path, tmp_path / "missing", cap)
+    cap["host_raw_clock"] = [[MONO, 42, 100], [MONO + 100_000_000, 100_000_042, 100]]
+    out = tmp_path / "raw"
+    result = rec.export_wrist(tmp_path, out, cap)
+    meta = json.loads((out / "metadata.json").read_text())
+    assert meta["clock_mapping"] == "mcu_raw_monotonic"
+    for role in ("master", "slave"):
+        assert result[role]["clock"]["validation_detail"]["host_raw_count"] == 2
+        with (out / f"clock_{role}.csv").open() as f:
+            for p in csv.DictReader(f):
+                assert int(p["mono_ns"]) - int(p["host_raw_ns"]) == MONO - 42
+    with pytest.raises(ValueError, match="forbidden"):
+        rec.export_wrist(tmp_path, tmp_path / "mixed", cap, verify_shared_rate=True)
+
+
+def test_legacy_rate_diagnosis_requires_independent_witness(tmp_path):
+    groups, _, mono = slew()
+    peer = slew(145, SID + 1)[0]
+    clock = rec.ClockMap(groups, SID, legacy_peer=(peer, SID + 1))
+    assert clock.report["validation_basis"] == "legacy_peer_rate"
+    assert clock.report["validated_directional_max_ns"] < 100_000
+    assert clock.report["directional_max_ns"] > 1_000_000
+    # Diagnosis never changes the piecewise MONOTONIC interpolation.
+    assert clock(85_000_000) == (mono(80) + mono(90)) // 2
+    for rate, start in [(0, 85), (-140, 85), (175, 85), (140, 105)]:
+        with pytest.raises(ValueError):
+            rec.ClockMap(
+                groups, SID, legacy_peer=(slew(rate, SID + 1, start)[0], SID + 1)
+            )
+    with pytest.raises(ValueError, match="distinct"):
+        rec.ClockMap(groups, SID, legacy_peer=(groups, SID))
+    with pytest.raises(ValueError, match="diagnosis only"):
+        rec.export_wrist(
+            tmp_path,
+            tmp_path / "bad",
+            make_run(tmp_path),
+            world_anchor_mono_ns=MONO,
+            verify_shared_rate=True,
+        )
+
+
+@pytest.mark.parametrize("jump", [-1_100_000, 1_100_000])
+def test_legacy_diagnosis_rejects_jump_even_with_shared_slew(jump):
+    groups = slew()[0]
+    for boundary in range(1, len(groups)):
+        bad = [
+            [[left + jump, right + jump, us, sid]] if i >= boundary else row
+            for i, row in enumerate(groups)
+            for left, right, us, sid in row
+        ]
+        for witness in (groups, bad):
+            peer = [[[left, right, t, SID + 1]] for ((left, right, t, _),) in witness]
+            with pytest.raises(ValueError):
+                rec.ClockMap(bad, SID, legacy_peer=(peer, SID + 1))
+
+
+def test_host_clock_sampling_when_available(monkeypatch):
+    cap = {}
+    monkeypatch.delattr(rec.time, "CLOCK_MONOTONIC_RAW", raising=False)
+    rec.record_raw_clock(cap)
+    assert not cap
+    monkeypatch.setattr(rec.time, "CLOCK_MONOTONIC_RAW", 23, raising=False)
+    monkeypatch.setattr(rec.time, "clock_gettime_ns", lambda i: 999 + i, raising=False)
+    stamps = iter([101, 109])
+    monkeypatch.setattr(rec.time, "monotonic_ns", lambda: next(stamps))
+    rec.record_raw_clock(cap)
+    assert cap == {"host_raw_required": True, "host_raw_clock": [[105, 1022, 8]]}

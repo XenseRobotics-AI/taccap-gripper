@@ -18,8 +18,14 @@ def test_configured_v3_profile_surface():
                 t.ImuProfile(a, g, f, 7 - f).validate(1)
     for d in range(1, 12):
         t.ImuProfile().validate(d)
-    for p in (t.ImuProfile(3), t.ImuProfile(4, 400), t.ImuProfile(accel_dlpf=8),
-              t.ImuProfile(gyro_dlpf=0), t.ImuProfile(gyro_dlpf=7), t.ImuProfile(accel_dlpf=7)):
+    for p in (
+        t.ImuProfile(3),
+        t.ImuProfile(4, 400),
+        t.ImuProfile(accel_dlpf=8),
+        t.ImuProfile(gyro_dlpf=0),
+        t.ImuProfile(gyro_dlpf=7),
+        t.ImuProfile(accel_dlpf=7),
+    ):
         with pytest.raises(t.IoError):
             p.validate(2)
 

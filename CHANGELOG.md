@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The dual-wrist recorder samples host MONOTONIC_RAW where available.
+  Per-device MCU clocks map through that reference to the shared monotonic
+  video timeline and UTC. Clock audit files retain the original predictions
+  and the independent 1 ms checks in the interpolation domain.
+- Explicit `--replay --verify-shared-rate` diagnoses a common rate change
+  in pre-RAW recordings. Its output is bench-only. Normal replay still
+  rejects the affected 12,307,060-row capture.
+
 - Both grippers expose per-interval ranges and digital low-pass filters via
   `start_configured_imu_v3`. Use `imu.supports_profile()` and
   `imu.read_config(generation)` for capability discovery, verified settings

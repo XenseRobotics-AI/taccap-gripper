@@ -140,13 +140,17 @@ jobs:
           echo "available=true" >> "$GITHUB_OUTPUT"
 
       # #29 introduces the wire protocol together with firmware PR #23.
-      # All other runs, including pushes after merge, track the firmware base.
+      # #56 validates the paired V3 definitions against the tested firmware
+      # revision. Other PRs and pushes after merge track the firmware base.
       - name: Fetch firmware reference headers
         if: steps.firmware.outputs.available == 'true'
         uses: actions/checkout@v5
         with:
           repository: XenseRobotics-AI/tc-gu-01
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 29 && 'refs/pull/23/head' || 'hw_v1.1.0' }}
+          ref: >-
+            ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 56 && '727412c0d13ffe6a798dbb980df16e5f234d5da4' ||
+                github.event_name == 'pull_request' && github.event.pull_request.number == 29 && 'refs/pull/23/head' ||
+                'hw_v1.1.0' }}
           path: third_party/firmware/tc-gu-01
           token: ${{ secrets.FIRMWARE_REPO_TOKEN }}
           persist-credentials: false

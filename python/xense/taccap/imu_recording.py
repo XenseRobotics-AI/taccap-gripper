@@ -46,6 +46,16 @@ def probe_clock(gripper, count=3):
     return out
 
 
+def record_raw_clock(cap):
+    """Record the local slew reference without adding serial transactions."""
+    if hasattr(time, "CLOCK_MONOTONIC_RAW"):
+        a = time.monotonic_ns()
+        raw = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+        b = time.monotonic_ns()
+        cap["host_raw_required"] = True
+        cap.setdefault("host_raw_clock", []).append([(a + b) // 2, raw, b - a])
+
+
 def wall_probe():
     a = time.monotonic_ns()
     b = time.time_ns()
@@ -314,7 +324,8 @@ def _verify_profile(cap, info):
     trace = info["trace"]
     _check(
         expected == _resolved_profile(trace)
-        and trace["accel_cfg"] & 1 and trace["gyro_cfg"] & 1,
+        and trace["accel_cfg"] & 1
+        and trace["gyro_cfg"] & 1,
         "Requested IMU profile differs from device registers",
     )
     status = info["finish"]
@@ -322,7 +333,8 @@ def _verify_profile(cap, info):
         r = info.get(key, {})
         _check(
             r.get("profile") == expected
-            and r["divisor"] == d and r["generation"] == status["generation"]
+            and r["divisor"] == d
+            and r["generation"] == status["generation"]
             and r["session"] == status["session"]
             and status["first_us"] <= r["sample_us"] <= status["last_us"]
             and 0 <= r["mag_us"] <= r["sample_us"]
@@ -336,7 +348,7 @@ def _verify_profile(cap, info):
         )
 
 
-def _verify_segment(cap, role):
+def _verify_segment(cap, role, *, verify_shared_rate=False):
     info = cap[role]
     a, b, d = info["start"], info["finish"], info["trace"]
     _check(cap["imu_format"] == 3 and 1 <= cap["divisor"] <= 11, "Require native V3")
@@ -414,7 +426,21 @@ def _verify_segment(cap, role):
             "Exchange data loss",
         )
     try:
-        return ClockMap([info["pre"], *info["during"], info["post"]], b["session"])
+        options = {}
+        if "host_raw_clock" in cap or cap.get("host_raw_required"):
+            _check(
+                isinstance(cap.get("host_raw_clock"), list), "Invalid host RAW probes"
+            )
+            options["host_raw_clock"] = cap["host_raw_clock"]
+        if verify_shared_rate:
+            peer = cap["slave" if role == "master" else "master"]
+            options["legacy_peer"] = (
+                [peer["pre"], *peer["during"], peer["post"]],
+                peer["finish"]["session"],
+            )
+        return ClockMap(
+            [info["pre"], *info["during"], info["post"]], b["session"], **options
+        )
     except ValueError as exc:
         raise ValueError(f"{role}: {exc}") from exc
 
@@ -617,7 +643,13 @@ def _extrinsic(t):
 
 
 def export_wrist(
-    source, destination, capture, *, bindings=None, world_anchor_mono_ns=None
+    source,
+    destination,
+    capture,
+    *,
+    bindings=None,
+    world_anchor_mono_ns=None,
+    verify_shared_rate=False,
 ):
     """Publish both wrists together after validation. Keep the raw directory.
     In side-bound mode require per-device measured extrinsics and a host-stamped anchor.
@@ -662,7 +694,17 @@ def export_wrist(
         metadata["world_anchor"] = {"time_ns": world_anchor_mono_ns + offset}
     quality = {}
     _check(capture["master"]["sn"] != capture["slave"]["sn"], "Duplicate device")
-    clocks = {role: _verify_segment(capture, role) for role in roles}
+    if verify_shared_rate:
+        _check(
+            bindings is None and world_anchor_mono_ns is None,
+            "Shared-rate replay is for bench diagnosis only",
+        )
+        metadata["scope"] = "legacy_bench_diagnostic_only"
+    clocks = {
+        role: _verify_segment(capture, role, verify_shared_rate=verify_shared_rate)
+        for role in roles
+    }
+    metadata["clock_mapping"] = clocks["master"].report["method"]
     for role, clock in clocks.items():
         b = capture[role]["finish"]
         _check(
@@ -742,7 +784,14 @@ def export_wrist(
     return quality
 
 
-def reexport_wrist(source, destination, *, bindings=None, world_anchor_mono_ns=None):
+def reexport_wrist(
+    source,
+    destination,
+    *,
+    bindings=None,
+    world_anchor_mono_ns=None,
+    verify_shared_rate=False,
+):
     """Replay a sealed capture offline. Never overwrite a previous export."""
     source = Path(source)
     capture = json.loads((source / "capture.json").read_text(encoding="utf8"))
@@ -752,4 +801,5 @@ def reexport_wrist(source, destination, *, bindings=None, world_anchor_mono_ns=N
         capture,
         bindings=bindings,
         world_anchor_mono_ns=world_anchor_mono_ns,
+        verify_shared_rate=verify_shared_rate,
     )

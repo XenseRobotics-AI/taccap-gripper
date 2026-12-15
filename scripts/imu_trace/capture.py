@@ -151,6 +151,7 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
     try:
         with ExitStack() as devices, ExitStack() as files:
             dev = inspect_pair(devices, config)
+            rec.record_raw_clock(cap)
             cap["host_clock"].append(rec.wall_probe())
             for r, g in dev.items():
                 spec = config[r]
@@ -189,7 +190,9 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                         == (1 if r == "master" else 2),
                         "Wrong exchange protocol",
                     )
+                rec.record_raw_clock(cap)
                 time.sleep(1)
+                rec.record_raw_clock(cap)
                 for r, g in dev.items():
                     require(writers[r].count > 0, "No samples after READY")
                     cap[r]["during"].append(rec.probe_clock(g))
@@ -218,6 +221,7 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             all(w.error is None for w in writers.values()),
                             "Writer stopped",
                         )
+                        rec.record_raw_clock(cap)
                         if tick % 4:
                             continue
                         cap["host_clock"].append(rec.wall_probe())
@@ -230,7 +234,8 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             for r, g in dev.items():
                                 reading = read_profile(g, cap[r])
                                 require(
-                                    reading["profile"] == cap[r]["initial_profile"]["profile"]
+                                    reading["profile"]
+                                    == cap[r]["initial_profile"]["profile"]
                                     and reading["divisor"] == d,
                                     "IMU settings changed during capture",
                                 )
@@ -271,7 +276,9 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                 require(
                     all(p.wait() == 0 for p in cams.values()), "Video capture failed"
                 )
+                rec.record_raw_clock(cap)
                 time.sleep(1)
+                rec.record_raw_clock(cap)
                 for r, g in dev.items():
                     info = cap[r]
                     info["diagnostics"] = diagnostics(g)
@@ -297,6 +304,7 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     dev["slave"].motor.control_stats(timeout_ms=500)
                 )
                 cap["host_clock"].append(rec.wall_probe())
+                rec.record_raw_clock(cap)
             finally:
                 for r in started:
                     g = dev[r]
@@ -334,7 +342,7 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
     return cap
 
 
-def audit(root, cap, *, destination=None):
+def audit(root, cap, *, destination=None, verify_shared_rate=False):
     """Apply the same bench checks on capture and offline replay."""
     replay = destination is not None
     if not replay:
@@ -397,7 +405,9 @@ def audit(root, cap, *, destination=None):
                         print(line, file=sums)
                 if replay:
                     require(not sums.readline(), "Unexpected image checksum")
-    quality = rec.export_wrist(root, destination, cap)
+    quality = rec.export_wrist(
+        root, destination, cap, verify_shared_rate=verify_shared_rate
+    )
     for r, q in quality.items():
         print(
             r,
@@ -433,7 +443,14 @@ def main():
         action="store_true",
         help="Check mean gravity within 2%% and angular mean norm <= 0.01 rad/s",
     )
+    parser.add_argument(
+        "--verify-shared-rate",
+        action="store_true",
+        help="Diagnostic replay of paired legacy captures only. Cannot certify synchronization.",
+    )
     args = parser.parse_args()
+    if args.verify_shared_rate and args.replay is None:
+        parser.error("--verify-shared-rate requires --replay")
     if args.replay is not None:
         if args.config is not None or args.output is None:
             parser.error("--replay requires --output and no device config")
@@ -445,7 +462,12 @@ def main():
         ):
             parser.error("--replay uses the recorded settings only")
         cap = json.loads((args.replay / "capture.json").read_text(encoding="utf8"))
-        audit(args.replay, cap, destination=args.output)
+        audit(
+            args.replay,
+            cap,
+            destination=args.output,
+            verify_shared_rate=args.verify_shared_rate,
+        )
         return
     if args.config is None:
         parser.error("provide a device config or --replay")

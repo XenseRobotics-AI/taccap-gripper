@@ -155,6 +155,25 @@ Linux 采集入口为 `scripts/imu_trace/capture.py`。先编译同目录下的 
 
 运行 scripts/imu_trace/check_offline.py 可验证合成双爪数据。该测试不连接设备，不能代替最高档并发长测及动态标定。
 
+### 主机调频与时间映射
+
+在提供 `CLOCK_MONOTONIC_RAW` 的系统上，采集脚本在起止和循环内（约每 250 ms）读取主机时钟，不增加串口请求。`host_raw_clock` 每项保存单调时钟中点、RAW 时间、读取窗口宽度，单位均为 ns。两爪各自用低 RTT 探测把 MCU 时间映射到 RAW，再通过共用的主机探测映射回视频使用的 MONOTONIC，最后加上同一个 UTC 偏移。RAW 自身没有 Unix 纪元，不直接写入客户 CSV。只有时间坐标经过插值。
+
+- 任一 RAW 读取窗口大于 100 μs、时钟倒退、相邻探测相隔超过 1.5 s、无法包围校时点或两时钟增量差超过 600 ppm 加读取余量时拒收。标记需要 RAW 的记录丢失该列时拒收。无此时钟的平台和早期采集默认沿用 MONOTONIC 校验。
+- `quality.json` 记录 `validation_basis` 和 `validation_detail`。原始 MONOTONIC 指标仍用于对比。带 RAW 的记录在 MCU 到 RAW 的插值域执行下述三项 1 ms 校验，查看 `validated_residual_max_ns`、`validated_directional_max_ns` 和 `validated_step_with_margin_max_ns`。用 `clock_*.csv` 的 `host_raw_ns` 和 `capture.json` 的主机探测复现第二段时间转换。相机仍使用驱动时标，未测物理曝光偏差。
+
+### 旧记录的双爪诊断
+
+没有 RAW 参考且两侧单向预测均超限时，可显式运行下列命令。默认导出仍按原门限拒收。
+
+```sh
+python scripts/imu_trace/capture.py --replay /data/legacy --output /data/diagnosis --verify-shared-rate
+```
+
+诊断先核对设备、会话、原始留点误差和阶跃含 RTT 余量。每爪必须只有一个符合条件的连续速率转折。转折前后各取五点，每侧跨度至少 20 秒，拟合偏差最多 100 μs，两条直线交于相邻探测间隔内部的 10% 至 90%。两爪速率变化需同向、幅度各不超过 500 ppm、相差不超过 20 ppm，转折时刻相差不超过 2 秒。用另一爪估计的连续调频量复核本爪全部探测，三项检查仍执行 1 ms 限制。仅校验时扣除该项，导出保持原始分段对时点和六轴值。
+
+结果限定为 `legacy_bench_diagnostic_only`，禁止绑定左右、外参或世界锚点。两爪可能受到相同干扰，交叉复核不能替代独立时钟证据。带 RAW 的记录不能启用此模式。
+
 ### 时钟质量检查与离线重导出
 
 设备时钟相对主机的速率可能随时间变化。导出时只在相邻对时点内用整数比例换算每条记录的采样时间，四舍五入到纳秒。原始 MCU 时间、序号、六轴值和样本数保持不变。禁止外推样本、补行和强行递增。协议、设备交换频率和 V3 原始记录格式保持兼容。

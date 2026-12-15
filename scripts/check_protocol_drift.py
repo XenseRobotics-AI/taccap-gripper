@@ -156,7 +156,9 @@ CONSTANT_MAP = [
             f"offsetof(imu_profile_start_t, profile) + offsetof(imu_profile_t, {field})",
             f"sizeof(tp::StreamConfig) + {index}",
         )
-        for index, field in enumerate(("accel_fs", "gyro_fs", "accel_dlpf", "gyro_dlpf"), 1)
+        for index, field in enumerate(
+            ("accel_fs", "gyro_fs", "accel_dlpf", "gyro_dlpf"), 1
+        )
     ],
     *[
         (
