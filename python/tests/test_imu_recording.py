@@ -360,3 +360,125 @@ def test_stationary_profile_is_explicit(tmp_path):
     with pytest.raises(ValueError, match="gravity"):
         rec.export_wrist(tmp_path, tmp_path / "bad", c)
     assert not (tmp_path / "bad").exists()
+
+
+def clock_groups(times, shifts=(), half_rtt=30_000):
+    groups = []
+    for i, us in enumerate(times):
+        # A high absolute epoch exposes rounding errors from float timestamps.
+        mid = 2**61 + 17 + us * 1000 + (shifts[i] if shifts else 0)
+        groups.append([[mid - half_rtt, mid + half_rtt, us, SID]])
+    return groups
+
+
+def test_long_clock_drift_and_exact_knot_times():
+    # 90 min with continuously changing rate, crossing the 32-bit us wrap.
+    times = [2**32 - 1 + i * 10_000_000 for i in range(541)]
+    groups = clock_groups(times, [i * i * 540 for i in range(len(times))])
+    clock = rec.ClockMap(groups, SID)
+    assert clock.report["residual_max_ns"] == 1080
+    assert clock.report["used"] == 541
+    assert clock.report["segment_ppm_max"] > clock.report["segment_ppm_min"]
+    for i, t in enumerate(times):
+        assert clock(t) == groups[i][0][0] + 30_000
+        if i:
+            assert clock(t - 1) < clock(t)
+        if i < len(times) - 1:
+            assert clock(t) < clock(t + 1)
+            assert clock(t + 5_000_000) == (clock(t) + clock(times[i + 1])) // 2
+    with pytest.raises(ValueError, match="outside"):
+        clock(times[-1] + 1)
+
+
+@pytest.mark.parametrize("jump", [-1_100_000, 1_100_000])
+def test_sustained_step_at_every_boundary(jump):
+    times = [i * 10_000_000 for i in range(12)]
+    for j in range(1, len(times)):
+        # Simple interpolation through the other anchors sees only half the step.
+        with pytest.raises(ValueError, match="residual|step"):
+            rec.ClockMap(clock_groups(times, [0] * j + [jump] * (len(times) - j)), SID)
+
+
+def test_uncertain_boundary_and_bad_probes():
+    times = [i * 10_000_000 for i in range(10)]
+    # Leave-one-out and one-sided estimates both stay below the limit.
+    with pytest.raises(ValueError, match="step"):
+        rec.ClockMap(clock_groups(times, [0] * 5 + [800_000] * 5, 150_000), SID)
+    with pytest.raises(ValueError, match="gap"):
+        rec.ClockMap(clock_groups(times[:2] + times[3:]), SID)
+    groups = clock_groups(times)
+    groups[2][0][1] += 6_000_000
+    with pytest.raises(ValueError, match="gap"):
+        rec.ClockMap(groups, SID)
+    groups = clock_groups(times)
+    groups[3][0][2] = times[2]
+    with pytest.raises(ValueError, match="reset"):
+        rec.ClockMap(groups, SID)
+    groups = clock_groups(times)
+    groups[2][0][0] = float(groups[2][0][0])
+    with pytest.raises(ValueError, match="probe"):
+        rec.ClockMap(groups, SID)
+
+
+def test_replay_is_repeatable_and_preserves_bad_inputs(tmp_path):
+    c = make_run(tmp_path)
+    record = tmp_path / "capture.json"
+    original = json.dumps(c)
+    record.write_text(original)
+    a, b = tmp_path / "a", tmp_path / "b"
+    q = rec.reexport_wrist(tmp_path, a)
+    assert q["master"]["clock"]["method"] == "piecewise_linear"
+    assert q["master"]["clock"]["residual_max_ns"] == 0
+    assert (
+        json.loads((a / "metadata.json").read_text())["sdk_commit"] == c["sdk_commit"]
+    )
+    with (a / "clock_master.csv").open() as f:
+        anchors = list(csv.DictReader(f))
+    assert [int(p["mcu_us"]) for p in anchors] == [10, 2300, 5000]
+    assert all(int(p["rtt_ns"]) == 60_000 for p in anchors)
+    assert rec.reexport_wrist(tmp_path, b) == q
+    assert (a / "SHA256SUMS").read_bytes() == (b / "SHA256SUMS").read_bytes()
+    assert record.read_text() == original
+    with pytest.raises(FileExistsError):
+        rec.reexport_wrist(tmp_path, a)
+    c["slave"]["finish"]["sealed"] = False
+    record.write_text(json.dumps(c))
+    with pytest.raises(ValueError, match="Unsealed"):
+        rec.reexport_wrist(tmp_path, tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+    assert not list(tmp_path.glob(".imu-*"))
+    assert (tmp_path / "raw_slave.csv").is_file()
+
+
+def test_clock_rejects_resets_spikes_and_uncovered_samples(tmp_path):
+    times = [i * 5_000_000 for i in range(10)]
+    for index in (0, 4, -1):
+        shifts = [0] * 10
+        shifts[index] = 2_000_000
+        with pytest.raises(ValueError, match="step|residual"):
+            rec.ClockMap(clock_groups(times, shifts), SID)
+    bad = clock_groups(times)
+    bad[0][0][1] += 6_000_000
+    with pytest.raises(ValueError, match="endpoint"):
+        rec.ClockMap(bad, SID)
+    bad = clock_groups(times)
+    bad[4][0][1] += 6_000_000
+    assert rec.ClockMap(bad, SID).report["dropped_groups"] == 1
+    bad[4][0][3] += 1
+    with pytest.raises(ValueError, match="session"):
+        rec.ClockMap(bad, SID)
+    with pytest.raises(ValueError, match="scale"):
+        rec.ClockMap(clock_groups(times, [i * 50_000_000 for i in range(10)]), SID)
+    with pytest.raises(ValueError, match="UTC"):
+        rec.utc_offset([[10, UTC, 10], [8, UTC + 10, 10]])
+    with pytest.raises(ValueError, match="UTC"):
+        rec.utc_offset([[10, float(UTC), 10], [20, UTC + 10, 10]])
+    c = make_run(tmp_path)
+    c["user_stopped"] = True
+    with pytest.raises(ValueError, match="Interrupted"):
+        rec.export_wrist(tmp_path, tmp_path / "bad", c)
+    c["user_stopped"] = False
+    c["slave"]["post"] = probes(3500)
+    with pytest.raises(ValueError, match="slave: Sample outside"):
+        rec.export_wrist(tmp_path, tmp_path / "bad", c)
+    assert not (tmp_path / "bad").exists()

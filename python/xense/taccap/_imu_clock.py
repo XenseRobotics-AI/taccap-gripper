@@ -1,0 +1,219 @@
+"""Piecewise mapping of unwrapped MCU microseconds to host monotonic ns."""
+
+import csv
+import math
+import statistics
+from bisect import bisect_right
+from typing import NamedTuple
+
+
+class _Point(NamedTuple):
+    us: int
+    ns: int
+    rtt: int
+    group: int
+
+
+def _select(groups, session, max_rtt_ns, max_gap_us):
+    if not session or len(groups) < 3:
+        raise ValueError("Need start, in-stream and end probes")
+    points = []
+    for i, group in enumerate(groups):
+        if not group:
+            raise ValueError(f"Missing clock probes at group {i}")
+        for left, right, us, sid in group:
+            if (
+                any(type(x) is not int for x in (left, right, us, sid))
+                or right < left
+                or us < 0
+            ):
+                raise ValueError(f"Invalid clock probe at group {i}")
+            if sid != session:
+                raise ValueError(f"Clock session changed at group {i}")
+        left, right, us, _ = min(group, key=lambda p: p[1] - p[0])
+        if right - left > max_rtt_ns:
+            if i in (0, len(groups) - 1):
+                raise ValueError(f"Missing low-RTT endpoint at group {i}")
+            continue
+        p = _Point(us, (left + right) // 2, right - left, i)
+        if points:
+            du = us - points[-1].us
+            dn = p.ns - points[-1].ns
+            if du <= 0 or dn <= 0:
+                raise ValueError(f"MCU or host clock reset at group {i}")
+            if du > max_gap_us:
+                raise ValueError(f"Clock probe gap of {du} us at group {i}")
+            if not 990 * du < dn < 1010 * du:
+                raise ValueError(f"Implausible MCU clock scale at group {i}")
+        points.append(p)
+    if len(points) < 3:
+        raise ValueError("Not enough low-RTT probes")
+    return points
+
+
+def _interpolate(a, b, us):
+    # Nearest integer ns, including at epochs above float64 integer precision.
+    du = b.us - a.us
+    return a.ns + ((us - a.us) * (b.ns - a.ns) + du // 2) // du
+
+
+def _prediction_error(window, target):
+    """One-sided least squares on three *other* points, for diagnosis only."""
+    x = [p.us - target.us for p in window]
+    y = [p.ns - target.ns for p in window]
+    xx = sum(t * t for t in x)
+    xy = sum(t * v for t, v in zip(x, y))
+    # Intercept at the target in centered coordinates. Never round an epoch.
+    return round(abs(xx * sum(y) - sum(x) * xy) / (len(x) * xx - sum(x) ** 2))
+
+
+def _step(left, right):
+    """Compare local phases without estimating the rate across a possible jump."""
+    slopes = [
+        (b.ns - a.ns) / (b.us - a.us)
+        for side in (left, right)
+        for a, b in zip(side, side[1:])
+    ]
+    slope = statistics.median(slopes)
+    ref = left[-1]
+
+    def phase(side):
+        return statistics.median(p.ns - ref.ns - (p.us - ref.us) * slope for p in side)
+
+    # Allow for uncertainty on BOTH sides. A screening budget, not a bound
+    # on physical sync accuracy. Median RTT limits sensitivity to a lone stall.
+    margin = sum(statistics.median(p.rtt for p in side) / 2 for side in (left, right))
+    return round(phase(right) - phase(left)), math.ceil(margin)
+
+
+def _validate(points, limit):
+    for i, p in enumerate(points):
+        # Leave this point out. Only validation may predict an endpoint.
+        if i == 0:
+            a, b = points[1:3]
+        elif i == len(points) - 1:
+            a, b = points[-3:-1]
+        else:
+            a, b = points[i - 1], points[i + 1]
+        error = abs(_interpolate(a, b, p.us) - p.ns)
+        before = _prediction_error(points[i - 3 : i], p) if i >= 3 else None
+        after = (
+            _prediction_error(points[i + 1 : i + 4], p) if i + 3 < len(points) else None
+        )
+        worst = max(error, before or 0, after or 0)
+        if worst > limit:
+            raise ValueError(
+                f"Clock mapping residual {worst} ns exceeds {limit} ns at group {p.group}"
+            )
+        step = margin = None
+        if i:
+            step, margin = _step(points[max(0, i - 4) : i], points[i : i + 4])
+            if abs(step) + margin > limit:
+                raise ValueError(
+                    f"Clock step {step} ns plus RTT margin {margin} ns exceeds budget {limit} ns at group {p.group}"
+                )
+        yield dict(
+            group=p.group,
+            mcu_us=p.us,
+            mono_ns=p.ns,
+            rtt_ns=p.rtt,
+            residual_ns=error,
+            forward_error_ns=before,
+            backward_error_ns=after,
+            step_ns=step,
+            rtt_margin_ns=margin,
+            segment_ppm=((p.ns - points[i - 1].ns) / (p.us - points[i - 1].us) - 1000)
+            * 1000
+            if i
+            else None,
+        )
+
+
+def _percentile(values, p):
+    return sorted(values)[math.ceil(p * len(values)) - 1]
+
+
+class ClockMap:
+    """Map only bracketed samples. All checks are on independent predictions.
+
+    The default gap limit allows scheduling jitter around 10 s probe bursts.
+    Legacy scale/shift describe the endpoint chord for reporting only.
+    """
+
+    def __init__(
+        self,
+        groups,
+        session,
+        *,
+        max_rtt_ns=5_000_000,
+        max_residual_ns=1_000_000,
+        max_gap_us=15_000_000,
+    ):
+        if not all(
+            isinstance(x, (int, float)) and math.isfinite(x) and x > 0
+            for x in (max_rtt_ns, max_residual_ns, max_gap_us)
+        ):
+            raise ValueError("Invalid clock limits")
+        self._points = pts = _select(groups, session, max_rtt_ns, max_gap_us)
+        self._times = [p.us for p in pts]
+        self._audit = list(_validate(pts, max_residual_ns))
+        self.lo, self.origin, self.hi = pts[0].us, pts[0].ns, pts[-1].us
+        self.scale = (pts[-1].ns - self.origin) / (self.hi - self.lo)
+        self.shift = 0.0
+        residual = [row["residual_ns"] for row in self._audit]
+        rtts = [p.rtt for p in pts]
+        segments = self._audit[1:]
+        ppm = [row["segment_ppm"] for row in segments]
+        self.report = dict(
+            method="piecewise_linear",
+            residual_method="leave_one_out",
+            used=len(pts),
+            rejected=sum(map(len, groups)) - len(pts),
+            dropped_groups=len(groups) - len(pts),
+            ppm=(self.scale - 1000) * 1000,
+            origin_us=self.lo,
+            origin_ns=self.origin,
+            scale=self.scale,
+            shift_ns=self.shift,
+            end_us=self.hi,
+            segment_ppm_min=min(ppm),
+            segment_ppm_max=max(ppm),
+            gap_max_us=max(b.us - a.us for a, b in zip(pts, pts[1:])),
+            gap_limit_us=max_gap_us,
+            rtt_limit_ns=max_rtt_ns,
+            rtt_p95_ns=_percentile(rtts, 0.95),
+            rtt_max_ns=max(rtts),
+            residual_limit_ns=max_residual_ns,
+            residual_p95_ns=_percentile(residual, 0.95),
+            residual_p99_ns=_percentile(residual, 0.99),
+            residual_max_ns=max(residual),
+            directional_max_ns=max(
+                (
+                    row[k]
+                    for row in self._audit
+                    for k in ("forward_error_ns", "backward_error_ns")
+                    if row[k] is not None
+                ),
+                default=None,
+            ),
+            step_max_ns=max(abs(row["step_ns"]) for row in segments),
+            step_with_margin_max_ns=max(
+                abs(row["step_ns"]) + row["rtt_margin_ns"] for row in segments
+            ),
+            max_bracket_violation_ns=max(
+                0, max(e - r // 2 for e, r in zip(residual, rtts))
+            ),
+        )
+
+    def __call__(self, mcu_us):
+        if not isinstance(mcu_us, int) or not self.lo <= mcu_us <= self.hi:
+            raise ValueError("Sample outside clock probes or invalid MCU timestamp")
+        i = max(1, bisect_right(self._times, mcu_us, hi=len(self._times) - 1))
+        return _interpolate(self._points[i - 1], self._points[i], mcu_us)
+
+    def write_audit(self, path):
+        """Save selected knots and diagnostics, one row per retained burst."""
+        with path.open("x", newline="") as stream:
+            writer = csv.DictWriter(stream, self._audit[0].keys(), lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(self._audit)

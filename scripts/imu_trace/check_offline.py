@@ -17,7 +17,7 @@ def main():
         imu_format=3,
         divisor=1,
         seconds=4,
-        images=False,
+        images=True,
         counts={},
         firmware_commit="f" * 40,
         sdk_commit="a" * 40,
@@ -130,9 +130,13 @@ def main():
                         )
                     )
             cap["counts"][role] = writer.count
+            images = root / f"images_{role}"
+            images.mkdir()
             with (root / f"frames_{role}.csv").open("w") as f:
                 print("seq,mono_ns,deque_ns,bytes,flags,error", file=f)
                 for j in range(120):
+                    # The bench validates length, magic and digest, without decoding.
+                    (images / f"{j}.jpg").write_bytes(b"\xff\xd8" + bytes(997))
                     print(
                         j,
                         1010000000 + round(j * 1e9 / 30),
@@ -163,6 +167,21 @@ def main():
                 == sha,
                 "Checksum mismatch",
             )
+        replay = root / "replay"
+        require(audit(root, cap, destination=replay) == output, "Replay differs")
+        require(
+            (replay / "SHA256SUMS").read_bytes()
+            == (root / "derived/SHA256SUMS").read_bytes(),
+            "Non-deterministic replay",
+        )
+        (root / "images_slave/0.jpg").write_bytes(b"\xff\xd8" + bytes(996) + b"x")
+        try:
+            audit(root, cap, destination=root / "changed")
+        except RuntimeError as exc:
+            require("checksum mismatch" in str(exc), str(exc))
+            require(not (root / "changed").exists(), "Changed image published")
+        else:
+            raise RuntimeError("Changed JPEG accepted")
         cap["slave"]["trace"]["event_overflows"] = 1
         try:
             rec.export_wrist(root, root / "invalid", cap)

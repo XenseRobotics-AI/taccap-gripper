@@ -107,12 +107,31 @@ C++ 使用 `g.imu().native_trace(generation)`，Python 使用 `g.imu.native_trac
 Linux 采集入口为 `scripts/imu_trace/capture.py`。先编译同目录下的 frames.c 为 frames，使用本次构建的 Python 扩展。传入 JSON 配置，顶层包含完整的 firmware_commit 和 sdk_commit，master 与 slave 各含 sn、port、video、camera_serial，使用固定设备路径。省略 --output 只做设备预检。指定新目录 --output 后按 --divisor 和 --seconds 采集，默认最高档 30 秒。--stationary 启用静态初筛，要求重力模长均值偏差不超过 2%，角速度均值向量模长不超过 0.01 rad/s。--images 另存按 V4L2 序号命名的 MJPEG 图像及校验值，适用于短时联合标定输入。未加此参数只留帧时标，无法回放 VIO。相机数据须与对应夹爪刚性固定。
 
 1. `from xense.taccap import imu_recording as rec`。每爪使用一个 rec.ImuWriter，先订阅 on_data_v3，再调用 start_native_imu_v3。回调只入有界队列。先停相机，覆盖末帧后 finish_native_imu，再取消订阅并关闭 writer。写入失败拒收。捕获目录保留原始序号、展开的段内索引、设备轴计数、量程、温度最近值、有效标记、MCU 采样时间及主机到达时间。
-2. 每个设备用 rec.probe_clock 在采集前、中、后记录多组主机单调时间往返区间、MCU 微秒及会话。取每组最低 RTT 点，剔除超过 5 ms 的组，至少保留 3 点。用相对时间拟合一次比例及偏移，不外推。最大中点残差超过 1 ms 或共用的主机 UTC 偏移跨度超过 1 ms 时拒收。阈值为内部检查。保留原探测值和残差，拟合结果不代表曝光精度，驱动 SOE 标记也不证明物理同步。
+2. 每个设备用 rec.probe_clock 在采集前、中、后记录多组主机单调时间往返区间、MCU 微秒及会话。长测期间约每 10 秒采一组。每组取最低 RTT 的请求中点，按相邻对时点分段换算 MCU 时间。主、从爪独立换算，再与帧和世界锚点共用一个 UTC 偏移。详见下方的时钟质量检查。
 3. rec.export_wrist(source, destination, capture) 流式复核原始计数对应的 SI 值、采样率、队列、首尾、序号回绕及两爪对全部视频时标的覆盖，复读 CSV 后一次发布到新目录。质量文件单列 DRDY 迟到、漏边沿及时间模型修正，需结合动态参考复核。原始目录及其派生目录一并保留，失败段不可补行发布。
 4. 缺省按 master 和 slave 输出。需要左右格式时传 bindings，分别以 master 和 slave 为键，每项包含 serial、camera_serial、side（left 或 right）及实测 T_cam_imu（IMU 到相机，平移单位米，齐次 4×4 矩阵），另传同一主机单调时钟下的 world_anchor_mono_ns。检查两侧唯一性、设备序列号、时钟锁定、偏置匹配、右手旋转和齐次矩阵后输出 imu_umi_left.csv、imu_umi_right.csv 和 metadata.json。世界锚点和视频使用同一 UTC 偏移。只输出腕部范围，不生成头部数据或虚构外参。
 5. 客户 CSV 固定 time_ns,ax,ay,az,gx,gy,gz。加速度含重力，角速度为 rad/s。使用真实时间戳积分。按设备和滤波配置实测噪声密度、偏置随机游走，按相机组合标定内外参与时间偏移。向 Kalibr、OpenVINS 或 VINS-Fusion 转换时检查轴定义、外参方向和时间偏移符号。不要把本表列顺序直接当成 EuRoC 的角速度在前格式。
 
 运行 scripts/imu_trace/check_offline.py 可验证合成双爪数据。该测试不连接设备，不能代替最高档并发长测及动态标定。
+
+### 时钟质量检查与离线重导出
+
+设备时钟相对主机的速率可能随时间变化。导出时只在相邻对时点内用整数比例换算每条记录的采样时间，四舍五入到纳秒。原始 MCU 时间、序号、六轴值和样本数保持不变。禁止外推样本、补行和强行递增。协议、设备交换频率和 V3 原始记录格式保持兼容。
+
+- 每台设备至少需要三组有效对时点。单组最低 RTT 超过 5 ms 则剔除，首尾组必须保留。相邻有效点默认最多相隔 15 秒。采样区间必须在有效点范围内，主机和 MCU 时间严格递增，会话不变。每段斜率必须在 990 到 1010 ns/μs 之间。主机 UTC 偏移跨度超过 1 ms 时整段拒收。
+- 逐个留出对时点，内部点由前后邻点预测，首尾点仅在校验时使用同侧两点预测。有足够数据时，再分别用前、后三个点做单侧线性预测。任一误差超过 1 ms 时拒收。留点误差衡量对时中点的一致性，不能代表绝对 UTC 或曝光同步精度。
+- 为识别持续跳变，另取每个边界左右各最多四个对时点。只用各侧内部相邻斜率的中位数消除局部漂移，比较两侧相位中位数。跳变量绝对值加两侧各自 RTT 中位数的一半，超过 1 ms 时拒收。高延迟下即使时钟稳定，也可能因证据不足而拒收。两次探测之间出现又消失的跳变可能无法观测。
+- `quality.json` 中 `clock.residual_*_ns` 为留点误差，`directional_max_ns` 为双向预测的最大误差，`step_with_margin_max_ns` 为计入 RTT 余量后的最大跳变指标。`max_bracket_violation_ns` 记录留点误差超出该点半个 RTT 的最大量，仅用于诊断。阈值均为内部筛查条件。
+- `metadata.json` 的 `sdk_commit` 始终表示原始采集版本，`exporter_sha256` 标识本次重导出的 Python 实现。按每台设备的 `clock_file` 读取对时表，`group` 从零开始对应 `capture.json` 的 pre、during 各组和 post。每行包含 MCU 微秒、主机单调纳秒、RTT、误差和从上一点至该点的速率偏差。无对应区间或预测所需点数不足的列留空。`scale`、`shift_ns` 和 `ppm` 仅概括首尾关系，重建时间必须使用分段对时表和 `host_offset_ns`。
+
+在加载本次 SDK 的环境中，对已封口的原始目录执行以下命令。命令不会访问设备。输出目录必须尚不存在，父目录需已存在。
+
+```sh
+python scripts/imu_trace/capture.py --replay /data/soak --output /data/replayed
+(cd /data/replayed && sha256sum -c SHA256SUMS)
+```
+
+输入需包含 `capture.json`、双腕 `raw_*.csv` 和 `frames_*.csv`。台架命令还检查控制超期、量程、时长和帧数。启用图像保存的记录还需保留原图及 `images_*.sha256`。重导出沿用记录中的设置，不能叠加采集参数。SDK 接口 `rec.reexport_wrist(source, destination)` 运行与 `export_wrist` 相同的双腕数据校验，可传入实测绑定和世界锚点。现场台架验收使用上述命令，以包含台架附加检查。未封口、手动中止或校验失败的记录不能生成合格数据。
 
 ## 主爪 TIM1 验证
 

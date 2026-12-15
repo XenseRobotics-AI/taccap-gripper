@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 from . import Cmd
+from ._imu_clock import ClockMap
 
 AXES = "ax ay az gx gy gz".split()
 RAW = ["raw_" + k for k in AXES]
@@ -54,79 +55,23 @@ def wall_probe():
 
 def utc_offset(probes, limit_ns=1_000_000):
     """One common UTC epoch for both devices, video and host-stamped anchors."""
-    offsets = [wall - mono for mono, wall, width in probes if 0 <= width <= limit_ns]
+    offsets = []
+    previous = None
+    for mono, wall, width in probes:
+        _check(
+            all(type(x) is int for x in (mono, wall, width))
+            and (previous is None or mono > previous)
+            and width >= 0,
+            "Invalid host UTC probe or monotonic clock reset",
+        )
+        if width <= limit_ns:
+            offsets.append(wall - mono)
+        previous = mono
     _check(
         len(offsets) >= 2 and max(offsets) - min(offsets) <= limit_ns,
         "Host UTC step or insufficient stable probes",
     )
     return statistics.median_low(offsets)
-
-
-def _percentile(values, p):
-    return sorted(values)[math.ceil(p * len(values)) - 1]
-
-
-class ClockMap:
-    """Fit MCU microseconds to host monotonic nanoseconds using burst minima.
-
-    Fit only centered differences, retaining integer epoch precision. A broken
-    clock must fail rather than produce adjusted, apparently monotone samples.
-    """
-
-    def __init__(
-        self, groups, session, *, max_rtt_ns=5_000_000, max_residual_ns=1_000_000
-    ):
-        points = []
-        seen = 0
-        _check(session and len(groups) >= 3, "Need start, in-stream and end probes")
-        for group in groups:
-            _check(
-                group and all(s == session and r >= left for left, r, _, s in group),
-                "Clock session changed",
-            )
-            seen += len(group)
-            left, r, u, _ = min(group, key=lambda x: x[1] - x[0])
-            if r - left > max_rtt_ns:
-                continue
-            _check(not points or u > points[-1][0], "MCU clock reset")
-            points.append((u, (left + r) // 2, r - left))
-        _check(len(points) >= 3, "Not enough low-RTT probes")
-        self.lo, self.origin, _ = points[0]
-        self.hi = points[-1][0]
-        xs = [p[0] - self.lo for p in points]
-        ys = [p[1] - self.origin for p in points]
-        x0 = statistics.fmean(xs)
-        y0 = statistics.fmean(ys)
-        self.scale = sum((x - x0) * (y - y0) for x, y in zip(xs, ys)) / sum(
-            (x - x0) ** 2 for x in xs
-        )
-        self.shift = y0 - self.scale * x0
-        _check(990 < self.scale < 1010, "Implausible MCU clock scale")
-        residual = [abs(self(u) - mid) for u, mid, _ in points]
-        rtts = [p[2] for p in points]
-        self.report = dict(
-            used=len(points),
-            rejected=seen - len(points),
-            ppm=(self.scale / 1000 - 1) * 1e6,
-            origin_us=self.lo,
-            origin_ns=self.origin,
-            scale=self.scale,
-            shift_ns=self.shift,
-            end_us=self.hi,
-            rtt_p95_ns=_percentile(rtts, 0.95),
-            rtt_max_ns=max(rtts),
-            residual_p95_ns=_percentile(residual, 0.95),
-            residual_p99_ns=_percentile(residual, 0.99),
-            residual_max_ns=max(residual),
-            max_bracket_violation_ns=max(
-                0, max(e - r // 2 for e, r in zip(residual, rtts))
-            ),
-        )
-        _check(max(residual) <= max_residual_ns, "Clock mapping residual too large")
-
-    def __call__(self, mcu_us):
-        _check(self.lo <= mcu_us <= self.hi, "Sample outside clock probes")
-        return self.origin + round((mcu_us - self.lo) * self.scale + self.shift)
 
 
 class ImuWriter:
@@ -413,7 +358,10 @@ def _verify_segment(cap, role):
             ),
             "Exchange data loss",
         )
-    return ClockMap([info["pre"], *info["during"], info["post"]], b["session"])
+    try:
+        return ClockMap([info["pre"], *info["during"], info["post"]], b["session"])
+    except ValueError as exc:
+        raise ValueError(f"{role}: {exc}") from exc
 
 
 def _export_samples(path, target, info, clock, offset):
@@ -624,6 +572,8 @@ def export_wrist(
     if dest.exists():
         raise FileExistsError(dest)
     roles = ("master", "slave")
+    _check(not capture.get("user_stopped"), "Interrupted capture")
+    _check(all(capture[r].get("finish") for r in roles), "Unsealed capture")
     offset = utc_offset(capture["host_clock"])
     if bindings is not None:
         _check(
@@ -641,7 +591,12 @@ def export_wrist(
         scope="wrists_only",
         firmware_commit=capture["firmware_commit"],
         sdk_commit=capture["sdk_commit"],
-        notes="One aligned six-axis FIFO record per row. Gravity retained. No resampling or interpolation.",
+        clock_mapping="piecewise_linear",
+        exporter_sha256={
+            name: _sha(Path(__file__).with_name(name))
+            for name in ("imu_recording.py", "_imu_clock.py")
+        },
+        notes="One aligned six-axis FIFO record per row. Gravity retained. Only clock conversion uses interpolation. No resampled IMU values.",
     )
     if world_anchor_mono_ns is not None:
         _check(
@@ -652,10 +607,17 @@ def export_wrist(
         metadata["world_anchor"] = {"time_ns": world_anchor_mono_ns + offset}
     quality = {}
     _check(capture["master"]["sn"] != capture["slave"]["sn"], "Duplicate device")
+    clocks = {role: _verify_segment(capture, role) for role in roles}
+    for role, clock in clocks.items():
+        b = capture[role]["finish"]
+        _check(
+            clock.lo <= b["first_us"] < b["last_us"] <= clock.hi,
+            f"{role}: Sample outside clock probes",
+        )
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".imu-") as tmp:
         stage = Path(tmp)
         for role in roles:
-            clock = _verify_segment(capture, role)
+            clock = clocks[role]
             info = capture[role]
             label = role
             item = dict(
@@ -677,6 +639,8 @@ def export_wrist(
                 label = "umi_" + binding["side"]
                 item.update(T_cam_imu=binding["T_cam_imu"])
             item["file"] = f"imu_{label}.csv"
+            item["clock_file"] = f"clock_{label}.csv"
+            clock.write_audit(stage / item["clock_file"])
             raw = source / f"raw_{role}.csv"
             frames = source / f"frames_{role}.csv"
             q = _export_samples(raw, stage / item["file"], info, clock, offset)
@@ -717,3 +681,16 @@ def export_wrist(
         )
         stage.rename(dest)
     return quality
+
+
+def reexport_wrist(source, destination, *, bindings=None, world_anchor_mono_ns=None):
+    """Replay a sealed capture offline. Never overwrite a previous export."""
+    source = Path(source)
+    capture = json.loads((source / "capture.json").read_text(encoding="utf8"))
+    return export_wrist(
+        source,
+        destination,
+        capture,
+        bindings=bindings,
+        world_anchor_mono_ns=world_anchor_mono_ns,
+    )

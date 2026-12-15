@@ -295,7 +295,13 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
     return cap
 
 
-def audit(root, cap):
+def audit(root, cap, *, destination=None):
+    """Apply the same bench checks on capture and offline replay."""
+    replay = destination is not None
+    if not replay:
+        destination = root / "derived"
+    require(not cap.get("user_stopped"), "Interrupted capture")
+    require(all(cap[r].get("finish") for r in ("master", "slave")), "Unsealed capture")
     slave = cap["slave"]
     require(
         slave["control_before"]["deadline_miss_count"]
@@ -322,7 +328,10 @@ def audit(root, cap):
             rows = list(csv.DictReader(f))
         require(len(rows) >= cap["seconds"] * 29, "Short camera interval")
         if cap["images"]:
-            with (root / f"images_{r}.sha256").open("x") as sums:
+            manifest = root / f"images_{r}.sha256"
+            # Replays may read a sealed, read-only directory. Never replace
+            # existing image evidence or silently certify changed JPEGs.
+            with manifest.open("r" if replay else "x") as sums:
                 for row in rows:
                     seq = int(row["seq"])
                     path = root / f"images_{r}" / f"{seq}.jpg"
@@ -331,13 +340,18 @@ def audit(root, cap):
                         len(data) == int(row["bytes"]) and data[:2] == b"\xff\xd8",
                         "Missing JPEG",
                     )
-                    print(
-                        hashlib.sha256(data).hexdigest(),
-                        path.relative_to(root),
-                        sep="  ",
-                        file=sums,
+                    line = (
+                        f"{hashlib.sha256(data).hexdigest()}  {path.relative_to(root)}"
                     )
-    quality = rec.export_wrist(root, root / "derived", cap)
+                    if replay:
+                        require(
+                            sums.readline().rstrip() == line, "Image checksum mismatch"
+                        )
+                    else:
+                        print(line, file=sums)
+                if replay:
+                    require(not sums.readline(), "Unexpected image checksum")
+    quality = rec.export_wrist(root, destination, cap)
     for r, q in quality.items():
         print(
             r,
@@ -352,12 +366,17 @@ def audit(root, cap):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("config", type=Path)
+    parser.add_argument("config", type=Path, nargs="?")
+    parser.add_argument(
+        "--replay",
+        type=Path,
+        help="Offline audit of a sealed capture directory. Requires a new --output.",
+    )
     parser.add_argument(
         "--output", type=Path, help="New directory. Omit for preflight only."
     )
-    parser.add_argument("--seconds", type=int, default=30)
-    parser.add_argument("--divisor", type=int, default=1)
+    parser.add_argument("--seconds", type=int)
+    parser.add_argument("--divisor", type=int)
     parser.add_argument(
         "--images",
         action="store_true",
@@ -366,9 +385,24 @@ def main():
     parser.add_argument(
         "--stationary",
         action="store_true",
-        help="Check mean gravity within 2% and angular mean norm <= 0.01 rad/s",
+        help="Check mean gravity within 2%% and angular mean norm <= 0.01 rad/s",
     )
     args = parser.parse_args()
+    if args.replay is not None:
+        if args.config is not None or args.output is None:
+            parser.error("--replay requires --output and no device config")
+        if (
+            args.seconds is not None
+            or args.divisor is not None
+            or args.images
+            or args.stationary
+        ):
+            parser.error("--replay uses the recorded settings only")
+        cap = json.loads((args.replay / "capture.json").read_text(encoding="utf8"))
+        audit(args.replay, cap, destination=args.output)
+        return
+    if args.config is None:
+        parser.error("provide a device config or --replay")
     config = json.loads(args.config.read_text())
     if args.output is None:
         with ExitStack() as stack:
@@ -377,8 +411,8 @@ def main():
     cap = capture(
         args.output,
         config,
-        args.seconds,
-        args.divisor,
+        30 if args.seconds is None else args.seconds,
+        1 if args.divisor is None else args.divisor,
         Path(__file__).with_name("frames"),
         args.images,
         args.stationary,
