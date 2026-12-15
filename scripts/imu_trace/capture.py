@@ -158,6 +158,12 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
     if cap["strict_imu"]:
         tim1_roles = pair_trace_roles = {"master", "slave"}
     cap["require_mag_history"] = magnetic
+    if "mag_path" in config:
+        require(
+            cap["strict_imu"] and config["mag_path"] in ("shadow", "fifo"),
+            "A/B requires strict IMU and a known magnetic path",
+        )
+        cap["mag_path"] = config["mag_path"]
     mag_writers = {}
     writers = {}
     started = set()
@@ -203,11 +209,25 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             and guard["flags"] == 1,
                             f"{r} requires active TIM1 capture and live guard",
                         )
+                    if "mag_path" in cap:
+                        initial = cap[r]["initial_mag_trace"] = fields(
+                            g.imu.mag_trace(status.generation)
+                        )
+                        rec.verify_mag_path(
+                            initial,
+                            cap[r]["initial_guard"],
+                            cap["mag_path"],
+                            d,
+                            status.generation,
+                            status.session,
+                            False,
+                        )
                     if magnetic:
                         stream = files.enter_context(
                             (root / f"mag_{r}.csv").open("x", newline="")
                         )
                         mag_writers[r] = rec.MagWriter(stream, status)
+                        cap[r]["magnetic"] = mag_writers[r].poll(g.imu)
                     if profile is not None:
                         cap[r]["initial_profile"] = read_profile(g, cap[r])
                     if r in tim1_roles:
@@ -219,12 +239,24 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                         == (1 if r == "master" else 2),
                         "Wrong exchange protocol",
                     )
+
+                # Service the history during pre/post roll as well. With 100 Hz
+                # magnetic output this normally collects ~10 observations per page.
+                def service_for(seconds):
+                    end = time.monotonic() + seconds
+                    while True:
+                        remaining = end - time.monotonic()
+                        if remaining <= 0:
+                            return
+                        time.sleep(min(remaining, 0.1 if magnetic else seconds))
+                        if magnetic:
+                            for role, writer in mag_writers.items():
+                                cap[role]["magnetic"] = writer.poll(dev[role].imu)
+
                 rec.record_raw_clock(cap)
-                time.sleep(1)
+                service_for(1)
                 rec.record_raw_clock(cap)
                 for r, g in dev.items():
-                    if magnetic:
-                        mag_writers[r].drain(g.imu)
                     require(writers[r].count > 0, "No samples after READY")
                     cap[r]["during"].append(rec.probe_clock(g))
                     f = files.enter_context((root / f"frames_{r}.csv").open("x"))
@@ -237,10 +269,21 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     files.callback(stop_camera, cams[r])
                 start = time.monotonic()
                 tick = 0
-                ticks_per_second = 5 if magnetic else 4
+                ticks_per_second = 10 if magnetic else 4
+                period = 1 / ticks_per_second
+                deadline = start + period
                 with (root / "diagnostics.jsonl").open("x") as log:
                     while any(p.poll() is None for p in cams.values()):
-                        time.sleep(1 / ticks_per_second)
+                        # Account for command RTT without replaying missed ticks
+                        # in a burst after a slow disk write or diagnostic query.
+                        if magnetic:
+                            time.sleep(max(0, deadline - time.monotonic()))
+                            now = time.monotonic()
+                            deadline += period
+                            if deadline <= now:
+                                deadline = now + period
+                        else:
+                            time.sleep(period)
                         tick += 1
                         require(
                             time.monotonic() - start < seconds + 8, "Camera timeout"
@@ -256,7 +299,7 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                         rec.record_raw_clock(cap)
                         if magnetic:
                             for r, g in dev.items():
-                                cap[r]["magnetic"] = mag_writers[r].drain(g.imu)
+                                cap[r]["magnetic"] = mag_writers[r].poll(g.imu)
                         if tick % ticks_per_second:
                             continue
                         cap["host_clock"].append(rec.wall_probe())
@@ -302,6 +345,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                                     snapshot[r]["guard_trace"] = fields(
                                         g.imu.guard_trace(status.generation)
                                     )
+                                    if "mag_path" in cap:
+                                        snapshot[r]["mag_trace"] = fields(
+                                            g.imu.mag_trace(status.generation)
+                                        )
                                 snapshot[r]["trace"] = fields(
                                     g.imu.native_trace(status.generation)
                                 )
@@ -338,7 +385,7 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     all(p.wait() == 0 for p in cams.values()), "Video capture failed"
                 )
                 rec.record_raw_clock(cap)
-                time.sleep(1)
+                service_for(1)
                 rec.record_raw_clock(cap)
                 for r, g in dev.items():
                     info = cap[r]
@@ -349,6 +396,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     if cap["strict_imu"]:
                         info["guard_trace"] = fields(
                             g.imu.guard_trace(info["finish"]["generation"])
+                        )
+                    if "mag_path" in cap:
+                        info["mag_trace"] = fields(
+                            g.imu.mag_trace(info["finish"]["generation"])
                         )
                     if magnetic:
                         info["magnetic"] = mag_writers[r].drain(g.imu, sealed=True)
@@ -380,6 +431,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                         if cap["strict_imu"]:
                             cap[r]["failure_guard"] = fields(
                                 g.imu.guard_trace(cap[r]["start"]["generation"])
+                            )
+                        if "mag_path" in cap:
+                            cap[r]["failure_mag_trace"] = fields(
+                                g.imu.mag_trace(cap[r]["start"]["generation"])
                             )
                         cap[r]["failure_trace"] = fields(
                             g.imu.native_trace(cap[r]["start"]["generation"])

@@ -86,6 +86,28 @@ struct IMU::Capture {
     }
 };
 
+protocol::ImuMagTrace IMU::mag_trace(uint32_t generation) {
+    if (!generation) throw ProtocolError("Magnetic trace requires a generation");
+    std::vector<uint8_t> req(5);
+    req[0] = 8;
+    std::memcpy(req.data() + 1, &generation, sizeof(generation));
+    auto ack = t_.send_cmd(protocol::Cmd::NativeImuStatus, req, std::chrono::milliseconds(250));
+    protocol::ImuMagTrace t{};
+    if (ack.is_nack || ack.data.size() != sizeof(t))
+        throw ProtocolError("Magnetic trace unsupported or malformed");
+    std::memcpy(&t, ack.data.data(), sizeof(t));
+    if (t.version != 1 || t.path < 1 || t.path > 3 || t.generation != generation ||
+        !(t.flags & protocol::NativeImuFlag::Ready) || (t.flags & ~7u) || !t.session ||
+        !t.flush_reads || !t.start_us || t.first_reason > 7 || t.window_reason > 7 ||
+        bool(t.first_reason) != bool(t.first_fault_us) ||
+        bool(t.window_reason) != bool(t.window_us) ||
+        (t.first_sample_us && t.first_sample_us < t.start_us) ||
+        (t.window_us && (!t.first_reason || t.previous_us > t.window_us ||
+                         t.request_us > t.window_us || t.records > t.max_records)))
+        throw ProtocolError("Invalid magnetic trace");
+    return t;
+}
+
 protocol::ImuGuardTrace IMU::guard_trace(uint32_t generation) {
     if (!generation) throw ProtocolError("Guard evidence requires a generation");
     std::vector<uint8_t> req(5);

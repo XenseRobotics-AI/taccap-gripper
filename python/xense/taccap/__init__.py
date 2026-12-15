@@ -216,6 +216,7 @@ SensorErrorSample = _taccap_native.SensorErrorSample
 CameraFrame = _taccap_native.CameraFrame
 IMU = _taccap_native.IMU
 NativeImuStatus = _taccap_native.NativeImuStatus
+ImuMagTrace = _taccap_native.ImuMagTrace
 ImuGuardTrace = _taccap_native.ImuGuardTrace
 ImuPairTrace = _taccap_native.ImuPairTrace
 ImuCaptureTrace = _taccap_native.ImuCaptureTrace
@@ -383,6 +384,7 @@ __all__ = [
     "CameraFrame",
     "IMU",
     "NativeImuStatus",
+    "ImuMagTrace",
     "ImuGuardTrace",
     "ImuPairTrace",
     "ImuCaptureTrace",

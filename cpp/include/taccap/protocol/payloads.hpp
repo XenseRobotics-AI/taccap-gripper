@@ -1216,6 +1216,22 @@ struct NativeImuTrace {
 };
 static_assert(sizeof(NativeImuTrace) == 132);
 
+// Optional 0x1A op 8, independent of the V3 sample/guard wire sizes.
+struct ImuMagTrace {
+    uint8_t version, path;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session;
+    uint64_t start_us, first_fault_us, window_us, previous_us, request_us, first_sample_us;
+    uint32_t max_poll_gap_us, max_request_us;
+    uint16_t records, flush_reads;
+    uint8_t flush_status, first_reason, first_status, window_reason;
+    uint32_t flush_elapsed_us;
+    uint16_t max_records;
+    uint8_t window_status, pending_status;
+};
+static_assert(sizeof(ImuMagTrace) == 88);
+
 // Optional 0x1A op 7. Snapshot of the last admitted batch on either wrist.
 struct ImuGuardTrace {
     uint8_t version, source;

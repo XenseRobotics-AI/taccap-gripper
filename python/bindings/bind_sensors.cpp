@@ -135,6 +135,31 @@ void bind_sensors(py::module_& m) {
                                "or not 8-bit 3-channel.");
 
     // ---- IMU ------------------------------------------------------------
+    using MagTrace = protocol::ImuMagTrace;
+    py::class_<MagTrace>(m, "ImuMagTrace")
+        .def_readonly("version", &MagTrace::version)
+        .def_readonly("path", &MagTrace::path)
+        .def_readonly("flags", &MagTrace::flags)
+        .def_readonly("generation", &MagTrace::generation)
+        .def_readonly("session", &MagTrace::session)
+        .def_readonly("start_us", &MagTrace::start_us)
+        .def_readonly("first_fault_us", &MagTrace::first_fault_us)
+        .def_readonly("window_us", &MagTrace::window_us)
+        .def_readonly("previous_us", &MagTrace::previous_us)
+        .def_readonly("request_us", &MagTrace::request_us)
+        .def_readonly("first_sample_us", &MagTrace::first_sample_us)
+        .def_readonly("max_poll_gap_us", &MagTrace::max_poll_gap_us)
+        .def_readonly("max_request_us", &MagTrace::max_request_us)
+        .def_readonly("records", &MagTrace::records)
+        .def_readonly("flush_reads", &MagTrace::flush_reads)
+        .def_readonly("flush_status", &MagTrace::flush_status)
+        .def_readonly("first_reason", &MagTrace::first_reason)
+        .def_readonly("first_status", &MagTrace::first_status)
+        .def_readonly("window_reason", &MagTrace::window_reason)
+        .def_readonly("flush_elapsed_us", &MagTrace::flush_elapsed_us)
+        .def_readonly("max_records", &MagTrace::max_records)
+        .def_readonly("window_status", &MagTrace::window_status)
+        .def_readonly("pending_status", &MagTrace::pending_status);
     using Guard = protocol::ImuGuardTrace;
     py::class_<Guard>(m, "ImuGuardTrace")
         .def_readonly("version", &Guard::version)
@@ -298,6 +323,9 @@ void bind_sensors(py::module_& m) {
         "Inertial unit: accelerometer, gyroscope, magnetometer and temperature.\n\n"
         "read_once() polls a single sample over the command channel; on_data()\n"
         "subscribes to the stream that start_streaming() drives.")
+        .def("mag_trace", &IMU::mag_trace, py::arg("generation"),
+             py::call_guard<py::gil_scoped_release>(),
+             "Read optional magnetic startup and first-fault timing for this capture.")
         .def("guard_trace", &IMU::guard_trace, py::arg("generation"),
              py::call_guard<py::gil_scoped_release>(),
              "Read generation-bound IMU register, timing and magnetic checks. Raises if unsupported.")

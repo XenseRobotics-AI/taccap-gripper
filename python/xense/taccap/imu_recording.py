@@ -45,7 +45,25 @@ class MagWriter:
         self.session, self.generation = start.session, start.generation
         self.cursor = self.previous = 0
 
+        self.live_polls = self.max_service_gap_us = self.max_backlog = 0
+        self.last_live_ns = None
+        self.last_counters = {}
+
+    def poll(self, imu):
+        """Read at most one page per live service tick, starting at READY."""
+        now = time.monotonic_ns()
+        if self.last_live_ns is not None:
+            gap = (now - self.last_live_ns) // 1000
+            self.max_service_gap_us = max(self.max_service_gap_us, gap)
+        self.last_live_ns = now
+        self.live_polls += 1
+        return self._read(imu, sealed=False, single=True)
+
     def drain(self, imu, *, sealed=False):
+        """Keep the existing full-drain API, including the final sealed tail."""
+        return self._read(imu, sealed=sealed, single=False)
+
+    def _read(self, imu, *, sealed, single):
         # Stop at the initial high-water mark even if the producer is busy.
         target = None
         while True:
@@ -59,9 +77,23 @@ class MagWriter:
                 and page.first == self.cursor,
                 "Magnetic history fault, reader overrun or wrong epoch",
             )
+            counters = {
+                key: getattr(page, key)
+                for key in (
+                    "published observations latest_us poll_us polls dor hofl bus_errors "
+                    "incomplete age_count age_over_20ms max_age_us"
+                ).split()
+            }
+            _check(
+                all(counters[k] >= v for k, v in self.last_counters.items())
+                and (not sealed or target is None or counters == self.last_counters),
+                "Magnetic producer changed or regressed",
+            )
+            self.last_counters = counters
+            if single:
+                self.max_backlog = max(self.max_backlog, page.published - self.cursor)
             if target is None:
                 target = page.published
-            _check(page.published >= target, "Magnetic producer counter regressed")
             for row in page.samples:
                 _check(
                     row.time_us > self.previous
@@ -86,9 +118,9 @@ class MagWriter:
                 and (self.cursor == page.published or self.cursor > page.first),
                 "Magnetic page made no progress",
             )
-            if self.cursor >= target:
+            if single or self.cursor >= target:
                 self.file.flush()
-                return {
+                result = {
                     key: getattr(page, key)
                     for key in (
                         "session generation divisor sealed fault poll_us latest_us observations published "
@@ -96,6 +128,15 @@ class MagWriter:
                         "age_count age_over_20ms max_age_us"
                     ).split()
                 }
+
+                if self.live_polls:
+                    result.update(
+                        live_polls=self.live_polls,
+                        max_service_gap_us=self.max_service_gap_us,
+                        max_backlog=self.max_backlog,
+                        unread=page.published - self.cursor,
+                    )
+                return result
 
 
 def audit_mag(path, finish, stats):
@@ -109,6 +150,7 @@ def audit_mag(path, finish, stats):
         and stats["mode"] == 8
         and stats["slv0_ctrl"] in (0x81, 0x89)
         and stats["delay_ctrl"] & 0x81 == 0x80
+        and stats.get("unread", 0) == 0
         and stats["observations"] == stats["published"] > 1,
         "Unsealed or inconsistent magnetic capture",
     )
@@ -346,6 +388,77 @@ def _verify_hardware(info):
     )
 
 
+def verify_mag_path(trace, guard, expected, divisor, generation, session, sealed):
+    """Bind an optional A/B experiment to actual device state, not its filename."""
+    path = 3 if expected == "fifo" else (1 if divisor <= 3 else 2)
+    _check(
+        expected in ("shadow", "fifo")
+        and 1 <= divisor <= 11
+        and isinstance(trace, dict)
+        and isinstance(guard, dict)
+        and trace.get("version") == 1
+        and trace.get("path") == path
+        and guard.get("mag_fifo") == int(path == 3)
+        and trace.get("generation") == guard.get("generation") == generation
+        and trace.get("session") == guard.get("session") == session
+        and trace.get("flags") == guard.get("flags") == (3 if sealed else 1)
+        and 1 <= trace.get("flush_reads", 0) <= 3
+        and trace.get("start_us", 0) > 0,
+        "Missing or mismatched magnetic path, startup or session evidence",
+    )
+
+
+def _verify_mag_trace(cap, info):
+    b = info["finish"]
+    for sealed in (False, True):
+        trace = info.get("mag_trace" if sealed else "initial_mag_trace")
+        guard = info.get("guard_trace" if sealed else "initial_guard")
+        verify_mag_path(
+            trace,
+            guard,
+            cap["mag_path"],
+            b["divisor"],
+            b["generation"],
+            b["session"],
+            sealed,
+        )
+    start, trace = info["initial_mag_trace"], info["mag_trace"]
+    _check(
+        all(
+            trace[k] == start[k]
+            for k in ("start_us", "flush_reads", "flush_elapsed_us", "flush_status")
+        ),
+        "Magnetic start changed during capture",
+    )
+    if cap.get("require_mag_history"):
+        pending = info["guard_trace"].get("mag_pending")
+        gated = trace["path"] == 1
+        _check(
+            pending in (0, 1)
+            and (gated or not pending)
+            and info["magnetic"].get("slv0_ctrl")
+            == (0x81 if gated and not pending else 0x89),
+            "Inconsistent magnetic window at seal",
+        )
+        _check(
+            all(
+                x.get(k) == 0
+                for x in (start, trace)
+                for k in (
+                    "first_reason",
+                    "window_reason",
+                    "first_fault_us",
+                    "window_us",
+                )
+            )
+            and trace["start_us"]
+            <= trace.get("first_sample_us", 0)
+            <= info["magnetic"]["latest_us"]
+            and trace.get("max_records", 0) > 0,
+            f"Magnetic fault or no fresh sample: {trace}",
+        )
+
+
 def _verify_guard(info, magnetic):
     g, b = info.get("guard_trace"), info["finish"]
     _check(
@@ -580,6 +693,8 @@ def _verify_segment(cap, role, *, verify_shared_rate=False):
         _verify_hardware(info)
     if pairing:
         _verify_pairing(info)
+    if "mag_path" in cap:
+        _verify_mag_trace(cap, info)
     if strict or "guard_trace" in info:
         _verify_guard(info, cap.get("require_mag_history"))
     if "exchange" in info:
@@ -937,6 +1052,9 @@ def export_wrist(
                 item["requested_profile"] = capture["imu_profile"]
                 item["effective_profile"] = _resolved_profile(info["trace"])
                 q["final_profile"] = info["final_profile"]
+            if "mag_path" in capture:
+                q["mag_trace"] = info["mag_trace"]
+                item["mag_path"] = capture["mag_path"]
             if "guard_trace" in info:
                 guard = q["guard_trace"] = info["guard_trace"]
                 if "magnetic" in q:

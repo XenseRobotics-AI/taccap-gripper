@@ -544,17 +544,24 @@ TEST(NativeImuV3, FollowerGuardAndTim1AreOptInAndGenerationBound) {
     auto start = g->start_native_imu_v3(1, 100);
     auto& imu = g->imu();
     const auto id = start.generation;
+    EXPECT_THROW(imu.mag_trace(id), tx::ProtocolError);
     EXPECT_THROW(imu.guard_trace(id), tx::ProtocolError);
     fw.native.trace_enabled = true;
     EXPECT_EQ(imu.guard_trace(id).sweeps, 2u);
+    EXPECT_EQ(imu.mag_trace(id).max_poll_gap_us, 5396u);
+    EXPECT_EQ(imu.mag_trace(id).session, start.session);
+    EXPECT_THROW(imu.mag_trace(0), tx::ProtocolError);
+    EXPECT_THROW(imu.mag_trace(id + 1), tx::ProtocolError);
     EXPECT_EQ(imu.capture_trace(id).session, start.session);
     EXPECT_EQ(imu.pair_trace(id).session, start.session);
     EXPECT_THROW(imu.guard_trace(0), tx::ProtocolError);
     EXPECT_THROW(imu.guard_trace(id + 1), tx::ProtocolError);
     g->finish_native_imu();
     EXPECT_TRUE(imu.guard_trace(id).flags & tp::NativeImuFlag::Sealed);
+    EXPECT_TRUE(imu.mag_trace(id).flags & tp::NativeImuFlag::Sealed);
     fw.native.bad_trace = true;
     EXPECT_THROW(imu.guard_trace(id), tx::ProtocolError);
+    EXPECT_THROW(imu.mag_trace(id), tx::ProtocolError);
 }
 
 TEST(NativeImuV3, PairTraceIsOptInAndBoundToCapture) {

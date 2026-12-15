@@ -106,3 +106,105 @@ def test_mag_reject_overrun_and_cross_page_duplicate(tmp_path, fault):
         writer = rec.MagWriter(f, SimpleNamespace(generation=1, session=42))
         with pytest.raises(ValueError, match="Magnetic"):
             writer.drain(imu)
+
+
+def test_live_page_budget_and_sealed_tail(tmp_path):
+    assert callable(t.IMU.mag_trace)
+    assert hasattr(t.ImuMagTrace, "first_fault_us")
+    imu = FakeImu()
+    start = SimpleNamespace(generation=17, session=100)
+    with (tmp_path / "mag.csv").open("x", newline="") as file:
+        writer = rec.MagWriter(file, start)
+        live = writer.poll(imu)
+        assert writer.cursor == 24 and live["unread"] == 6 and live["max_backlog"] == 30
+        assert writer.poll(imu)["unread"] == 0
+        imu.sealed = True
+        sealed = writer.drain(imu, sealed=True)
+        assert sealed["live_polls"] == 2 and sealed["unread"] == 0
+        assert writer.cursor == 31
+
+
+@pytest.mark.parametrize(
+    "expected,d,path", [("fifo", 1, 3), ("shadow", 1, 1), ("shadow", 11, 2)]
+)
+def test_magnetic_start_and_seal_binding(expected, d, path):
+    identity = dict(generation=4, session=2**63 + 1, flags=1)
+    trace = dict(
+        identity,
+        path=path,
+        version=1,
+        flush_reads=2,
+        flush_elapsed_us=4000,
+        flush_status=3,
+        start_us=42,
+        first_reason=0,
+        window_reason=0,
+        first_fault_us=0,
+        window_us=0,
+    )
+    guard = dict(identity, mag_fifo=int(path == 3), mag_pending=0)
+    info = dict(
+        initial_guard=guard,
+        initial_mag_trace=trace,
+        finish=dict(identity, divisor=d),
+        guard_trace=dict(guard, flags=3),
+        mag_trace=dict(trace, flags=3, first_sample_us=520, max_records=2),
+        magnetic=dict(latest_us=10000, slv0_ctrl=0x81 if path == 1 else 0x89),
+    )
+    cap = dict(mag_path=expected, require_mag_history=True)
+    rec._verify_mag_trace(cap, info)
+    with pytest.raises(ValueError, match="at seal"):
+        rec._verify_mag_trace(
+            cap,
+            dict(
+                info,
+                magnetic=dict(info["magnetic"], slv0_ctrl=0x81 if path != 1 else 0x89),
+            ),
+        )
+    if path == 1:
+        rec._verify_mag_trace(
+            cap,
+            dict(
+                info,
+                guard_trace=dict(info["guard_trace"], mag_pending=1),
+                magnetic=dict(info["magnetic"], slv0_ctrl=0x89),
+            ),
+        )
+    wrong = "shadow" if expected == "fifo" else "fifo"
+    with pytest.raises(ValueError):
+        rec._verify_mag_trace(dict(cap, mag_path=wrong), info)
+    for key, value in dict(
+        generation=5,
+        session=0,
+        flags=1,
+        flush_reads=0,
+        start_us=500,
+        first_reason=1,
+        window_reason=5,
+        first_sample_us=0,
+    ).items():
+        with pytest.raises(ValueError):
+            rec._verify_mag_trace(
+                cap, dict(info, mag_trace=dict(info["mag_trace"], **{key: value}))
+            )
+
+
+@pytest.mark.parametrize(
+    "key", ["published", "polls", "dor", "incomplete", "max_age_us"]
+)
+def test_magnetic_fault_or_progress_cannot_disappear(tmp_path, key):
+    imu = FakeImu()
+    read = imu.read_mag_batch
+
+    def bad_page(*args):
+        page = read(*args)
+        if not args[-1]:
+            setattr(page, key, getattr(page, key) + 1)
+        return page
+
+    imu.read_mag_batch = bad_page
+    with (tmp_path / "mag.csv").open("x", newline="") as file:
+        writer = rec.MagWriter(file, SimpleNamespace(generation=1, session=1))
+        writer.poll(imu)
+        with pytest.raises(ValueError, match="regressed"):
+            writer.poll(imu)
