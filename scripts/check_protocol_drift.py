@@ -69,6 +69,7 @@ STRUCT_MAP = {
     "imu_mag_header_t": "MagHeader",
     "imu_mag_record_t": "MagRecord",
     "native_imu_status_t": "NativeImuStatus",
+    "imu_guard_trace_t": "ImuGuardTrace",
     "imu_pair_trace_t": "ImuPairTrace",
     "imu_capture_trace_t": "ImuCaptureTrace",
     "native_imu_trace_t": "NativeImuTrace",
@@ -231,6 +232,10 @@ CONSTANT_MAP = [
             "extra missing stalled gap_slots max_dt_us prior_us edge_us next_us count_us "
             "records before after cursor ccr raw_edge count_span_us index"
         ).split()
+    ],
+    *[
+        (f"offsetof(imu_guard_trace_t, {field})", f"offsetof(tp::ImuGuardTrace, {field})")
+        for field in "version source flags generation session checks sweeps edge_faults bank reg expected actual fault_us mag_ambiguous mag_fifo mag_pending config_fault reserved".split()
     ],
     # 0x1A Native IMU v1. Include offsets to catch same-size field changes.
     ("IMU_NATIVE_FLAG", "tp::NATIVE_IMU_FLAG"),

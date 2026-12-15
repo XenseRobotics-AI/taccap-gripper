@@ -319,7 +319,7 @@ def expected_firmware(config, role):
 def _verify_hardware(info):
     hw = info.get("capture_trace")
     b, d = info["finish"], info["trace"]
-    _check(isinstance(hw, dict), "Missing master hardware capture evidence")
+    _check(isinstance(hw, dict), "Missing hardware capture evidence")
     _check(
         hw.get("version") == hw.get("source") == hw.get("arms") == 1
         and hw.get("flags") == 3
@@ -342,8 +342,30 @@ def _verify_hardware(info):
                 "pair_errors",
             )
         ),
-        "Invalid master hardware capture or FIFO pairing",
+        "Invalid hardware capture or FIFO pairing",
     )
+
+
+def _verify_guard(info, magnetic):
+    g, b = info.get("guard_trace"), info["finish"]
+    _check(
+        isinstance(g, dict)
+        and g.get("version") == g.get("source") == 1
+        and g.get("flags") == 3
+        and g.get("generation") == b["generation"]
+        and g.get("session") == b["session"]
+        and g.get("checks", 0) // 17 == g.get("sweeps", 0) >= 1
+        and g.get("reserved") == 0
+        and g.get("config_fault") == g.get("edge_faults") == g.get("fault_us") == 0
+        and g.get("mag_fifo") in (0, 1)
+        and g.get("mag_pending") in (0, 1)
+        and not (g["mag_fifo"] and g["mag_pending"])
+        and g.get("mag_ambiguous", -1) >= 0
+        and info["trace"].get("clock_locked") == 1,
+        "Invalid or missing IMU guard evidence",
+    )
+    if magnetic:
+        _check(not g["mag_ambiguous"], "Ambiguous magnetic observation")
 
 
 def _verify_pairing(info):
@@ -537,12 +559,29 @@ def _verify_segment(cap, role, *, verify_shared_rate=False):
         and d["queue_high_water"] <= d["queue_capacity"],
         "Missing IMU timing or queue evidence",
     )
-    if role == "master":
-        pairing = cap.get("require_pair_trace") or "pair_trace" in info
-        if cap.get("require_tim1") or "capture_trace" in info or pairing:
-            _verify_hardware(info)
-        if pairing:
-            _verify_pairing(info)
+    strict = cap.get("strict_imu", False)
+    _check(type(strict) is bool, "Invalid strict_imu setting")
+    if d.get("model_records") and "warmup" in b:
+        _check(
+            d["drdy_events"] == b["valid_records"] + b["warmup"]
+            and not d["drdy_missed"],
+            "DRDY loss or FIFO counts differ",
+        )
+    pairing = (
+        strict
+        or (role == "master" and cap.get("require_pair_trace"))
+        or "pair_trace" in info
+    )
+    if (
+        pairing
+        or (role == "master" and cap.get("require_tim1"))
+        or "capture_trace" in info
+    ):
+        _verify_hardware(info)
+    if pairing:
+        _verify_pairing(info)
+    if strict or "guard_trace" in info:
+        _verify_guard(info, cap.get("require_mag_history"))
     if "exchange" in info:
         _check(
             not any(
@@ -617,7 +656,10 @@ def _export_samples(path, target, info, clock, offset):
             if n:
                 dt = us - previous_us
                 _check(
-                    ns > previous_ns and 0 < dt <= 1500000 * status["divisor"] / 1125,
+                    ns > previous_ns
+                    and 500000 * status["divisor"] // 1125
+                    <= dt
+                    <= 1500000 * status["divisor"] // 1125,
                     "Time discontinuity",
                 )
                 intervals[dt] = intervals.get(dt, 0) + 1
@@ -807,6 +849,7 @@ def export_wrist(
         clock="Unix UTC ns",
         host_offset_ns=offset,
         scope="wrists_only",
+        strict_imu=capture.get("strict_imu", False),
         firmware_commit=capture["firmware_commit"],
         sdk_commit=capture["sdk_commit"],
         clock_mapping="piecewise_linear",
@@ -894,7 +937,14 @@ def export_wrist(
                 item["requested_profile"] = capture["imu_profile"]
                 item["effective_profile"] = _resolved_profile(info["trace"])
                 q["final_profile"] = info["final_profile"]
-            if role == "master" and "capture_trace" in info:
+            if "guard_trace" in info:
+                guard = q["guard_trace"] = info["guard_trace"]
+                if "magnetic" in q:
+                    q["magnetic"]["time_source"] = (
+                        "fifo_slot" if guard["mag_fifo"] else "mcu_observation"
+                    )
+                    q["magnetic"]["excluded_pending"] = guard["mag_pending"]
+            if "capture_trace" in info:
                 item["time_source"] = "TIM1_CH1"
                 q["capture_trace"] = info["capture_trace"]
                 if "pair_trace" in info:

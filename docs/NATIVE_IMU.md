@@ -193,7 +193,16 @@ python scripts/imu_trace/capture.py --replay /data/soak --output /data/replayed
 
 输入需包含 `capture.json`、双腕 `raw_*.csv` 和 `frames_*.csv`。台架命令还检查控制超期、量程、时长和帧数。启用图像保存的记录还需保留原图及 `images_*.sha256`。重导出沿用记录中的设置，不能叠加采集参数。SDK 接口 `rec.reexport_wrist(source, destination)` 运行与 `export_wrist` 相同的双腕数据校验，可传入实测绑定和世界锚点。现场台架验收使用上述命令，以包含台架附加检查。未封口、手动中止或校验失败的记录不能生成合格数据。
 
-## 主爪 TIM1 验证
+## 双爪严格验收
+
+在 scripts/imu_trace/capture.py 的 JSON 配置顶层加入 `"strict_imu": true`。两台设备均须使用带 TIM1 捕获和 0x1A/7 诊断的固件。原有 require_tim1 和 require_pair_trace 仍仅要求主爪，三项默认关闭。普通 V3 客户端不会自动发送新命令。严格模式不降级到 EXTI 或用软件时标补缺。
+
+1. 启动时核对每爪的设备会话、代次、READY 和 TIM1 来源。采集中读取原生状态、捕获、配对和巡检快照，失败时尽量保存诊断。
+2. 封口后核对同一代次和会话的三份证据。要求时钟已锁定、无时间替代、无配对和硬件错误、无配置或边沿故障、至少一轮完整寄存器巡检。quality.json 保留每爪证据，metadata.json 记录 strict_imu 及各自的时间来源。只按固件提交号无法区分同一提交的不同编译选项。
+3. `g.imu.guard_trace(generation)` 查询 48 字节版本 1 快照。source 为 1 表示 TIM1，0 表示 EXTI。每 17 次成功比对完成一轮。config_fault 时保留 bank、reg、expected、actual 和 fault_us。edge_faults 统计持续多余的 DRDY 边沿。查询旧代次、旧固件或畸形响应会报错。
+4. 兼容模式复读带模型计数与预热数的旧段时，发现漏沿或边沿数与有效加预热数不符仍拒绝。两种模式均检查六轴相邻时标的间隔在标称周期的 0.5 至 1.5 倍内。严格模式无法代替相机外参和曝光同步标定。
+
+## 兼容模式的主爪 TIM1 验证
 
 在 scripts/imu_trace/capture.py 的配置顶层设置 require_tim1 为 true，firmware_commit 填主爪完整提交号。从爪保留旧版时用 slave_commit 单独指定从爪完整提交号。未指定 slave_commit 时沿用双爪同一提交号的检查。普通采集默认不请求新增诊断。预检只能核对提交和角色，同一提交的编译选项要在原生流启动后验证。
 
@@ -201,13 +210,15 @@ python scripts/imu_trace/capture.py --replay /data/soak --output /data/replayed
 
 硬件模式核对代次、会话、封口状态、一次启动、零硬件错误、零模型替代时间戳，要求 paired 等于有效记录加预热数，另核对 FIFO、发布、接收和复读数量。边沿可能比已配对记录超前一小批。max_age_us 表示软件取走捕获值的延迟。DRDY 迟到、估计漏沿或时钟边界修正非零时，严格验证拒收。旧模式仍按原规则记录时钟告警。数据就绪时间不等于相机曝光时刻，绝对误差仍需外部测量。
 
-### 可选的主爪配对诊断
+### 可选的配对诊断
 
-新版 TIM1 主爪支持只读的 `imu.pair_trace(generation)`。0x1A/5 返回与原生批次同时冻结的 104 字节现场。默认采集保持兼容，旧固件不支持时显式查询会报错。配置 `require_tim1=true` 和 `require_pair_trace=true` 时，要求同一代次、会话和封口状态，waits 与 recovered 相等，first_error、各类配对错误与 gap_slots 全为零。短暂等待只推迟取数，不改写硬件时间戳。
+新版 TIM1 主从爪支持只读的 `imu.pair_trace(generation)`。0x1A/5 返回与原生批次同时冻结的 104 字节现场。默认采集保持兼容，旧固件不支持时显式查询会报错。配置 `require_tim1=true` 和 `require_pair_trace=true` 时，要求同一代次、会话和封口状态，waits 与 recovered 相等，first_error、各类配对错误与 gap_slots 全为零。短暂等待只推迟取数，不改写硬件时间戳。
 
 first_error 的值 1 至 6 依次表示间隔过短或逆序、过长、边沿晚于 COUNT、边沿多、边沿少、持续无数据。现场包含前后候选边沿、COUNT 时间、DMA 消费位置和 CCR。late 与时钟模型的 drdy_late 分开解释。失败后可调用 `imu_recording.inspect_partial(path, divisor=1)` 逐行读取原始 CSV，报告时序异常及估计空缺时隙，仅用于诊断，不会生成验收数据或恢复缺失样本。
 
 ## 独立磁场观测与验收
+
+严格模式下再显式设置 `"require_mag_history": true` 可同时验收磁场历史。mag_ambiguous 非零会导致磁场验收失败。封口边界按已确认的观测定义，未完成的请求记入 excluded_pending，不追加样本。默认的 time_source 为 mcu_observation。实验固件 mag_fifo=1 时为 fifo_slot，指磁场数据所在的六轴 FIFO 槽。二者均无法直接给出磁转换时刻。实验布局需要逐板验证。单独检查六轴时仍保存巡检中的磁场诊断。
 
 两种角色共用可选的 `0x6A` 能力。原 IMU V3 样本、两种交换包和 `read_config` 快照保持原有大小。旧固件返回不支持时仍可使用原接口。只有要求独立磁场历史的采集才需拒绝旧固件。请在应用线程调用，避免在传输回调中执行同步命令。
 
@@ -224,7 +235,7 @@ cursor = page.next_cursor
 ```
 
 - 每条记录只对应一次已确认的磁场观测。相同的三轴值可以来自两次真实转换。索引从 0 开始，每段重置。原始值已转到设备轴，`uT` 按每计数 0.15 µT 换算，保留补偿前的值。`read_config().mag_uT` 沿用固件补偿后的定义。
-- `time_us` 为 MCU 确认观测的时间。磁场采集独立于六轴，不能将磁场按六轴频率复制或把观测时间当成 ADC 转换时间、UTC 纳秒或相机曝光时间。快照的 `mag_valid` 表示存在可用缓存，`mag_fresh()` 和批次的 `fresh()` 默认使用 30 ms 年龄限制。
+- 默认模式的 `time_us` 为 MCU 确认观测的时间。磁场采集独立于六轴，不能将磁场按六轴频率复制或把观测时间当成 ADC 转换时间、UTC 纳秒或相机曝光时间。快照的 `mag_valid` 表示存在可用缓存，`mag_fresh()` 和批次的 `fresh()` 默认使用 30 ms 年龄限制。
 - 每页最多 24 条。若 `next_cursor < published` 则立即接着读取。可重读最近 256 条，100 Hz 时约 2.56 秒。按 100–200 ms 间隔轮询并预留调度余量。`dropped` 是本次请求游标已落后于历史起点的记录数，DOR 是传感器状态告警，二者分开统计。上层应在本次采集内核验前后页的时间、代次和会话。
 - `finish_native_imu()` 后继续读取到 `sealed` 且 `next_cursor == published`。在下一次启动前完成。封口固定已完成的观测，不会强制结束正在进行的芯片读取。分频 1–3 时 `slv0_ctrl == 0x89` 表示正在等待读取完成。零缺号只能证明已发布记录的连续性。
 

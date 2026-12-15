@@ -1216,7 +1216,21 @@ struct NativeImuTrace {
 };
 static_assert(sizeof(NativeImuTrace) == 132);
 
-// 0x1A op 4, optional leader hardware timestamps. Counts include settling.
+// Optional 0x1A op 7. Snapshot of the last admitted batch on either wrist.
+struct ImuGuardTrace {
+    uint8_t version, source;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session;
+    uint32_t checks, sweeps, edge_faults;
+    uint8_t bank, reg, expected, actual;
+    uint64_t fault_us;
+    uint32_t mag_ambiguous;
+    uint8_t mag_fifo, mag_pending, config_fault, reserved;
+};
+static_assert(sizeof(ImuGuardTrace) == 48);
+
+// 0x1A op 4, optional hardware timestamps. Counts include settling.
 struct ImuCaptureTrace {
     uint8_t version, source;
     uint16_t flags;

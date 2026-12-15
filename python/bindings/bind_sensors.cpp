@@ -135,6 +135,26 @@ void bind_sensors(py::module_& m) {
                                "or not 8-bit 3-channel.");
 
     // ---- IMU ------------------------------------------------------------
+    using Guard = protocol::ImuGuardTrace;
+    py::class_<Guard>(m, "ImuGuardTrace")
+        .def_readonly("version", &Guard::version)
+        .def_readonly("source", &Guard::source)
+        .def_readonly("flags", &Guard::flags)
+        .def_readonly("generation", &Guard::generation)
+        .def_readonly("session", &Guard::session)
+        .def_readonly("checks", &Guard::checks)
+        .def_readonly("sweeps", &Guard::sweeps)
+        .def_readonly("edge_faults", &Guard::edge_faults)
+        .def_readonly("bank", &Guard::bank)
+        .def_readonly("reg", &Guard::reg)
+        .def_readonly("expected", &Guard::expected)
+        .def_readonly("actual", &Guard::actual)
+        .def_readonly("fault_us", &Guard::fault_us)
+        .def_readonly("mag_ambiguous", &Guard::mag_ambiguous)
+        .def_readonly("mag_fifo", &Guard::mag_fifo)
+        .def_readonly("mag_pending", &Guard::mag_pending)
+        .def_readonly("config_fault", &Guard::config_fault)
+        .def_readonly("reserved", &Guard::reserved);
     using Pair = protocol::ImuPairTrace;
     py::class_<Pair>(m, "ImuPairTrace")
         .def_readonly("version", &Pair::version)
@@ -278,6 +298,9 @@ void bind_sensors(py::module_& m) {
         "Inertial unit: accelerometer, gyroscope, magnetometer and temperature.\n\n"
         "read_once() polls a single sample over the command channel; on_data()\n"
         "subscribes to the stream that start_streaming() drives.")
+        .def("guard_trace", &IMU::guard_trace, py::arg("generation"),
+             py::call_guard<py::gil_scoped_release>(),
+             "Read generation-bound IMU register, timing and magnetic checks. Raises if unsupported.")
         .def("pair_trace", &IMU::pair_trace, py::arg("generation"),
              py::call_guard<py::gil_scoped_release>(),
              "Read optional TIM1 pairing evidence for this generation. Raises if unsupported.")

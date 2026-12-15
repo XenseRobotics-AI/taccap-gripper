@@ -634,3 +634,102 @@ def test_host_clock_sampling_when_available(monkeypatch):
     monkeypatch.setattr(rec.time, "monotonic_ns", lambda: next(stamps))
     rec.record_raw_clock(cap)
     assert cap == {"host_raw_required": True, "host_raw_clock": [[105, 1022, 8]]}
+
+
+def test_strict_dual_capture_and_guard(tmp_path):
+    c = make_run(tmp_path)
+    c["strict_imu"] = True
+    for role in ("master", "slave"):
+        info = c[role]
+        info["finish"]["warmup"] = 0
+        info["trace"]["model_records"] = 0
+        identity = dict(version=1, generation=4, session=SID, flags=3)
+        info["capture_trace"] = dict(
+            **identity,
+            source=1,
+            arms=1,
+            edges=4,
+            paired=4,
+            peak_pending=1,
+            max_age_us=800,
+            overcaptures=0,
+            dma_errors=0,
+            overruns=0,
+            time_errors=0,
+            pair_errors=0,
+        )
+        info["pair_trace"] = dict(
+            **identity,
+            waits=1,
+            recovered=1,
+            first_error=0,
+            gap_slots=0,
+            max_dt_us=889,
+            early=0,
+            late=0,
+            after_count=0,
+            extra=0,
+            missing=0,
+            stalled=0,
+        )
+        info["guard_trace"] = dict(
+            **identity,
+            source=1,
+            checks=17,
+            sweeps=1,
+            reserved=0,
+            config_fault=0,
+            edge_faults=0,
+            fault_us=0,
+            mag_fifo=0,
+            mag_pending=1,
+            mag_ambiguous=0,
+        )
+    q = rec.export_wrist(tmp_path, tmp_path / "ok", c)
+    assert q["slave"]["guard_trace"]["checks"] == 17
+    assert q["slave"]["capture_trace"]["paired"] == 4
+    for role in ("master", "slave"):
+        info = c[role]
+        for key in ("guard_trace", "pair_trace", "capture_trace"):
+            old = info.pop(key)
+            with pytest.raises(ValueError):
+                rec._verify_segment(c, role)
+            info[key] = old
+        for key, bad in (
+            ("flags", 1),
+            ("source", 0),
+            ("session", SID + 1),
+            ("generation", 5),
+            ("sweeps", 0),
+            ("config_fault", 1),
+            ("edge_faults", 1),
+            ("fault_us", 1),
+        ):
+            g = info["guard_trace"]
+            saved, g[key] = g[key], bad
+            with pytest.raises(ValueError, match="guard"):
+                rec._verify_segment(c, role)
+            g[key] = saved
+        g["mag_ambiguous"] = 1
+        rec._verify_segment(c, role)
+        with pytest.raises(ValueError, match="Ambiguous"):
+            rec._verify_segment(dict(c, require_mag_history=True), role)
+        g["mag_ambiguous"] = 0
+        info["trace"]["clock_locked"] = 0
+        with pytest.raises(ValueError, match="guard"):
+            rec._verify_segment(c, role)
+        info["trace"]["clock_locked"] = 1
+
+
+def test_model_cannot_hide_unmatched_edge(tmp_path):
+    c = make_run(tmp_path)
+    slave = c["slave"]
+    slave["trace"].update(model_records=3, drdy_events=6)
+    slave["finish"]["warmup"] = 1
+    with pytest.raises(ValueError, match="DRDY"):
+        rec._verify_segment(c, "slave")
+    slave["trace"]["drdy_events"] = 5
+    rec._verify_segment(c, "slave")
+    slave["trace"]["drdy_missed"] = 1
+    with pytest.raises(ValueError, match="DRDY"):
+        rec._verify_segment(c, "slave")

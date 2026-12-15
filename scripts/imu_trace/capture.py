@@ -143,14 +143,20 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
         cap["imu_profile"] = fields(profile)
     if "slave_commit" in config:
         cap["slave_commit"] = config["slave_commit"]
+    cap["strict_imu"] = config.get("strict_imu", False)
+    require(type(cap["strict_imu"]) is bool, "strict_imu must be a boolean")
     cap["require_tim1"] = config.get("require_tim1", False)
     require(type(cap["require_tim1"]) is bool, "require_tim1 must be a boolean")
     cap["require_pair_trace"] = config.get("require_pair_trace", False)
     require(
         type(cap["require_pair_trace"]) is bool
-        and (not cap["require_pair_trace"] or cap["require_tim1"]),
+        and (not cap["require_pair_trace"] or cap["require_tim1"] or cap["strict_imu"]),
         "Pair trace requires TIM1",
     )
+    tim1_roles = {"master"} if cap["require_tim1"] else set()
+    pair_trace_roles = {"master"} if cap["require_pair_trace"] else set()
+    if cap["strict_imu"]:
+        tim1_roles = pair_trace_roles = {"master", "slave"}
     cap["require_mag_history"] = magnetic
     mag_writers = {}
     writers = {}
@@ -187,6 +193,16 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     )
                     started.add(r)
                     cap[r]["start"] = fields(status)
+                    if cap["strict_imu"]:
+                        guard = cap[r]["initial_guard"] = fields(
+                            g.imu.guard_trace(status.generation)
+                        )
+                        require(
+                            guard["source"] == 1
+                            and guard["session"] == status.session
+                            and guard["flags"] == 1,
+                            f"{r} requires active TIM1 capture and live guard",
+                        )
                     if magnetic:
                         stream = files.enter_context(
                             (root / f"mag_{r}.csv").open("x", newline="")
@@ -194,7 +210,7 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                         mag_writers[r] = rec.MagWriter(stream, status)
                     if profile is not None:
                         cap[r]["initial_profile"] = read_profile(g, cap[r])
-                    if r == "master" and cap["require_tim1"]:
+                    if r in tim1_roles:
                         cap[r]["initial_capture"] = fields(
                             g.imu.capture_trace(cap[r]["start"]["generation"])
                         )
@@ -282,17 +298,24 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             for r, g in dev.items():
                                 status = g.native_imu_status()
                                 snapshot[r]["status"] = fields(status)
+                                if cap["strict_imu"]:
+                                    snapshot[r]["guard_trace"] = fields(
+                                        g.imu.guard_trace(status.generation)
+                                    )
                                 snapshot[r]["trace"] = fields(
                                     g.imu.native_trace(status.generation)
                                 )
-                                if r == "master" and cap["require_tim1"]:
+                                if r in tim1_roles:
                                     snapshot[r]["capture_trace"] = fields(
                                         g.imu.capture_trace(status.generation)
                                     )
                                     print(
-                                        "TIM1", snapshot[r]["capture_trace"], flush=True
+                                        r,
+                                        "TIM1",
+                                        snapshot[r]["capture_trace"],
+                                        flush=True,
                                     )
-                                if r == "master" and cap["require_pair_trace"]:
+                                if r in pair_trace_roles:
                                     snapshot[r]["pair_trace"] = fields(
                                         g.imu.pair_trace(status.generation)
                                     )
@@ -323,6 +346,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     info["exchange"] = fields(g.exchange_stats())
                     info["finish"] = fields(g.finish_native_imu(timeout_ms=3000))
                     started.remove(r)
+                    if cap["strict_imu"]:
+                        info["guard_trace"] = fields(
+                            g.imu.guard_trace(info["finish"]["generation"])
+                        )
                     if magnetic:
                         info["magnetic"] = mag_writers[r].drain(g.imu, sealed=True)
                     if profile is not None:
@@ -330,11 +357,11 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     info["trace"] = fields(
                         g.imu.native_trace(info["finish"]["generation"])
                     )
-                    if r == "master" and cap["require_tim1"]:
+                    if r in tim1_roles:
                         info["capture_trace"] = fields(
                             g.imu.capture_trace(info["finish"]["generation"])
                         )
-                    if r == "master" and cap["require_pair_trace"]:
+                    if r in pair_trace_roles:
                         info["pair_trace"] = fields(
                             g.imu.pair_trace(info["finish"]["generation"])
                         )
@@ -350,14 +377,18 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     g = dev[r]
                     try:
                         cap[r]["interrupted"] = fields(g.native_imu_status())
+                        if cap["strict_imu"]:
+                            cap[r]["failure_guard"] = fields(
+                                g.imu.guard_trace(cap[r]["start"]["generation"])
+                            )
                         cap[r]["failure_trace"] = fields(
                             g.imu.native_trace(cap[r]["start"]["generation"])
                         )
-                        if r == "master" and cap["require_tim1"]:
+                        if r in tim1_roles:
                             cap[r]["failure_capture"] = fields(
                                 g.imu.capture_trace(cap[r]["start"]["generation"])
                             )
-                        if r == "master" and cap["require_pair_trace"]:
+                        if r in pair_trace_roles:
                             cap[r]["failure_pair"] = fields(
                                 g.imu.pair_trace(cap[r]["start"]["generation"])
                             )

@@ -86,6 +86,24 @@ struct IMU::Capture {
     }
 };
 
+protocol::ImuGuardTrace IMU::guard_trace(uint32_t generation) {
+    if (!generation) throw ProtocolError("Guard evidence requires a generation");
+    std::vector<uint8_t> req(5);
+    req[0] = 7;
+    std::memcpy(req.data()+1, &generation, sizeof(generation));
+    auto ack = t_.send_cmd(protocol::Cmd::NativeImuStatus, req, std::chrono::milliseconds(250));
+    protocol::ImuGuardTrace t{};
+    if (ack.is_nack || ack.data.size() != sizeof(t))
+        throw ProtocolError("IMU guard unsupported or malformed");
+    std::memcpy(&t, ack.data.data(), sizeof(t));
+    if (t.version != 1 || t.source > 1 || (t.flags & ~7u) || t.generation != generation ||
+        t.reserved || t.bank > 3 || t.config_fault > 1 || t.mag_fifo > 1 ||
+        t.mag_pending > 1 || (t.mag_pending && t.mag_fifo) || t.sweeps != t.checks / 17u ||
+        ((t.flags & protocol::NativeImuFlag::Ready) && !t.session))
+        throw ProtocolError("Invalid IMU guard diagnostics");
+    return t;
+}
+
 protocol::ImuPairTrace IMU::pair_trace(uint32_t generation) {
     if (!generation) throw ProtocolError("Pair diagnostics require a generation");
     std::vector<uint8_t> req(5);

@@ -536,6 +536,27 @@ TEST(ExchangeV2, ContinuousLateRepliesCannotStarveStatusOrSeal) {
     }
 }
 
+TEST(NativeImuV3, FollowerGuardAndTim1AreOptInAndGenerationBound) {
+    Pty pty; FakeFollower fw(pty);
+    fw.native.enabled = true; fw.native.v3 = true; fw.exchange_v2 = true;
+    fw.set_imu_v2_supported(true);
+    auto g = open_follower(pty);
+    auto start = g->start_native_imu_v3(1, 100);
+    auto& imu = g->imu();
+    const auto id = start.generation;
+    EXPECT_THROW(imu.guard_trace(id), tx::ProtocolError);
+    fw.native.trace_enabled = true;
+    EXPECT_EQ(imu.guard_trace(id).sweeps, 2u);
+    EXPECT_EQ(imu.capture_trace(id).session, start.session);
+    EXPECT_EQ(imu.pair_trace(id).session, start.session);
+    EXPECT_THROW(imu.guard_trace(0), tx::ProtocolError);
+    EXPECT_THROW(imu.guard_trace(id + 1), tx::ProtocolError);
+    g->finish_native_imu();
+    EXPECT_TRUE(imu.guard_trace(id).flags & tp::NativeImuFlag::Sealed);
+    fw.native.bad_trace = true;
+    EXPECT_THROW(imu.guard_trace(id), tx::ProtocolError);
+}
+
 TEST(NativeImuV3, PairTraceIsOptInAndBoundToCapture) {
     Pty pty; FakeLeader fw(pty); fw.native.enabled = true; fw.native.v3 = true;
     auto g = leader(pty);
