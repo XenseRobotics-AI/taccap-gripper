@@ -544,17 +544,28 @@ def _verify_hardware(info):
     )
 
 
+def _mag_paths(expected, divisor):
+    _check(
+        1 <= divisor <= 11 and expected in ("shadow", "fifo"), "Invalid magnetic path"
+    )
+    if expected == "fifo":
+        return (3,)
+    # V3 before two-slot completion runs automatic shadow from d=4.
+    # Allow either implementation on d=4/5, never a transition within a run.
+    if divisor <= 3:
+        return (1,)
+    return (1, 2) if divisor <= 5 else (2,)
+
+
 def verify_mag_path(trace, guard, expected, divisor, generation, session, sealed):
     """Bind an optional A/B experiment to actual device state, not its filename."""
-    path = 3 if expected == "fifo" else (1 if divisor <= 3 else 2)
+    paths = _mag_paths(expected, divisor)
     _check(
-        expected in ("shadow", "fifo")
-        and 1 <= divisor <= 11
-        and isinstance(trace, dict)
+        isinstance(trace, dict)
         and isinstance(guard, dict)
         and trace.get("version") == 1
-        and trace.get("path") == path
-        and guard.get("mag_fifo") == int(path == 3)
+        and trace.get("path") in paths
+        and guard.get("mag_fifo") == int(expected == "fifo")
         and trace.get("generation") == guard.get("generation") == generation
         and trace.get("session") == guard.get("session") == session
         and trace.get("flags") == guard.get("flags") == (3 if sealed else 1)
@@ -578,6 +589,14 @@ def _startup_identity(s, path, generation, session, sealed):
 
 
 def _startup_ready(s):
+    if s.get("state") == 4:
+        stage = "clear" if not s.get("clear_us") else "first observation"
+        elapsed = s.get("failed_us", 0) - s.get("start_us", 0)
+        raise ValueError(
+            f"Magnetic startup failed during {stage} after {elapsed} us "
+            f"(reason={s.get('reason')}, DOR={s.get('dor_events')}, "
+            f"recovered={s.get('dor_recoveries')}): {s}"
+        )
     _check(
         s["state"] == 3
         and s.get("reason") == s.get("failed_us") == 0
@@ -601,7 +620,8 @@ def _startup_ready(s):
 
 def wait_mag_startup(imu, status, expected, divisor, info):
     """Poll outside callbacks. Host command allowance is separate from MCU time."""
-    path = 3 if expected == "fifo" else (1 if divisor <= 3 else 2)
+    paths = _mag_paths(expected, divisor)
+    path = None
     deadline = time.monotonic() + 0.5
     while True:
         report = imu.mag_startup(status.generation)
@@ -614,6 +634,9 @@ def wait_mag_startup(imu, status, expected, divisor, info):
             ).split()
         }
         info["mag_startup_checks"] = info.get("mag_startup_checks", 0) + 1
+        if path is None:
+            _check(s["path"] in paths, f"Wrong magnetic startup path: {s}")
+            path = s["path"]
         _startup_identity(s, path, status.generation, status.session, False)
         if s["state"] in (3, 4):
             _startup_ready(s)
@@ -663,7 +686,13 @@ def _verify_mag_trace(cap, info):
     _check(
         all(
             trace[k] == start[k]
-            for k in ("start_us", "flush_reads", "flush_elapsed_us", "flush_status")
+            for k in (
+                "path",
+                "start_us",
+                "flush_reads",
+                "flush_elapsed_us",
+                "flush_status",
+            )
         ),
         "Magnetic start changed during capture",
     )

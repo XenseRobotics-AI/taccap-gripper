@@ -126,7 +126,16 @@ def test_live_page_budget_and_sealed_tail(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "expected,d,path", [("fifo", 1, 3), ("shadow", 1, 1), ("shadow", 11, 2)]
+    "expected,d,path",
+    [
+        ("fifo", 1, 3),
+        ("shadow", 1, 1),
+        ("shadow", 4, 1),
+        ("shadow", 4, 2),
+        ("shadow", 5, 1),
+        ("shadow", 5, 2),
+        ("shadow", 11, 2),
+    ],
 )
 def test_magnetic_start_and_seal_binding(expected, d, path):
     identity = dict(generation=4, session=2**63 + 1, flags=1)
@@ -171,6 +180,11 @@ def test_magnetic_start_and_seal_binding(expected, d, path):
                 magnetic=dict(info["magnetic"], slv0_ctrl=0x89),
             ),
         )
+    if d in (4, 5):
+        with pytest.raises(ValueError, match="changed"):
+            rec._verify_mag_trace(
+                cap, dict(info, mag_trace=dict(info["mag_trace"], path=3 - path))
+            )
     wrong = "shadow" if expected == "fifo" else "fifo"
     with pytest.raises(ValueError):
         rec._verify_mag_trace(dict(cap, mag_path=wrong), info)
@@ -459,3 +473,34 @@ def test_ag_startup_freeze_and_retries():
                 rec.verify_ag_startup(dict(info, **{name: dict(a, **{k: v})}), sealed)
     with pytest.raises(ValueError, match="changed"):
         rec.verify_ag_startup(dict(info, ag_startup=dict(a, records=7)), True)
+
+
+@pytest.mark.parametrize("divisor", [4, 5])
+@pytest.mark.parametrize("path", [1, 2])
+def test_shadow_handshake_and_legacy_auto_are_bound_to_one_path(divisor, path):
+    report = _startup(path=path)
+    imu = SimpleNamespace(mag_startup=lambda g: SimpleNamespace(**report))
+    info = {}
+    rec.wait_mag_startup(imu, SimpleNamespace(**report), "shadow", divisor, info)
+    assert info["initial_mag_startup"]["path"] == path
+
+
+def test_magnetic_handshake_cannot_change_path_during_startup():
+    pages = iter([_startup(state=2, ready_us=0), _startup(path=2)])
+    imu = SimpleNamespace(mag_startup=lambda g: SimpleNamespace(**next(pages)))
+    with pytest.raises(ValueError, match="state or session"):
+        rec.wait_mag_startup(imu, SimpleNamespace(**_startup()), "shadow", 4, {})
+    assert not list(pages)
+
+
+@pytest.mark.parametrize("cleared,stage", [(0, "clear"), (12000, "first observation")])
+def test_startup_failure_reports_which_stage_timed_out(cleared, stage):
+    report = _startup(state=4, clear_us=cleared, reason=7, failed_us=62851, ready_us=0)
+    with pytest.raises(ValueError, match=f"during {stage} after 52851 us"):
+        rec._startup_ready(report)
+
+
+def test_reject_inconsistent_live_path_before_accepting_samples():
+    imu = SimpleNamespace(mag_startup=lambda g: SimpleNamespace(**_startup(path=1)))
+    with pytest.raises(ValueError, match="startup path"):
+        rec.wait_mag_startup(imu, SimpleNamespace(**_startup()), "shadow", 6, {})
