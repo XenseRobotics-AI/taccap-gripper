@@ -500,10 +500,11 @@ def test_startup_failure_reports_which_stage_timed_out(cleared, stage):
         rec._startup_ready(report)
 
 
-def test_reject_inconsistent_live_path_before_accepting_samples():
-    imu = SimpleNamespace(mag_startup=lambda g: SimpleNamespace(**_startup(path=1)))
+@pytest.mark.parametrize("divisor,path", [(1, 2), (3, 2), (6, 3), (11, 0)])
+def test_reject_inconsistent_live_path_before_accepting_samples(divisor, path):
+    imu = SimpleNamespace(mag_startup=lambda g: SimpleNamespace(**_startup(path=path)))
     with pytest.raises(ValueError, match="startup path"):
-        rec.wait_mag_startup(imu, SimpleNamespace(**_startup()), "shadow", 6, {})
+        rec.wait_mag_startup(imu, SimpleNamespace(**_startup()), "shadow", divisor, {})
 
 
 def _transaction(**override):
@@ -635,3 +636,36 @@ def test_rejected_transaction_keeps_first_evidence(step, detail, why):
             imu, SimpleNamespace(**start), "shadow", 4, info, require_io=True
         )
     assert info["initial_mag_io"] == page and info["initial_mag_startup"] == start
+
+
+@pytest.mark.parametrize("divisor", range(4, 12))
+@pytest.mark.parametrize("path", [1, 2])
+def test_shadow_read_schedule_is_proved_by_both_snapshots(divisor, path):
+    startup = _startup(path=path)
+    page = _transaction(
+        path=path,
+        divisor=divisor,
+        valid=21 if path == 1 else 29,
+        slv0_ctrl=129 if path == 1 else 137,
+        empty_reads=0 if path == 1 else 6,
+    )
+    info = dict(initial_mag_startup=startup, initial_mag_io=page)
+    rec.verify_mag_io(info, divisor, False)
+    info.update(
+        mag_startup=dict(startup, flags=3),
+        mag_io=dict(page, flags=3, accepted=5),
+        magnetic=dict(observations=5, published=5),
+    )
+    rec.verify_mag_io(info, divisor, True)
+    bad = dict(page, slv0_ctrl=129, valid=29)
+    with pytest.raises(ValueError):
+        rec.verify_mag_io(dict(info, initial_mag_io=bad), divisor, False)
+    # A self-consistent but different path at seal must not be accepted.
+    other = 3 - path
+    change = dict(
+        info,
+        mag_startup=dict(startup, path=other, flags=3),
+        mag_io=dict(info["mag_io"], path=other, slv0_ctrl=137, valid=29),
+    )
+    with pytest.raises(ValueError, match="startup changed"):
+        rec.verify_mag_io(change, divisor, True)

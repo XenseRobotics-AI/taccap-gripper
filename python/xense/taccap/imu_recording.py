@@ -550,11 +550,9 @@ def _mag_paths(expected, divisor):
     )
     if expected == "fifo":
         return (3,)
-    # Current shadow builds and early V3 use automatic reads from d=4.
-    # Allow either implementation on d=4/5, never a transition within a run.
-    if divisor <= 3:
-        return (1,)
-    return (1, 2) if divisor <= 5 else (2,)
+    # D4..11 can be status-gated (current) or continuous (legacy).
+    # Bind all pages to the actual firmware path, not the requested divider.
+    return (1,) if divisor <= 3 else (1, 2)
 
 
 def verify_mag_path(trace, guard, expected, divisor, generation, session, sealed):
@@ -658,7 +656,8 @@ def verify_mag_io(info, divisor, sealed):
         and io.get("generation") == s["generation"]
         and io.get("session") == s["session"]
         and io.get("flags") == s["flags"] == (3 if sealed else 1)
-        and io.get("path") == s["path"] == (1 if divisor <= 3 else 2)
+        and io.get("path") == s["path"]
+        and io["path"] in _mag_paths("shadow", divisor)
         and 0 <= detail < len(_MAG_IO_NAMES)
         and 1 <= step < len(_MAG_IO_STEPS)
         and 0
@@ -695,7 +694,10 @@ def verify_mag_io(info, divisor, sealed):
             )
         )
         and (checks != 2 or io.get("first_mode") == io.get("second_mode") == 8)
-        and (divisor <= 3 or (io.get("slv0_ctrl") == 0x89 and io["valid"] & 8))
+        and (
+            (io.get("slv0_ctrl") == 0x89 and (io["path"] == 1 or io["valid"] & 8))
+            or (io["path"] == 1 and io.get("slv0_ctrl") == 0x81 and not io["valid"] & 8)
+        )
         and 0 <= io.get("empty_reads", -1) <= io.get("full_reads", -1)
         and 0 <= io.get("accepted", -1) <= io["full_reads"] - io["empty_reads"],
         f"Unverified magnetic mode or counters: {io}",
@@ -707,6 +709,10 @@ def verify_mag_io(info, divisor, sealed):
             all(
                 io[k] == start[k]
                 for k in (
+                    "path",
+                    "divisor",
+                    "session",
+                    "generation",
                     "begin_us",
                     "mode_us",
                     "flush_us",
