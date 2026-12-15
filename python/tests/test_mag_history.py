@@ -504,3 +504,134 @@ def test_reject_inconsistent_live_path_before_accepting_samples():
     imu = SimpleNamespace(mag_startup=lambda g: SimpleNamespace(**_startup(path=1)))
     with pytest.raises(ValueError, match="startup path"):
         rec.wait_mag_startup(imu, SimpleNamespace(**_startup()), "shadow", 6, {})
+
+
+def _transaction(**override):
+    page = dict(
+        version=1,
+        flags=1,
+        path=2,
+        divisor=4,
+        generation=42,
+        session=2**63 + 1,
+        begin_us=100,
+        mode_us=5000,
+        flush_us=10000,
+        event_us=0,
+        full_reads=11,
+        empty_reads=6,
+        accepted=4,
+        detail=0,
+        step=5,
+        checks=2,
+        writes=0,
+        mst_status=64,
+        slv4_ctrl=0,
+        slv4_di=0,
+        slv4_reg=24,
+        st1=1,
+        st2=0,
+        slv0_ctrl=137,
+        mode=8,
+        first_mode=8,
+        second_mode=8,
+        cross_mode=0,
+        who=9,
+        poll_status=0,
+        valid=29,
+        reserved=0,
+    )
+    return dict(page, **override)
+
+
+def test_exclusive_mode_probe_and_seal():
+    assert callable(t.IMU.mag_io)
+    page = _transaction(first_mode=0, second_mode=0, writes=2, checks=4, valid=31)
+    start = _startup(path=2)
+    imu = SimpleNamespace(
+        mag_startup=lambda g: SimpleNamespace(**start),
+        mag_io=lambda g: SimpleNamespace(**page),
+    )
+    info = {}
+    rec.wait_mag_startup(
+        imu, SimpleNamespace(**start), "shadow", 4, info, require_io=True
+    )
+    assert info["initial_mag_io"] == page
+    sealed = dict(page, flags=3, full_reads=45, accepted=20)
+    info.update(
+        mag_startup=dict(start, flags=3),
+        mag_io=sealed,
+        magnetic=dict(observations=20, published=20),
+    )
+    rec.verify_mag_io(info, 4, True)
+    for bad in (
+        dict(accepted=19),
+        dict(checks=5),
+        dict(empty_reads=4),
+        dict(mode_us=5020),
+        dict(who=0),
+    ):
+        with pytest.raises(ValueError):
+            rec.verify_mag_io(dict(info, mag_io=dict(sealed, **bad)), 4, True)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(session=4),
+        dict(generation=2),
+        dict(divisor=1),
+        dict(mode=0),
+        dict(flags=3),
+        dict(valid=21),
+        dict(step=2),
+        dict(path=1),
+        dict(mst_status=0),
+        dict(mst_status=80),
+        dict(first_mode=0),
+        dict(writes=1),
+        dict(writes=2, checks=4),
+        dict(flush_us=12000),
+        dict(slv0_ctrl=129),
+        dict(slv4_ctrl=128),
+        dict(poll_status=1),
+        dict(accepted=6),
+    ],
+)
+def test_magnetic_transaction_rejects_conflicting_data(change):
+    with pytest.raises(ValueError):
+        rec.verify_mag_io(
+            dict(
+                initial_mag_startup=_startup(path=2),
+                initial_mag_io=_transaction(**change),
+            ),
+            4,
+            False,
+        )
+
+
+@pytest.mark.parametrize(
+    "step,detail,why",
+    [
+        (1, 4, "unstable mode"),
+        (1, 2, "completion"),
+        (2, 5, "mode verification"),
+        (4, 12, "startup timeout"),
+        (5, 6, "live DOR"),
+        (5, 10, "missing clear"),
+        (5, 11, "request timeout"),
+    ],
+)
+def test_rejected_transaction_keeps_first_evidence(step, detail, why):
+    start = _startup(path=2, state=4, reason=3, ready_us=0, clear_us=0, failed_us=10000)
+    page = _transaction(step=step, detail=detail, event_us=4100)
+    imu = SimpleNamespace(
+        mag_startup=lambda g: SimpleNamespace(**start),
+        mag_io=lambda g: SimpleNamespace(**page),
+    )
+    info = {}
+    with pytest.raises(ValueError, match=why):
+        rec.wait_mag_startup(
+            imu, SimpleNamespace(**start), "shadow", 4, info, require_io=True
+        )
+    assert info["initial_mag_io"] == page and info["initial_mag_startup"] == start

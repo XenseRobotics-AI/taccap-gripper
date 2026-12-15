@@ -217,6 +217,7 @@ CameraFrame = _taccap_native.CameraFrame
 IMU = _taccap_native.IMU
 NativeImuStatus = _taccap_native.NativeImuStatus
 ImuAgStartup = _taccap_native.ImuAgStartup
+ImuMagIo = _taccap_native.ImuMagIo
 ImuMagStartup = _taccap_native.ImuMagStartup
 ImuMagTrace = _taccap_native.ImuMagTrace
 ImuGuardTrace = _taccap_native.ImuGuardTrace
@@ -387,6 +388,7 @@ __all__ = [
     "IMU",
     "NativeImuStatus",
     "ImuAgStartup",
+    "ImuMagIo",
     "ImuMagStartup",
     "ImuMagTrace",
     "ImuGuardTrace",

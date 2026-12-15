@@ -156,6 +156,40 @@ void bind_sensors(py::module_& m) {
         .def_readonly("first_reason", &AgStartup::first_reason)
         .def_readonly("last_reason", &AgStartup::last_reason)
         .def_readonly("reserved", &AgStartup::reserved);
+    using MagIo = protocol::ImuMagIo;
+    py::class_<MagIo>(m, "ImuMagIo")
+        .def_readonly("version", &MagIo::version)
+        .def_readonly("path", &MagIo::path)
+        .def_readonly("flags", &MagIo::flags)
+        .def_readonly("generation", &MagIo::generation)
+        .def_readonly("session", &MagIo::session)
+        .def_readonly("begin_us", &MagIo::begin_us)
+        .def_readonly("mode_us", &MagIo::mode_us)
+        .def_readonly("flush_us", &MagIo::flush_us)
+        .def_readonly("event_us", &MagIo::event_us)
+        .def_readonly("full_reads", &MagIo::full_reads)
+        .def_readonly("empty_reads", &MagIo::empty_reads)
+        .def_readonly("accepted", &MagIo::accepted)
+        .def_readonly("detail", &MagIo::detail)
+        .def_readonly("step", &MagIo::step)
+        .def_readonly("checks", &MagIo::checks)
+        .def_readonly("writes", &MagIo::writes)
+        .def_readonly("mst_status", &MagIo::mst_status)
+        .def_readonly("slv4_ctrl", &MagIo::slv4_ctrl)
+        .def_readonly("slv4_di", &MagIo::slv4_di)
+        .def_readonly("slv4_reg", &MagIo::slv4_reg)
+        .def_readonly("st1", &MagIo::st1)
+        .def_readonly("st2", &MagIo::st2)
+        .def_readonly("slv0_ctrl", &MagIo::slv0_ctrl)
+        .def_readonly("mode", &MagIo::mode)
+        .def_readonly("first_mode", &MagIo::first_mode)
+        .def_readonly("second_mode", &MagIo::second_mode)
+        .def_readonly("cross_mode", &MagIo::cross_mode)
+        .def_readonly("who", &MagIo::who)
+        .def_readonly("poll_status", &MagIo::poll_status)
+        .def_readonly("valid", &MagIo::valid)
+        .def_readonly("divisor", &MagIo::divisor)
+        .def_readonly("reserved", &MagIo::reserved);
     using MagStartup = protocol::ImuMagStartup;
     py::class_<MagStartup>(m, "ImuMagStartup")
         .def_readonly("version", &MagStartup::version)
@@ -368,6 +402,8 @@ void bind_sensors(py::module_& m) {
         .def("ag_startup", &IMU::ag_startup, py::arg("generation"),
              py::call_guard<py::gil_scoped_release>(),
              "Read optional six-axis qualification and pre-publication recovery diagnostics.")
+        .def("mag_io", &IMU::mag_io, py::arg("generation"),
+             "Read the optional per-generation magnetic bus and window diagnostics.")
         .def("mag_startup", &IMU::mag_startup, py::arg("generation"),
              py::call_guard<py::gil_scoped_release>(),
              "Read optional startup state, quarantine and DOR episodes outside callbacks.")

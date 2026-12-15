@@ -550,7 +550,7 @@ def _mag_paths(expected, divisor):
     )
     if expected == "fifo":
         return (3,)
-    # V3 before two-slot completion runs automatic shadow from d=4.
+    # Current shadow builds and early V3 use automatic reads from d=4.
     # Allow either implementation on d=4/5, never a transition within a run.
     if divisor <= 3:
         return (1,)
@@ -618,7 +618,119 @@ def _startup_ready(s):
     )
 
 
-def wait_mag_startup(imu, status, expected, divisor, info):
+_MAG_IO_NAMES = (
+    "ok",
+    "identity",
+    "completion",
+    "aux bus",
+    "unstable mode",
+    "mode verification",
+    "live DOR",
+    "overflow",
+    "duplicate window",
+    "gap",
+    "missing clear",
+    "request timeout",
+    "startup timeout",
+    "retry limit",
+)
+_MAG_IO_STEPS = (
+    "unknown",
+    "mode probe",
+    "mode recovery",
+    "pre-read",
+    "first sample",
+    "live",
+)
+
+
+def verify_mag_io(info, divisor, sealed):
+    """Check an explicitly requested A-path transaction snapshot against the same generation."""
+    prefix = "" if sealed else "initial_"
+    s = info[prefix + "mag_startup"]
+    io = info.get(prefix + "mag_io")
+    _check(isinstance(io, dict), "Missing magnetic I/O evidence")
+    detail, step = io.get("detail", -1), io.get("step", -1)
+    _check(
+        io.get("version") == 1
+        and io.get("divisor") == divisor
+        and 1 <= divisor <= 11
+        and io.get("generation") == s["generation"]
+        and io.get("session") == s["session"]
+        and io.get("flags") == s["flags"] == (3 if sealed else 1)
+        and io.get("path") == s["path"] == (1 if divisor <= 3 else 2)
+        and 0 <= detail < len(_MAG_IO_NAMES)
+        and 1 <= step < len(_MAG_IO_STEPS)
+        and 0
+        < io.get("begin_us", 0)
+        <= io.get("mode_us", 0)
+        <= io.get("flush_us", 0)
+        == s["start_us"],
+        f"Wrong magnetic I/O identity or timeline: {io}",
+    )
+    if detail:
+        raise ValueError(
+            f"Magnetic I/O failed during {_MAG_IO_STEPS[step]} ({_MAG_IO_NAMES[detail]}) "
+            f"at {io['event_us'] - io['begin_us']} us from configuration: {io}"
+        )
+    writes, checks = io.get("writes"), io.get("checks", 0)
+    _check(
+        not io.get("event_us", -1)
+        and step in (4, 5)
+        and io.get("valid", 0) & 21 == 21
+        and not io["valid"] & ~31
+        and io.get("mode") == 8
+        and io.get("who") == 9
+        and io.get("slv4_reg") == 0x18
+        and io.get("mst_status", 0) & 0x71 == 0x40
+        and not io.get("slv4_ctrl", -1) & 0x80
+        and not io.get("poll_status", -1) & 0x21
+        and (
+            (writes == 0 and not io["valid"] & 2 and 2 <= checks <= 4)
+            or (
+                writes == 2
+                and io["valid"] & 2
+                and 4 <= checks <= 8
+                and io.get("cross_mode") in (0, 1, 2, 4, 6)
+            )
+        )
+        and (checks != 2 or io.get("first_mode") == io.get("second_mode") == 8)
+        and (divisor <= 3 or (io.get("slv0_ctrl") == 0x89 and io["valid"] & 8))
+        and 0 <= io.get("empty_reads", -1) <= io.get("full_reads", -1)
+        and 0 <= io.get("accepted", -1) <= io["full_reads"] - io["empty_reads"],
+        f"Unverified magnetic mode or counters: {io}",
+    )
+    if sealed:
+        start = info["initial_mag_io"]
+        m = info["magnetic"]
+        _check(
+            all(
+                io[k] == start[k]
+                for k in (
+                    "begin_us",
+                    "mode_us",
+                    "flush_us",
+                    "checks",
+                    "writes",
+                    "first_mode",
+                    "second_mode",
+                    "cross_mode",
+                    "who",
+                    "mst_status",
+                    "slv4_ctrl",
+                    "slv4_reg",
+                    "slv4_di",
+                )
+            )
+            and all(
+                io[k] >= start[k] for k in ("full_reads", "empty_reads", "accepted")
+            )
+            and io["accepted"] == m["observations"] == m["published"] > 0,
+            "Magnetic I/O startup changed or counts differ at seal",
+        )
+
+
+def wait_mag_startup(imu, status, expected, divisor, info, *, require_io=False):
     """Poll outside callbacks. Host command allowance is separate from MCU time."""
     paths = _mag_paths(expected, divisor)
     path = None
@@ -639,6 +751,14 @@ def wait_mag_startup(imu, status, expected, divisor, info):
             path = s["path"]
         _startup_identity(s, path, status.generation, status.session, False)
         if s["state"] in (3, 4):
+            if require_io:
+                page = imu.mag_io(status.generation)
+                info["initial_mag_io"] = {
+                    k: getattr(page, k)
+                    for k in dir(page)
+                    if not k.startswith("_") and isinstance(getattr(page, k), int)
+                }
+                verify_mag_io(info, divisor, False)
             _startup_ready(s)
             return
         _check(time.monotonic() < deadline, f"Magnetic startup timed out: {s}")
@@ -681,6 +801,8 @@ def _verify_mag_trace(cap, info):
             sealed,
         )
         if cap.get("require_mag_startup"):
+            if cap.get("require_mag_io"):
+                verify_mag_io(info, b["divisor"], sealed)
             verify_mag_startup(info, sealed)
     start, trace = info["initial_mag_trace"], info["mag_trace"]
     _check(
@@ -958,6 +1080,12 @@ def _verify_segment(cap, role, *, verify_shared_rate=False):
             or (strict and cap.get("require_mag_history") is True and "mag_path" in cap)
         ),
         "Magnetic startup requires strict history and path",
+    )
+    require_io = cap.get("require_mag_io", False)
+    _check(
+        type(require_io) is bool
+        and (not require_io or (startup and cap["mag_path"] == "shadow")),
+        "Magnetic I/O requires verified shadow startup",
     )
     if d.get("model_records") and "warmup" in b:
         _check(
@@ -1380,6 +1508,9 @@ def export_wrist(
                 item["mag_path"] = capture["mag_path"]
                 if capture.get("require_mag_startup"):
                     q["mag_startup"] = info["mag_startup"]
+                    if capture.get("require_mag_io"):
+                        q["mag_io"] = info["mag_io"]
+                        item["mag_io"] = info["mag_io"]
                     item["mag_startup"] = info["mag_startup"]
             if "guard_trace" in info:
                 guard = q["guard_trace"] = info["guard_trace"]

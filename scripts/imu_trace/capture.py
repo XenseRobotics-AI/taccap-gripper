@@ -46,6 +46,34 @@ def read_profile(g, info):
     return dict(fields(r), profile=fields(r.profile))
 
 
+def inspect_device(stack, config, role):
+    i, cls = {"master": (1, t.LeaderGripper), "slave": (2, t.FollowerGripper)}[role]
+    spec = config[role]
+    g = stack.enter_context(cls(mcu_device=spec["port"], open_cameras=False))
+    require(
+        g.firmware_sn == spec["sn"] and g.ota.get_status().state == 0,
+        "Wrong device or OTA in progress",
+    )
+    if config.get("require_mag_history", False):
+        require(g.imu.supports_mag_history(), "No native magnetic history support")
+    if "imu_profile" in config:
+        require(g.imu.supports_profile(), "Firmware lacks native profile support")
+    trace = g.imu.native_trace()
+    require(
+        trace.role == i and trace.build_id == rec.expected_firmware(config, role),
+        "Wrong firmware build or role",
+    )
+    sample = g.imu.read_once_v3(timeout_ms=500)
+    require(
+        sample.timestamp_valid
+        and sample.valid_flag & 3 == 3
+        and (sample.accel_fs, sample.gyro_fs) == (2, 3),
+        "Expected +/-8 g and +/-2000 dps V3",
+    )
+    require(g.native_imu_status().version == 1, "Unknown native status")
+    return g
+
+
 def inspect_pair(stack, config):
     ports = [
         str(Path(config[r][key]).resolve(strict=True))
@@ -59,38 +87,21 @@ def inspect_pair(stack, config):
         "Device busy or fuser failed",
     )
     dev = {}
-    for i, (role, cls) in enumerate(
-        (("master", t.LeaderGripper), ("slave", t.FollowerGripper)), 1
-    ):
+    for role in ("master", "slave"):
         spec = config[role]
         require(
             spec["camera_serial"] and spec["camera_serial"] in Path(spec["video"]).name,
             "Use the serial-specific camera path under /dev/v4l/by-id",
         )
-        g = stack.enter_context(cls(mcu_device=spec["port"], open_cameras=False))
-        require(
-            g.firmware_sn == spec["sn"] and g.ota.get_status().state == 0,
-            "Wrong device or OTA in progress",
-        )
-        if config.get("require_mag_history", False):
-            require(g.imu.supports_mag_history(), "No native magnetic history support")
-        if "imu_profile" in config:
-            require(g.imu.supports_profile(), "Firmware lacks native profile support")
-        trace = g.imu.native_trace()
-        require(
-            trace.role == i and trace.build_id == rec.expected_firmware(config, role),
-            "Wrong firmware build or role",
-        )
-        sample = g.imu.read_once_v3(timeout_ms=500)
-        require(
-            sample.timestamp_valid
-            and sample.valid_flag & 3 == 3
-            and (sample.accel_fs, sample.gyro_fs) == (2, 3),
-            "Expected +/-8 g and +/-2000 dps V3",
-        )
-        require(g.native_imu_status().version == 1, "Unknown native status")
+        g = inspect_device(stack, config, role)
         dev[role] = g
-        print(role, g.firmware_sn, trace.build_id, spec["video"], flush=True)
+        print(
+            role,
+            g.firmware_sn,
+            rec.expected_firmware(config, role),
+            spec["video"],
+            flush=True,
+        )
     return dev
 
 
@@ -269,6 +280,14 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
     )
     if startup:
         cap["require_mag_startup"] = True
+    check_io = config.get("require_mag_io", False)
+    require(
+        type(check_io) is bool
+        and (not check_io or (startup and cap["mag_path"] == "shadow")),
+        "Magnetic I/O requires verified shadow startup",
+    )
+    if check_io:
+        cap["require_mag_io"] = True
     for key in ("require_ag_startup", "require_frame_gate", "strict_mag_gaps"):
         option = config.get(key, False)
         require(
@@ -329,7 +348,14 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             f"{r} requires active TIM1 capture and live guard",
                         )
                     if startup:
-                        rec.wait_mag_startup(g.imu, status, cap["mag_path"], d, cap[r])
+                        rec.wait_mag_startup(
+                            g.imu,
+                            status,
+                            cap["mag_path"],
+                            d,
+                            cap[r],
+                            require_io=check_io,
+                        )
                     if "mag_path" in cap:
                         initial = cap[r]["initial_mag_trace"] = fields(
                             g.imu.mag_trace(status.generation)
@@ -592,8 +618,14 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                         info["mag_startup"] = fields(
                             g.imu.mag_startup(info["finish"]["generation"])
                         )
+                    if check_io:
+                        info["mag_io"] = fields(
+                            g.imu.mag_io(info["finish"]["generation"])
+                        )
                     if magnetic:
                         info["magnetic"] = mag_writers[r].drain(g.imu, sealed=True)
+                    if check_io:
+                        rec.verify_mag_io(info, d, True)
                     if profile is not None:
                         info["final_profile"] = read_profile(g, info)
                     info["trace"] = fields(
@@ -619,6 +651,13 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     pump.close()
                 for r in started:
                     g = dev[r]
+                    if check_io:
+                        try:
+                            cap[r]["failure_mag_io"] = fields(
+                                g.imu.mag_io(cap[r]["start"]["generation"])
+                            )
+                        except Exception as exc:
+                            cap[r]["mag_io_error"] = str(exc)
                     try:
                         cap[r]["interrupted"] = fields(g.native_imu_status())
                         if qualified:

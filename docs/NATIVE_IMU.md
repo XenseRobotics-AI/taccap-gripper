@@ -261,11 +261,15 @@ cursor = page.next_cursor
 
 磁场启动失败时，SDK 使用 MCU 的 `failed_us - start_us` 报告耗时。尚未建立清理基准时报告 `clear`，已有基准时报告 `first observation`。原因码、DOR 事件和解除次数以原始快照为准。原因 7 可以表示 50 ms 到期或用尽隔离次数，不能直接推断丢样数量。运行期发生 DOR 即使自行恢复仍拒收严格磁场记录。
 
-在 `strict_imu`、`require_mag_history` 均为 true 的配置中，可选填 `"mag_path": "shadow"`（A）或 `"mag_path": "fifo"`（B）。A 在分频 1–3 走门控，6–11 走自动整组影子。分频 4–5 兼容旧版自动整组（路径 2）和新版带 SLV4 确认的门控（路径 1）。同一次启动、初始快照和封口的路径必须一致。新版送测时应确认 D4 与 D5 均为路径 1。B 要求专用实验固件。两组保持双 TIM1 和 V3。切换到 B 组还会改变部分档位的读取调度，无法单独归因于 FIFO。先比较同一滤波档的启动记录，再比较各分频、长尾延迟、六轴连续性及从爪控制周期。固件提交号相同也需核验实际路径。
+在 `strict_imu`、`require_mag_history` 均为 true 的配置中，可选填 `"mag_path": "shadow"`（A）或 `"mag_path": "fifo"`（B）。A 在分频 1–3 走门控，4–11 走自动整组影子。复读历史档案时分频 4–5 仍接受旧的 SLV4 门控（路径 1）。同一次启动、初始快照和封口的路径必须一致。新 A 组 D4、D5 在启用事务校验时必须为路径 2。B 要求专用实验固件。两组保持双 TIM1 和 V3。切换到 B 组还会改变部分档位的读取调度，无法单独归因于 FIFO。先比较同一滤波档的启动记录，再比较各分频、长尾延迟、六轴连续性及从爪控制周期。固件提交号相同也需核验实际路径。
 
 - 可在上述配置中显式加入 `"require_mag_startup": true`。此时在启动相机前分别查询两爪 `imu.mag_startup(generation)`（可选的 `0x1A` 操作 9），核对路径、会话和代次，等到首条有效观测且读到可发布的磁场历史。未开启此选项的 V3 采集及旧数据复读不依赖操作 9。显式请求时若固件不支持，拒收并保留错误，不静默降级。
 - `state` 取 1 清理、2 等新观测、3 已接纳、4 本代启动失败。MCU 从预读结束起要求在 50 ms 内接纳，期间最多退回清理三次。SDK 的状态轮询和等待首条历史分别设 500 ms、250 ms 主机等待预算，单条命令有独立超时。六轴 READY 不能替代磁场就绪。
 - `initial_mag_startup`、`mag_startup` 分别是开启与封口快照，失败时尽量保存 `failure_mag_startup`。核对 `ready_us` 与操作 8 的 `first_sample_us`，检查启动证据未被改写。启动期 `dor_polls` 为命中次数，`dor_events` 为连续异常段数，须全部恢复。运行期 `live_events` 非零即使随后恢复也不能通过磁场验收。通过后在 quality.json 与 metadata.json 中保留诊断。
+- 新版 A 组可在要求启动证据时加上 `"require_mag_io": true`。此时通过 `imu.mag_io(generation)` 查询 0x1A 操作 11，记录 `initial_mag_io`、`mag_io` 或尽力保留 `failure_mag_io`。默认关闭，原有 V3 客户端和历史档案不要求此操作。启用后，老版本不支持时明确失败。
+- 首错的 `step` 为 1 模式、2 受控重配、3 预读、4 首样或 5 运行。详因 `detail` 为 1 身份、2 完成确认、3 总线、4 模式冲突、5 重配未生效、6 DOR、7 HOFL、8 重复疑点、9 空档、10 清除未确认、11 请求超时、12 启动超时、13 重试耗尽。0 表示没有锁存错误。valid 的低五位从低到高分别标记 DI、交叉模式、ST1、ST2 和模式验证。用 event_us 与 begin_us 之差定位预读前失败，旧版操作 9 的 0 µs 无法证明总线错误。
+- 运行期间只读 SLV0 影子。封口时核对启动证据未变，accepted 与观测、发布和原始磁场 CSV 行数一致。full_reads、empty_reads 包含预热。未上报的物理转换不能单靠这些软件计数证明。磁场时标仍为 MCU 观测时间。
+- 静置诊断命令为 `python scripts/imu_trace/diagnose.py devices.json 结果目录`。使用同版 SDK 和上述 A 组严格配置，仅依次打开主爪、从爪串口，分别跑 D4、D5、D3、D4，每段 6 秒。任一设备失败时保留原始记录和可读故障页，继续检查另一台。整个命令只要有一台失败就返回非零。Ctrl+C 停止后续测试。该诊断不替代双路相机联测、完整短测和长测。
 - 单独测六轴可显式指定 `"six_axis_only": true`，需 strict_imu 开启且 require_mag_history 关闭。仍核对六轴、配置、身份和所选路径，仅跳过对磁场更新的要求。该结果不能作为磁场验收证据。
 - 新接口 `imu.mag_trace(generation)` 对应 `0x1A` 操作 8。未指定 mag_path 的脚本不发送该查询，可复读旧记录。显式要求该证据时，老固件不支持、路径不符、换代或封口不一致都会拒收。
 - `initial_mag_trace` 和 `mag_trace` 保存启动与封口快照。启动状态并集可能包含已隔离的 DOR。运行期 DOR、HOFL、总线错误、读取歧义和启动隔离失败仍会使磁场验收失败。比较 `window_us - previous_us` 和 `window_us - request_us` 时需确认对应时刻非零。前者为观测窗口，后者为请求耗时。

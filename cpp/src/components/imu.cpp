@@ -110,6 +110,27 @@ protocol::ImuAgStartup IMU::ag_startup(uint32_t generation) {
     return s;
 }
 
+protocol::ImuMagIo IMU::mag_io(uint32_t generation) {
+    if (!generation) throw ProtocolError("Magnetic I/O requires a generation");
+    std::vector<uint8_t> req(5);
+    req[0] = 11;
+    std::memcpy(req.data() + 1, &generation, sizeof(generation));
+    auto ack = t_.send_cmd(protocol::Cmd::NativeImuStatus, req, std::chrono::milliseconds(250));
+    protocol::ImuMagIo s{};
+    if (ack.is_nack || ack.data.size() != sizeof(s))
+        throw ProtocolError("Magnetic I/O unsupported or malformed");
+    std::memcpy(&s, ack.data.data(), sizeof(s));
+    if (s.version != 1 || s.path < 1 || s.path > 3 || s.generation != generation ||
+        !(s.flags & protocol::NativeImuFlag::Ready) || (s.flags & ~7u) || !s.session ||
+        !s.divisor || s.divisor > 11 || s.reserved || s.detail > 13 || s.step > 5 ||
+        (s.valid & ~31u) || s.writes > 2 || s.empty_reads > s.full_reads ||
+        (s.path != 3 && s.accepted > s.full_reads) || (s.valid & 16u && s.mode != 8) ||
+        !s.begin_us || s.mode_us < s.begin_us || s.flush_us < s.mode_us ||
+        bool(s.detail) != bool(s.event_us) || (s.event_us && s.event_us < s.begin_us))
+        throw ProtocolError("Invalid magnetic I/O evidence");
+    return s;
+}
+
 protocol::ImuMagStartup IMU::mag_startup(uint32_t generation) {
     if (!generation) throw ProtocolError("Magnetic startup requires a generation");
     std::vector<uint8_t> req(5);

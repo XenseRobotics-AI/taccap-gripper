@@ -70,6 +70,7 @@ STRUCT_MAP = {
     "imu_mag_record_t": "MagRecord",
     "native_imu_status_t": "NativeImuStatus",
     "imu_ag_startup_t": "ImuAgStartup",
+    "imu_mag_io_t": "ImuMagIo",
     "imu_mag_startup_t": "ImuMagStartup",
     "imu_mag_trace_t": "ImuMagTrace",
     "imu_guard_trace_t": "ImuGuardTrace",
@@ -269,6 +270,17 @@ CONSTANT_MAP = [
             "version path flags generation session start_us clear_us ready_us failed_us "
             "startup_polls dor_polls dor_events dor_recoveries live_events live_recoveries "
             "state reason startup_status retries"
+        ).split()
+    ],
+    *[
+        (f"offsetof(imu_mag_io_t, {field})", f"offsetof(tp::ImuMagIo, {field})")
+        for field in (
+            "version path flags generation session begin_us "
+            "mode_us flush_us event_us full_reads empty_reads accepted "
+            "detail step checks writes mst_status slv4_ctrl "
+            "slv4_di slv4_reg st1 st2 slv0_ctrl mode "
+            "first_mode second_mode cross_mode who poll_status valid "
+            "divisor reserved "
         ).split()
     ],
     # 0x1A Native IMU v1. Include offsets to catch same-size field changes.

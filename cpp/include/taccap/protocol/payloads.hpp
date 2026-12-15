@@ -1228,6 +1228,21 @@ struct ImuAgStartup {
 };
 static_assert(sizeof(ImuAgStartup) == 64);
 
+// Optional 0x1A op 11. First failure plus cumulative owner counters.
+struct ImuMagIo {
+    uint8_t version, path;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session, begin_us, mode_us, flush_us, event_us;
+    uint32_t full_reads, empty_reads, accepted;
+    uint8_t detail, step, checks, writes;
+    uint8_t mst_status, slv4_ctrl, slv4_di, slv4_reg;
+    uint8_t st1, st2, slv0_ctrl, mode;
+    uint8_t first_mode, second_mode, cross_mode, who;
+    uint8_t poll_status, valid, divisor, reserved;
+};
+static_assert(sizeof(ImuMagIo) == 80);
+
 // Optional 0x1A op 9. State 1 clearing, 2 awaiting first sample,
 // 3 ready, 4 failed. Independent of the native A/G READY flag.
 struct ImuMagStartup {
