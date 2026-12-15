@@ -142,6 +142,19 @@ struct FakeNativeImu {
         if (f.payload.size() != 5) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
         uint32_t generation;
         std::memcpy(&generation, f.payload.data()+1, 4);
+        if (f.payload[0] == 10) {
+            if (!trace_enabled) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
+            tp::ImuAgStartup t{};
+            t.version=1; t.flags=s.flags; t.state=2; t.attempts=2;
+            t.first_reason=t.last_reason=16; t.fifo_errors=1;
+            t.generation=s.generation; t.session=s.session; t.start_us=12;
+            t.first_fault_us=3000; t.ready_us=bad_trace ? 0 : 534000;
+            t.warmup=128; t.recovery_us=417883;
+            std::vector<uint8_t> bytes(sizeof(t));
+            std::memcpy(bytes.data(), &t, sizeof(t));
+            pty.send_response(f.seq, f.cmd, bytes);
+            return;
+        }
         if (f.payload[0] == 9) {
             if (!trace_enabled) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
             tp::ImuMagStartup t{};

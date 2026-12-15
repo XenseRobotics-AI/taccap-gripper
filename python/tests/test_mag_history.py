@@ -333,3 +333,129 @@ def test_first_published_conversion_and_warmup():
             writer.wait_first(FakeImu(), first_ag, ready)
     with pytest.raises(ValueError, match="coverage"):
         rec._check_first_mag(30101, 100, 30101)
+
+
+def test_mag_pumps_are_independent_and_join():
+    from threading import Event
+
+    stalled, release, caught_up = Event(), Event(), Event()
+
+    class Writer:
+        def __init__(self, blocked):
+            self.blocked = blocked
+            self.page = dict(dor=0, hofl=0, bus_errors=0, incomplete=0, unread=33)
+
+        def poll(self, imu):
+            if self.blocked:
+                stalled.set()
+                assert release.wait(3)
+            return self.page
+
+        def drain(self, imu):
+            self.page["unread"] = 0
+            caught_up.set()
+            return self.page
+
+    a = rec.MagPump(Writer(True), None, {})
+    b = None
+    try:
+        assert stalled.wait(1)
+        b = rec.MagPump(Writer(False), None, {})
+        assert caught_up.wait(1)
+        b.close()
+        assert not b.snapshot()["unread"]
+    finally:
+        release.set()
+        a.close()
+        if b:
+            b.close()
+    assert not a.worker.is_alive() and not b.worker.is_alive()
+
+    bad = FakeImu()
+    bad.dropped = 1
+    w = rec.MagWriter(io.StringIO(), SimpleNamespace(session=22, generation=1))
+    pump = rec.MagPump(w, bad, {})
+    pump.worker.join(1)
+    pump.close()
+    with pytest.raises(ValueError, match="overrun"):
+        pump.snapshot()
+
+
+@pytest.mark.parametrize("divisor", range(1, 12))
+def test_strict_observation_gap_detects_renumbered_rows(tmp_path, divisor):
+    path = tmp_path / "observations.csv"
+    limit = max(18000, 2000 * divisor)
+    finish = dict(
+        session=5,
+        generation=3,
+        sealed=True,
+        fault=False,
+        divisor=divisor,
+        first_us=100,
+        last_us=320000,
+    )
+    with path.open("w") as f:
+        imu = FakeImu()
+        imu.sealed = True
+        stats = rec.MagWriter(f, SimpleNamespace(**finish)).drain(imu, sealed=True)
+    stats["divisor"] = divisor
+    original = path.read_text()
+    for delta in (limit, limit + 1):
+        extra = delta - 10000
+        data = original
+        for index in range(10, 31):
+            old = (index + 1) * 10000
+            data = data.replace(f",{index},{old},", f",{index},{old + extra},")
+        path.write_text(data)
+        page = dict(stats, latest_us=310000 + extra, poll_us=310200 + extra)
+        end = dict(finish, last_us=310000 + extra)
+        assert rec.audit_mag(path, end, page)["suspect_gaps"] == int(delta > limit)
+        if delta == limit:
+            rec.audit_mag(path, end, page, strict=True)
+        else:
+            with pytest.raises(ValueError, match="Suspect magnetic gap"):
+                rec.audit_mag(path, end, page, strict=True)
+
+
+def test_ag_startup_freeze_and_retries():
+    assert callable(t.IMU.ag_startup)
+    assert hasattr(t.ImuAgStartup, "attempts")
+    info = {}
+    for sealed in (False, True):
+        keys = dict(flags=3 if sealed else 1, warmup=128, generation=11, session=4)
+        status = dict(keys, first_us=550000, divisor=1)
+        a = dict(
+            keys,
+            state=2,
+            version=1,
+            start_us=10000,
+            ready_us=550000,
+            fifo_errors=1,
+            attempts=2,
+            first_reason=16,
+            last_reason=16,
+            recovery_us=410000,
+            discarded=1,
+            first_fault_us=11000,
+            records=6,
+            edges=3,
+            duplicates=0,
+        )
+        info["finish" if sealed else "start"] = status
+        name = "ag_startup" if sealed else "initial_ag_startup"
+        info[name] = a
+        rec.verify_ag_startup(info, sealed)
+        for k, v in dict(
+            first_reason=0,
+            state=1,
+            ready_us=550001,
+            warmup=2,
+            recovery_us=0,
+            generation=10,
+            attempts=5,
+            fifo_errors=0,
+        ).items():
+            with pytest.raises(ValueError):
+                rec.verify_ag_startup(dict(info, **{name: dict(a, **{k: v})}), sealed)
+    with pytest.raises(ValueError, match="changed"):
+        rec.verify_ag_startup(dict(info, ag_startup=dict(a, records=7)), True)

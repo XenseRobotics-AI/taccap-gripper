@@ -733,3 +733,85 @@ def test_model_cannot_hide_unmatched_edge(tmp_path):
     slave["trace"]["drdy_missed"] = 1
     with pytest.raises(ValueError, match="DRDY"):
         rec._verify_segment(c, "slave")
+
+
+def test_dual_frame_window_rejects_first_gap_and_short_tail(tmp_path):
+    from xense.taccap import imu_recording as recorder
+
+    raw = tmp_path / "frames.csv"
+    start = 1000000000
+    window = dict(start_ns=start, seconds=4)
+    for i, (gap, n) in enumerate(((0, 120), (408035000, 120), (0, 118))):
+        with raw.open("w") as f:
+            f.write("seq,mono_ns,deque_ns,bytes,flags,error\n")
+            for j in range(n):
+                stamp = start + j * 33333333 + (gap if j else 0)
+                f.write(f"{j + 35},{stamp},{stamp},124,73729,0\n")
+        q = dict(first_ns=0, last_ns=6 * 10**9)
+        target = tmp_path / f"frame-{i}"
+        if i:
+            with pytest.raises(ValueError, match="Video interval|window"):
+                recorder._export_frames(raw, target, 0, q, window)
+        else:
+            recorder._export_frames(raw, target, 0, q, window)
+            assert q["frame_max_gap_ns"] == 33333333
+
+
+def test_live_rejects_dirty_start_before_seal():
+    from xense.taccap import imu_recording as rec
+
+    ids = dict(session=4, generation=9, flags=1)
+    status = dict(
+        ids, first_us=1000, divisor=1, read_errors=0, fifo_overflows=0, queue_drops=0
+    )
+    trace = dict(
+        ids,
+        config_valid=True,
+        reinit_count=0,
+        fifo_restarts=0,
+        spi_errors=0,
+        event_overflows=0,
+        model_records=0,
+        drdy_late=0,
+        drdy_missed=0,
+        clock_bounds=0,
+    )
+    pair = dict(
+        ids,
+        first_error=0,
+        gap_slots=0,
+        early=0,
+        late=0,
+        extra=0,
+        missing=0,
+        stalled=0,
+        after_count=0,
+    )
+    capture = dict(
+        ids,
+        arms=1,
+        source=1,
+        overcaptures=0,
+        dma_errors=0,
+        overruns=0,
+        time_errors=0,
+        pair_errors=0,
+    )
+    frame = dict(
+        trace=trace,
+        status=status,
+        pair_trace=pair,
+        capture_trace=capture,
+        guard_trace=dict(ids, edge_faults=0, config_fault=0),
+    )
+    rec.verify_live_imu(frame, status)
+    for name, k, v in [
+        ("status", "read_errors", 1),
+        ("capture_trace", "arms", 2),
+        ("trace", "reinit_count", 1),
+        ("pair_trace", "gap_slots", 469),
+    ]:
+        with pytest.raises(ValueError):
+            rec.verify_live_imu(
+                dict(frame, **{name: dict(frame[name], **{k: v})}), status
+            )

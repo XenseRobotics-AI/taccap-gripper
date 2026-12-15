@@ -4,10 +4,12 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from xense import taccap as t
@@ -107,6 +109,94 @@ def diagnostics(g):
     return dict(fields(d), imu_per_reply=list(d.imu_per_reply))
 
 
+def check_cameras(cams, warming=False):
+    for role, proc in cams.items():
+        code = proc.poll()
+        require(
+            code is None or (code == 0 and not warming),
+            f"{role} camera failed (exit={code}, warmup={warming})",
+        )
+
+
+def camera_gate(root, cams, seconds, service):
+    """Keep warmup evidence and release both processes at one future timestamp."""
+    window = {"seconds": seconds}
+    deadline = time.monotonic() + 6
+    while True:
+        check_cameras(cams, warming=True)
+        for role in cams:
+            marker = root / f"{role}.ready"
+            if role in window or not marker.exists():
+                continue
+            fields = marker.read_text().split()
+            if not fields:
+                continue
+            count, errors, stable, gap = map(int, fields)
+            require(count > stable >= 30, f"{role} camera not stable")
+            window[role] = dict(
+                count=count, errors=errors, stable=stable, max_gap_ns=gap
+            )
+        if all(role in window for role in cams):
+            break
+        require(time.monotonic() < deadline, "Camera warmup timeout")
+        service(0.05)
+    window["start_ns"] = time.monotonic_ns() + 150000000
+    signal = root / "start.tmp"
+    signal.write_text(str(window["start_ns"]))
+    signal.replace(root / "start.ns")
+    return window
+
+
+def live_record(g, start):
+    generation = start["generation"]
+    return dict(
+        status=fields(g.native_imu_status()),
+        guard_trace=fields(g.imu.guard_trace(generation)),
+        capture_trace=fields(g.imu.capture_trace(generation)),
+        pair_trace=fields(g.imu.pair_trace(generation)),
+        trace=fields(g.imu.native_trace(generation)),
+    )
+
+
+@contextmanager
+def startup_clock(cap):
+    """Keep the independent RAW reference alive through blocking MCU recovery."""
+    stop = threading.Event()
+
+    def collect():
+        while not stop.wait(0.25):
+            rec.record_raw_clock(cap)
+
+    rec.record_raw_clock(cap)
+    reader = threading.Thread(target=collect, name="startup-clock")
+    reader.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        reader.join()
+        rec.record_raw_clock(cap)
+
+
+def begin(g, profile, d, role, info, qualified):
+    try:
+        return (
+            g.start_configured_imu_v3(profile, d, 100)
+            if profile is not None
+            else g.start_native_imu_v3(d, 100)
+        )
+    except Exception as error:
+        info["start_error"] = str(error)
+        if qualified:
+            try:
+                status = g.native_imu_status()
+                info["interrupted"] = fields(status)
+                info["failure_ag_startup"] = fields(g.imu.ag_startup(status.generation))
+            except Exception as exc:
+                info["ag_startup_error"] = str(exc)
+        raise RuntimeError(f"{role} {info['sn']} IMU start failed: {error}") from error
+
+
 def capture(root, config, seconds, d, frames, images, stationary=False):
     require(
         4 <= seconds <= 5400 and 1 <= d <= 11, "Invalid duration or hardware divisor"
@@ -179,6 +269,18 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
     )
     if startup:
         cap["require_mag_startup"] = True
+    for key in ("require_ag_startup", "require_frame_gate", "strict_mag_gaps"):
+        option = config.get(key, False)
+        require(
+            type(option) is bool and (not option or cap["strict_imu"]),
+            f"{key} requires strict_imu",
+        )
+        if option:
+            cap[key] = True
+    qualified = cap.get("require_ag_startup", False)
+    gated = cap.get("require_frame_gate", False)
+    require(not cap.get("strict_mag_gaps") or magnetic, "Magnetic gaps require history")
+    pumps = {}
     mag_writers = {}
     writers = {}
     started = set()
@@ -207,13 +309,15 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
             )
             try:
                 for r, g in dev.items():
-                    status = (
-                        g.start_configured_imu_v3(profile, d, 100)
-                        if profile is not None
-                        else g.start_native_imu_v3(d, 100)
-                    )
+                    with startup_clock(cap):
+                        status = begin(g, profile, d, r, cap[r], qualified)
                     started.add(r)
                     cap[r]["start"] = fields(status)
+                    if qualified:
+                        cap[r]["initial_ag_startup"] = fields(
+                            g.imu.ag_startup(status.generation)
+                        )
+                        rec.verify_ag_startup(cap[r], False)
                     if cap["strict_imu"]:
                         guard = cap[r]["initial_guard"] = fields(
                             g.imu.guard_trace(status.generation)
@@ -261,6 +365,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             if startup
                             else mag_writers[r].poll(g.imu)
                         )
+                        pumps[r] = rec.MagPump(
+                            mag_writers[r], g.imu, cap[r]["magnetic"]
+                        )
+                        files.callback(pumps[r].close)
                     if profile is not None:
                         cap[r]["initial_profile"] = read_profile(g, cap[r])
                     if r in tim1_roles:
@@ -283,8 +391,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             return
                         time.sleep(min(remaining, 0.1 if magnetic else seconds))
                         if magnetic:
-                            for role, writer in mag_writers.items():
-                                cap[role]["magnetic"] = writer.poll(dev[role].imu)
+                            for role, pump in pumps.items():
+                                cap[role]["magnetic"] = pump.snapshot()
+                        if gated:
+                            rec.record_raw_clock(cap)
 
                 rec.record_raw_clock(cap)
                 service_for(1)
@@ -301,6 +411,11 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             and 0 <= page["poll_us"] - page["latest_us"] <= 30000,
                             f"{r} magnetic fault or stale page before camera start: {page}",
                         )
+                if qualified:
+                    for r, g in dev.items():
+                        info = cap[r]
+                        info["before_video"] = live_record(g, info["start"])
+                        rec.verify_live_imu(info["before_video"], info["start"])
                 for r, g in dev.items():
                     require(writers[r].count > 0, "No samples after READY")
                     cap[r]["during"].append(rec.probe_clock(g))
@@ -310,8 +425,21 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                         folder = root / f"images_{r}"
                         folder.mkdir()
                         args.append(str(folder))
-                    cams[r] = subprocess.Popen(args, stdout=f)
+                    env = None
+                    if gated:
+                        env = dict(
+                            os.environ,
+                            TCGU_FRAME_READY=str(root / f"{r}.ready"),
+                            TCGU_FRAME_GO=str(root / "start.ns"),
+                            TCGU_FRAME_WARM=str(root / f"warm_{r}.csv"),
+                        )
+                    cams[r] = subprocess.Popen(args, stdout=f, env=env)
                     files.callback(stop_camera, cams[r])
+                if gated:
+                    cap["frame_window"] = camera_gate(root, cams, seconds, service_for)
+                    cap["host_clock"].append(rec.wall_probe())
+                    for r, g in dev.items():
+                        cap[r]["during"].append(rec.probe_clock(g))
                 start = time.monotonic()
                 tick = 0
                 ticks_per_second = 10 if magnetic else 4
@@ -333,18 +461,15 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                         require(
                             time.monotonic() - start < seconds + 8, "Camera timeout"
                         )
-                        require(
-                            all(p.poll() in (None, 0) for p in cams.values()),
-                            "Camera read failure",
-                        )
+                        check_cameras(cams)
                         require(
                             all(w.error is None for w in writers.values()),
                             "Writer stopped",
                         )
                         rec.record_raw_clock(cap)
                         if magnetic:
-                            for r, g in dev.items():
-                                cap[r]["magnetic"] = mag_writers[r].poll(g.imu)
+                            for r, pump in pumps.items():
+                                cap[r]["magnetic"] = pump.snapshot()
                         if tick % ticks_per_second:
                             continue
                         cap["host_clock"].append(rec.wall_probe())
@@ -415,6 +540,8 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                                     snapshot[r]["pair_trace"] = fields(
                                         g.imu.pair_trace(status.generation)
                                     )
+                                if qualified:
+                                    rec.verify_live_imu(snapshot[r], cap[r]["start"])
                                 cap[r]["during"].append(rec.probe_clock(g))
                                 require(
                                     not status.fault and not status.sealed,
@@ -430,9 +557,7 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             file=log,
                             flush=True,
                         )
-                require(
-                    all(p.wait() == 0 for p in cams.values()), "Video capture failed"
-                )
+                check_cameras(cams)
                 rec.record_raw_clock(cap)
                 service_for(1)
                 rec.record_raw_clock(cap)
@@ -440,7 +565,20 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     info = cap[r]
                     info["diagnostics"] = diagnostics(g)
                     info["exchange"] = fields(g.exchange_stats())
-                    info["finish"] = fields(g.finish_native_imu(timeout_ms=3000))
+                    if magnetic:
+                        pumps[r].close()
+                        info["magnetic"] = pumps[r].snapshot()
+                    try:
+                        info["finish"] = fields(g.finish_native_imu(timeout_ms=3000))
+                    except Exception as error:
+                        raise RuntimeError(
+                            f"{r} {info['sn']} IMU seal failed: {error}"
+                        ) from error
+                    if qualified:
+                        info["ag_startup"] = fields(
+                            g.imu.ag_startup(info["finish"]["generation"])
+                        )
+                        rec.verify_ag_startup(info, True)
                     started.remove(r)
                     if cap["strict_imu"]:
                         info["guard_trace"] = fields(
@@ -477,10 +615,19 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                 cap["host_clock"].append(rec.wall_probe())
                 rec.record_raw_clock(cap)
             finally:
+                for pump in pumps.values():
+                    pump.close()
                 for r in started:
                     g = dev[r]
                     try:
                         cap[r]["interrupted"] = fields(g.native_imu_status())
+                        if qualified:
+                            try:
+                                cap[r]["failure_ag_startup"] = fields(
+                                    g.imu.ag_startup(cap[r]["start"]["generation"])
+                                )
+                            except Exception as exc:
+                                cap[r]["ag_startup_error"] = str(exc)
                         if cap["strict_imu"]:
                             cap[r]["failure_guard"] = fields(
                                 g.imu.guard_trace(cap[r]["start"]["generation"])

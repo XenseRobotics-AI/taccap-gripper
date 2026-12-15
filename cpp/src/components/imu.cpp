@@ -86,6 +86,30 @@ struct IMU::Capture {
     }
 };
 
+protocol::ImuAgStartup IMU::ag_startup(uint32_t generation) {
+    if (!generation) throw ProtocolError("Six-axis startup requires a generation");
+    std::vector<uint8_t> req(5);
+    req[0] = 10;
+    std::memcpy(req.data() + 1, &generation, sizeof(generation));
+    auto ack = t_.send_cmd(protocol::Cmd::NativeImuStatus, req, std::chrono::milliseconds(250));
+    protocol::ImuAgStartup s{};
+    if (ack.is_nack || ack.data.size() != sizeof(s))
+        throw ProtocolError("Six-axis startup unavailable or malformed");
+    std::memcpy(&s, ack.data.data(), sizeof(s));
+    if (s.version != 1 || s.reserved || s.generation != generation || (s.flags & ~7u) ||
+        s.state < 1 || s.state > 3 || !s.attempts || s.attempts > 4 ||
+        !s.warmup || s.warmup > 128 || !s.start_us ||
+        (s.state == 2 && (!(s.flags & 1u) || !s.session || s.ready_us <= s.start_us ||
+            s.ready_us - s.start_us >= 2100000 || s.recovery_us > s.ready_us - s.start_us ||
+            s.fifo_errors != unsigned(s.attempts - 1) ||
+            (s.fifo_errors ? (s.first_reason != 16 || s.last_reason != 16 ||
+                s.first_fault_us < s.start_us || s.first_fault_us >= s.ready_us)
+             : (s.first_reason || s.last_reason || s.first_fault_us || s.recovery_us || s.discarded)))) ||
+        (s.state != 2 && s.ready_us))
+        throw ProtocolError("Inconsistent six-axis startup history");
+    return s;
+}
+
 protocol::ImuMagStartup IMU::mag_startup(uint32_t generation) {
     if (!generation) throw ProtocolError("Magnetic startup requires a generation");
     std::vector<uint8_t> req(5);
@@ -450,8 +474,14 @@ protocol::NativeImuStatus IMU::await_native_(bool seal, unsigned timeout_ms) {
     for (;;) {
         if (!s.generation || s.divisor != c->divisor || (s.flags & flag::Fault) ||
             bool(s.flags & flag::Sealed) != seal || s.queue_drops ||
-            t_.stats().queue_dropped != c->dropped_at_start)
-            throw ProtocolError("Native IMU mode, queue or acquisition fault");
+            t_.stats().queue_dropped != c->dropped_at_start || s.read_errors || s.fifo_overflows)
+            throw ProtocolError(std::string("Native IMU ") + (seal ? "seal" : "start") +
+                " rejected: generation=" + std::to_string(s.generation) +
+                " flags=" + std::to_string(s.flags) + " divisor=" + std::to_string(s.divisor) +
+                " read_errors=" + std::to_string(s.read_errors) +
+                " fifo_overflows=" + std::to_string(s.fifo_overflows) +
+                " device_drops=" + std::to_string(s.queue_drops) +
+                " host_drops=" + std::to_string(t_.stats().queue_dropped - c->dropped_at_start));
         c->generation = s.generation;
         // Never hold the dispatch mutex across a synchronous device request.
         if (c->profile && (s.flags & flag::Ready)) {

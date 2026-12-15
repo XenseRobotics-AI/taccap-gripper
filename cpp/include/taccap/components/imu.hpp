@@ -122,6 +122,7 @@ public:
     protocol::ImuGuardTrace guard_trace(uint32_t generation);
     // Optional first-fault evidence. Older firmware can continue using guard_trace.
     protocol::ImuMagTrace mag_trace(uint32_t generation);
+    protocol::ImuAgStartup ag_startup(uint32_t generation);
     protocol::ImuMagStartup mag_startup(uint32_t generation);
     protocol::ImuPairTrace pair_trace(uint32_t generation);
     protocol::ImuCaptureTrace capture_trace(uint32_t generation);

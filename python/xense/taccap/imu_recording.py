@@ -166,7 +166,46 @@ class MagWriter:
                 return result
 
 
-def audit_mag(path, finish, stats, *, ready_us=None):
+class MagPump:
+    """One reader per device. STOP joins the reader before sealing or closing."""
+
+    def __init__(self, writer, imu, first_page):
+        self.writer, self.imu = writer, imu
+        self.stop = threading.Event()
+        self.latest = first_page
+        self.error = None
+        self.worker = threading.Thread(target=self._run, name="imu-mag-reader")
+        self.worker.start()
+
+    def _run(self):
+        try:
+            while not self.stop.is_set():
+                deadline = time.monotonic() + 0.1
+                page = self.writer.poll(self.imu)
+                if page["unread"]:
+                    page = self.writer.drain(self.imu)
+                self.latest = page
+                _check(
+                    not any(
+                        page[k] for k in ("dor", "hofl", "incomplete", "bus_errors")
+                    ),
+                    f"Magnetic read error: {page}",
+                )
+                self.stop.wait(max(0, deadline - time.monotonic()))
+        except Exception as exc:
+            self.error = exc
+
+    def snapshot(self):
+        if self.error is not None:
+            raise self.error
+        return self.latest
+
+    def close(self):
+        self.stop.set()
+        self.worker.join()
+
+
+def audit_mag(path, finish, stats, *, ready_us=None, strict=False):
     """Check MCU observations. These cannot prove the ADC lost exactly zero conversions."""
     _check(
         stats["sealed"]
@@ -192,6 +231,8 @@ def audit_mag(path, finish, stats, *, ready_us=None):
         and 0 <= stats["poll_us"] - stats["latest_us"] <= stats["max_age_us"] <= 30000,
         "Stale magnetic observations",
     )
+    limit = max(18000, 2000 * finish["divisor"])
+    suspect = 0
     first = last = n = max_gap = 0
     with Path(path).open(newline="") as source:
         rows = csv.reader(source)
@@ -209,6 +250,7 @@ def audit_mag(path, finish, stats, *, ready_us=None):
             )
             if n:
                 max_gap = max(max_gap, us - last)
+                suspect += us - last > limit
             else:
                 first = us
             n += 1
@@ -221,6 +263,9 @@ def audit_mag(path, finish, stats, *, ready_us=None):
         and max_gap <= 30000,
         "Magnetic coverage or count mismatch",
     )
+    _check(
+        not strict or not suspect, f"Suspect magnetic gap: {max_gap} us > {limit} us"
+    )
     if ready_us is not None:
         _check_first_mag(first, finish["first_us"], ready_us)
     hz = (n - 1) * 1e6 / (last - first)
@@ -229,6 +274,8 @@ def audit_mag(path, finish, stats, *, ready_us=None):
         rows=n,
         measured_hz=hz,
         max_gap_us=max_gap,
+        gap_limit_us=limit,
+        suspect_gaps=suspect,
         raw_sha256=_sha(path),
         diagnostics=stats,
     )
@@ -385,6 +432,86 @@ def expected_firmware(config, role):
     if role == "slave" and "slave_commit" in config:
         return config["slave_commit"]
     return config["firmware_commit"]
+
+
+def verify_ag_startup(info, sealed):
+    """Match immutable qualification evidence with the actual V3 boundary."""
+    b = info["finish" if sealed else "start"]
+    a = info.get("ag_startup" if sealed else "initial_ag_startup")
+    _check(
+        isinstance(a, dict)
+        and a["version"] == 1
+        and a["state"] == 2
+        and a["generation"] == b["generation"]
+        and a["session"] == b["session"]
+        and a["flags"] == b["flags"] == (3 if sealed else 1)
+        and a["warmup"] == b["warmup"] == (127 + b["divisor"]) // b["divisor"]
+        and 0 < a["start_us"] < a["ready_us"] == b["first_us"]
+        and 0 <= a["recovery_us"] < a["ready_us"] - a["start_us"] < 2100000
+        and 0 <= a["fifo_errors"] == a["attempts"] - 1 <= 3
+        and (
+            a["first_reason"] == a["last_reason"] == 16
+            and a["start_us"] <= a["first_fault_us"] < a["ready_us"]
+            and a["recovery_us"] > 0
+            if a["fifo_errors"]
+            else not any(
+                a[k]
+                for k in (
+                    "first_reason",
+                    "last_reason",
+                    "first_fault_us",
+                    "recovery_us",
+                    "discarded",
+                    "records",
+                    "edges",
+                    "duplicates",
+                )
+            )
+        ),
+        f"Six-axis startup did not qualify: {a}",
+    )
+    if sealed:
+        _check(
+            a == dict(info["initial_ag_startup"], flags=3),
+            "Six-axis startup evidence changed",
+        )
+
+
+def verify_live_imu(record, start):
+    """In-flight samples may be pending. Latched errors are never transient."""
+    status = record["status"]
+    for key in ("status", "guard_trace", "capture_trace", "pair_trace", "trace"):
+        src = record[key]
+        _check(
+            src["generation"] == start["generation"]
+            and src["session"] == start["session"]
+            and (key == "trace" or src["flags"] == 1),
+            f"Unexpected live {key} epoch: {src}",
+        )
+    for key, counters in (
+        ("status", "read_errors fifo_overflows queue_drops"),
+        ("guard_trace", "edge_faults config_fault"),
+        ("capture_trace", "overcaptures dma_errors overruns time_errors pair_errors"),
+        (
+            "pair_trace",
+            "first_error gap_slots early late extra missing stalled after_count",
+        ),
+        (
+            "trace",
+            "reinit_count fifo_restarts spi_errors event_overflows model_records drdy_late drdy_missed clock_bounds",
+        ),
+    ):
+        _check(
+            not any(record[key][k] for k in counters.split()),
+            f"Live {key} fault: {record[key]}",
+        )
+    _check(
+        status["first_us"] == start["first_us"]
+        and status["divisor"] == start["divisor"]
+        and record["capture_trace"]["arms"] == record["capture_trace"]["source"] == 1
+        and record["trace"]["config_valid"],
+        "Unexpected IMU restart or configuration",
+    )
 
 
 def _verify_hardware(info):
@@ -729,6 +856,10 @@ def _verify_segment(cap, role, *, verify_shared_rate=False):
     a, b, d = info["start"], info["finish"], info["trace"]
     _check(cap["imu_format"] == 3 and 1 <= cap["divisor"] <= 11, "Require native V3")
     _verify_profile(cap, info)
+    if cap.get("require_ag_startup"):
+        verify_ag_startup(info, False)
+        verify_ag_startup(info, True)
+        verify_live_imu(info["before_video"], a)
     _check(
         b["ready"]
         and b["sealed"]
@@ -1000,7 +1131,8 @@ def _export_samples(path, target, info, clock, offset):
     )
 
 
-def _export_frames(path, target, offset, quality):
+def _export_frames(path, target, offset, quality, window=None):
+    max_gap = 0
     prev = seq = None
     soe = n = 0
     with path.open(newline="") as f, target.open("x", newline="") as out:
@@ -1025,6 +1157,12 @@ def _export_frames(path, target, offset, quality):
                 quality["first_ns"] <= ns <= quality["last_ns"],
                 "IMU does not cover video",
             )
+            if prev is not None:
+                max_gap = max(max_gap, ns - prev)
+                _check(
+                    window is None or 16000000 <= ns - prev <= 50000000,
+                    f"Video interval outside 16..50 ms at frame {i}: {ns - prev} ns",
+                )
             if n == 0:
                 quality["frame_first_ns"] = ns
             writer.writerow([i, ns, flags])
@@ -1032,7 +1170,19 @@ def _export_frames(path, target, offset, quality):
             n += 1
             prev, seq = ns, i
     _check(n >= 2, "Missing video timestamps")
-    quality.update(frames=n, soe_flags=soe, frame_last_ns=prev)
+    if window is not None:
+        start = window["start_ns"] + offset
+        duration = window["seconds"]
+        _check(
+            duration > 0
+            and 29 * duration <= n <= 31 * duration
+            and 0 <= quality["frame_first_ns"] - start <= 50000000
+            and 0 < start + duration * 1000000000 - prev <= 50000000,
+            "Common camera window not covered",
+        )
+    quality.update(
+        frames=n, soe_flags=soe, frame_last_ns=prev, frame_max_gap_ns=max_gap
+    )
 
 
 def _extrinsic(t):
@@ -1155,7 +1305,20 @@ def export_wrist(
             raw = source / f"raw_{role}.csv"
             frames = source / f"frames_{role}.csv"
             q = _export_samples(raw, stage / item["file"], info, clock, offset)
-            _export_frames(frames, stage / f"video_{label}_timestamps.csv", offset, q)
+            window = capture.get("frame_window")
+            if capture.get("require_frame_gate"):
+                _check(
+                    isinstance(window, dict)
+                    and window["seconds"] == capture["seconds"]
+                    and window[role]["stable"] >= 30,
+                    "Missing camera warmup evidence",
+                )
+                q["frame_window"] = window
+            _export_frames(
+                frames, stage / f"video_{label}_timestamps.csv", offset, q, window
+            )
+            if capture.get("require_ag_startup"):
+                q["ag_startup"] = info["ag_startup"]
             if capture.get("stationary"):
                 _check(
                     abs(q["gravity_mean_mps2"] / 9.80665 - 1) <= 0.02
@@ -1173,6 +1336,7 @@ def export_wrist(
                     source / f"mag_{role}.csv",
                     info["finish"],
                     info["magnetic"],
+                    strict=capture.get("strict_mag_gaps", False),
                     ready_us=info["mag_startup"]["ready_us"]
                     if capture.get("require_mag_startup")
                     else None,

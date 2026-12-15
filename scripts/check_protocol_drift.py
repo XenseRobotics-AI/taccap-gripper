@@ -69,6 +69,7 @@ STRUCT_MAP = {
     "imu_mag_header_t": "MagHeader",
     "imu_mag_record_t": "MagRecord",
     "native_imu_status_t": "NativeImuStatus",
+    "imu_ag_startup_t": "ImuAgStartup",
     "imu_mag_startup_t": "ImuMagStartup",
     "imu_mag_trace_t": "ImuMagTrace",
     "imu_guard_trace_t": "ImuGuardTrace",
@@ -249,6 +250,14 @@ CONSTANT_MAP = [
             "request_us first_sample_us max_poll_gap_us max_request_us records flush_reads "
             "flush_status first_reason first_status window_reason flush_elapsed_us max_records "
             "window_status pending_status"
+        ).split()
+    ],
+    *[
+        (f"offsetof(imu_ag_startup_t, {field})", f"offsetof(tp::ImuAgStartup, {field})")
+        for field in (
+            "version state flags generation session start_us ready_us first_fault_us "
+            "recovery_us discarded fifo_errors warmup records edges duplicates "
+            "attempts first_reason last_reason reserved"
         ).split()
     ],
     *[

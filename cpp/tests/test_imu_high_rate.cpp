@@ -545,12 +545,19 @@ TEST(NativeImuV3, FollowerGuardAndTim1AreOptInAndGenerationBound) {
     auto& imu = g->imu();
     const auto id = start.generation;
     EXPECT_THROW(imu.mag_startup(id), tx::ProtocolError);
+    EXPECT_THROW(imu.ag_startup(id), tx::ProtocolError);
     EXPECT_THROW(imu.mag_trace(id), tx::ProtocolError);
     EXPECT_THROW(imu.guard_trace(id), tx::ProtocolError);
     fw.native.trace_enabled = true;
     EXPECT_EQ(imu.guard_trace(id).sweeps, 2u);
     EXPECT_THROW(imu.mag_startup(0), tx::ProtocolError);
     EXPECT_THROW(imu.mag_startup(id + 1), tx::ProtocolError);
+    EXPECT_THROW(imu.ag_startup(0), tx::ProtocolError);
+    EXPECT_THROW(imu.ag_startup(id+1), tx::ProtocolError);
+    const auto ag = imu.ag_startup(id);
+    EXPECT_EQ(ag.attempts, 2u);
+    EXPECT_EQ(ag.session, start.session);
+    EXPECT_EQ(ag.recovery_us, 417883u);
     const auto boot = imu.mag_startup(id);
     EXPECT_EQ(boot.dor_polls, 5u);
     EXPECT_EQ(boot.dor_events, 1u);
@@ -568,6 +575,7 @@ TEST(NativeImuV3, FollowerGuardAndTim1AreOptInAndGenerationBound) {
     EXPECT_TRUE(imu.mag_trace(id).flags & tp::NativeImuFlag::Sealed);
     EXPECT_TRUE(imu.mag_startup(id).flags & tp::NativeImuFlag::Sealed);
     fw.native.bad_trace = true;
+    EXPECT_THROW(imu.ag_startup(id), tx::ProtocolError);
     EXPECT_THROW(imu.guard_trace(id), tx::ProtocolError);
     EXPECT_THROW(imu.mag_startup(id), tx::ProtocolError);
     EXPECT_THROW(imu.mag_trace(id), tx::ProtocolError);

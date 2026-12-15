@@ -7,10 +7,36 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
-from capture import audit, fields, profile_config, rec, require, t
+from capture import audit, camera_gate, fields, profile_config, rec, require, t
 
 
 def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cams = {
+            role: SimpleNamespace(poll=lambda: None) for role in ("master", "slave")
+        }
+        (root / "master.ready").write_text("32 1 30 408035000")
+
+        def service(seconds):
+            require(not (root / "start.ns").exists(), "Released before both cameras")
+            (root / "slave.ready").write_text("31 0 30 35000000")
+
+        gate = camera_gate(root, cams, 4, service)
+        require(
+            gate["master"]["errors"] == 1
+            and gate["slave"]["stable"] == 30
+            and gate["start_ns"] == int((root / "start.ns").read_text()),
+            "Invalid camera gate",
+        )
+        cams["slave"].poll = lambda: 8
+        try:
+            camera_gate(root, cams, 4, service)
+        except RuntimeError as exc:
+            require("slave camera failed" in str(exc), "Wrong camera failure")
+        else:
+            raise RuntimeError("Camera error accepted")
+
     n = 4501
     anchor = 1_800_000_000_000_000_000
     cap = dict(

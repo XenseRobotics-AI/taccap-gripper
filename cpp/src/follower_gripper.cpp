@@ -406,7 +406,7 @@ protocol::NativeImuStatus FollowerGripper::start_native_imu_(unsigned divisor, u
     imu_.prepare_native_(divisor, require_v3, profile);
     try {
         start_exchange_(motor_hz, 1125, 500, divisor);
-        return imu_.await_native_(false, 1500);
+        return imu_.await_native_(false, require_v3 ? 3000 : 1500);
     } catch (...) {
         streaming_ = true;
         stop_streaming();

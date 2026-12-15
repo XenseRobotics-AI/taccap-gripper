@@ -135,6 +135,27 @@ void bind_sensors(py::module_& m) {
                                "or not 8-bit 3-channel.");
 
     // ---- IMU ------------------------------------------------------------
+    using AgStartup = protocol::ImuAgStartup;
+    py::class_<AgStartup>(m, "ImuAgStartup")
+        .def_readonly("version", &AgStartup::version)
+        .def_readonly("state", &AgStartup::state)
+        .def_readonly("flags", &AgStartup::flags)
+        .def_readonly("generation", &AgStartup::generation)
+        .def_readonly("session", &AgStartup::session)
+        .def_readonly("start_us", &AgStartup::start_us)
+        .def_readonly("ready_us", &AgStartup::ready_us)
+        .def_readonly("first_fault_us", &AgStartup::first_fault_us)
+        .def_readonly("recovery_us", &AgStartup::recovery_us)
+        .def_readonly("discarded", &AgStartup::discarded)
+        .def_readonly("fifo_errors", &AgStartup::fifo_errors)
+        .def_readonly("warmup", &AgStartup::warmup)
+        .def_readonly("records", &AgStartup::records)
+        .def_readonly("edges", &AgStartup::edges)
+        .def_readonly("duplicates", &AgStartup::duplicates)
+        .def_readonly("attempts", &AgStartup::attempts)
+        .def_readonly("first_reason", &AgStartup::first_reason)
+        .def_readonly("last_reason", &AgStartup::last_reason)
+        .def_readonly("reserved", &AgStartup::reserved);
     using MagStartup = protocol::ImuMagStartup;
     py::class_<MagStartup>(m, "ImuMagStartup")
         .def_readonly("version", &MagStartup::version)
@@ -344,6 +365,9 @@ void bind_sensors(py::module_& m) {
         "Inertial unit: accelerometer, gyroscope, magnetometer and temperature.\n\n"
         "read_once() polls a single sample over the command channel; on_data()\n"
         "subscribes to the stream that start_streaming() drives.")
+        .def("ag_startup", &IMU::ag_startup, py::arg("generation"),
+             py::call_guard<py::gil_scoped_release>(),
+             "Read optional six-axis qualification and pre-publication recovery diagnostics.")
         .def("mag_startup", &IMU::mag_startup, py::arg("generation"),
              py::call_guard<py::gil_scoped_release>(),
              "Read optional startup state, quarantine and DOR episodes outside callbacks.")

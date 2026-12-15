@@ -254,7 +254,7 @@ protocol::NativeImuStatus LeaderGripper::start_native_imu_(unsigned divisor, uns
     imu_.prepare_native_(divisor, require_v3, profile);
     try {
         start_exchange_(1125, encoder_hz, 200, false, divisor);
-        return imu_.await_native_(false, 1500);
+        return imu_.await_native_(false, require_v3 ? 3000 : 1500);
     } catch (...) {
         streaming_ = true;
         stop_streaming();
