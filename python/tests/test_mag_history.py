@@ -471,6 +471,25 @@ def test_ag_startup_freeze_and_retries():
         ).items():
             with pytest.raises(ValueError):
                 rec.verify_ag_startup(dict(info, **{name: dict(a, **{k: v})}), sealed)
+    for first, last, errors in [(6, 6, 1), (6, 16, 2), (16, 6, 3)]:
+        fields = dict(
+            first_reason=first,
+            last_reason=last,
+            fifo_errors=errors,
+            attempts=errors + 1,
+        )
+        changed = dict(
+            info,
+            initial_ag_startup=dict(info["initial_ag_startup"], **fields),
+            ag_startup=dict(info["ag_startup"], **fields),
+        )
+        rec.verify_ag_startup(changed, True)
+    for first, last in [(6, 16), (16, 6), (2, 2), (3, 3)]:
+        with pytest.raises(ValueError, match="did not qualify"):
+            rec.verify_ag_startup(
+                dict(info, ag_startup=dict(a, first_reason=first, last_reason=last)),
+                True,
+            )
     with pytest.raises(ValueError, match="changed"):
         rec.verify_ag_startup(dict(info, ag_startup=dict(a, records=7)), True)
 

@@ -96,13 +96,18 @@ protocol::ImuAgStartup IMU::ag_startup(uint32_t generation) {
     if (ack.is_nack || ack.data.size() != sizeof(s))
         throw ProtocolError("Six-axis startup unavailable or malformed");
     std::memcpy(&s, ack.data.data(), sizeof(s));
+    // Only a pre-publication FIFO alignment (6) or rate (16) fault
+    // can be recovered. A single incident has only one possible cause.
+    const auto recoverable = [](uint8_t reason) { return reason == 6 || reason == 16; };
     if (s.version != 1 || s.reserved || s.generation != generation || (s.flags & ~7u) ||
         s.state < 1 || s.state > 3 || !s.attempts || s.attempts > 4 ||
         !s.warmup || s.warmup > 128 || !s.start_us ||
         (s.state == 2 && (!(s.flags & 1u) || !s.session || s.ready_us <= s.start_us ||
             s.ready_us - s.start_us >= 2100000 || s.recovery_us > s.ready_us - s.start_us ||
             s.fifo_errors != unsigned(s.attempts - 1) ||
-            (s.fifo_errors ? (s.first_reason != 16 || s.last_reason != 16 ||
+            (s.fifo_errors ? (!recoverable(s.first_reason) || !recoverable(s.last_reason) ||
+                (s.fifo_errors == 1 && s.first_reason != s.last_reason) ||
+                !s.recovery_us || s.recovery_us >= s.ready_us - s.start_us ||
                 s.first_fault_us < s.start_us || s.first_fault_us >= s.ready_us)
              : (s.first_reason || s.last_reason || s.first_fault_us || s.recovery_us || s.discarded)))) ||
         (s.state != 2 && s.ready_us))

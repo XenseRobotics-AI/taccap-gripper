@@ -450,7 +450,9 @@ def verify_ag_startup(info, sealed):
         and 0 <= a["recovery_us"] < a["ready_us"] - a["start_us"] < 2100000
         and 0 <= a["fifo_errors"] == a["attempts"] - 1 <= 3
         and (
-            a["first_reason"] == a["last_reason"] == 16
+            a["first_reason"] in (6, 16)
+            and a["last_reason"] in (6, 16)
+            and (a["fifo_errors"] > 1 or a["first_reason"] == a["last_reason"])
             and a["start_us"] <= a["first_fault_us"] < a["ready_us"]
             and a["recovery_us"] > 0
             if a["fifo_errors"]

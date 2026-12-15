@@ -11,6 +11,7 @@ namespace taccap_test {
 // Fake firmware owns state on its PTY thread. Fault injection from the
 // client only changes atomic controls. Keep older fixtures opt-in.
 struct FakeNativeImu {
+    std::atomic<uint8_t> ag_first{16}, ag_last{16};
     std::atomic<bool> trace_enabled{false}, bad_trace{false};
     std::atomic<bool> enabled{false}, fault{false}, wrong_generation{false};
     std::atomic<bool> lose_tail{false}, skip_seq{false}, wrong_mode{false};
@@ -157,7 +158,7 @@ struct FakeNativeImu {
             if (!trace_enabled) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
             tp::ImuAgStartup t{};
             t.version=1; t.flags=s.flags; t.state=2; t.attempts=2;
-            t.first_reason=t.last_reason=16; t.fifo_errors=1;
+            t.first_reason=ag_first.load(); t.last_reason=ag_last.load(); t.fifo_errors=1;
             t.generation=s.generation; t.session=s.session; t.start_us=12;
             t.first_fault_us=3000; t.ready_us=bad_trace ? 0 : 534000;
             t.warmup=128; t.recovery_us=417883;
