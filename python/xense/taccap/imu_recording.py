@@ -282,10 +282,65 @@ def inspect_partial(path, divisor=1):
     }
 
 
+def _resolved_profile(trace):
+    a, g = trace["accel_cfg"], trace["gyro_cfg"]
+    return dict(
+        accel_g=2 << ((a >> 1) & 3),
+        gyro_dps=250 << ((g >> 1) & 3),
+        accel_dlpf=a >> 3,
+        gyro_dlpf=g >> 3,
+    )
+
+
+def _verify_profile(cap, info):
+    if "imu_profile" not in cap:
+        _check(
+            "initial_profile" not in info and "final_profile" not in info,
+            "Missing requested IMU settings",
+        )
+        return
+    from . import ImuProfile
+
+    p = ImuProfile(**cap["imu_profile"])
+    d = cap["divisor"]
+    p.validate(d)
+    auto = 0 if d == 1 else 2 if d <= 3 else 3 if d <= 8 else 4
+    expected = dict(
+        accel_g=p.accel_g,
+        gyro_dps=p.gyro_dps,
+        accel_dlpf=auto if p.accel_dlpf == -1 else p.accel_dlpf,
+        gyro_dlpf=auto if p.gyro_dlpf == -1 else p.gyro_dlpf,
+    )
+    trace = info["trace"]
+    _check(
+        expected == _resolved_profile(trace)
+        and trace["accel_cfg"] & 1 and trace["gyro_cfg"] & 1,
+        "Requested IMU profile differs from device registers",
+    )
+    status = info["finish"]
+    for key in ("initial_profile", "final_profile"):
+        r = info.get(key, {})
+        _check(
+            r.get("profile") == expected
+            and r["divisor"] == d and r["generation"] == status["generation"]
+            and r["session"] == status["session"]
+            and status["first_us"] <= r["sample_us"] <= status["last_us"]
+            and 0 <= r["mag_us"] <= r["sample_us"]
+            and not r["mag_status"] & ~0x0B
+            and r["mag_valid"] == bool(r["mag_us"] and not r["mag_status"] & 8)
+            and len(r["mag_raw"]) == len(r["mag_uT"]) == 3
+            and all(type(v) is int and -32768 <= v <= 32767 for v in r["mag_raw"])
+            and all(math.isfinite(v) for v in r["mag_uT"])
+            and (key != "final_profile" or r["sample_us"] == status["last_us"]),
+            "IMU profile snapshot mismatch",
+        )
+
+
 def _verify_segment(cap, role):
     info = cap[role]
     a, b, d = info["start"], info["finish"], info["trace"]
     _check(cap["imu_format"] == 3 and 1 <= cap["divisor"] <= 11, "Require native V3")
+    _verify_profile(cap, info)
     _check(
         b["ready"]
         and b["sealed"]
@@ -658,6 +713,10 @@ def export_wrist(
                 )
             q.update(raw_sha256=_sha(raw), frames_sha256=_sha(frames))
             item["update_rate"] = q["mapped_hz"]
+            if "imu_profile" in capture:
+                item["requested_profile"] = capture["imu_profile"]
+                item["effective_profile"] = _resolved_profile(info["trace"])
+                q["final_profile"] = info["final_profile"]
             if role == "master" and "capture_trace" in info:
                 item["time_source"] = "TIM1_CH1"
                 q["capture_trace"] = info["capture_trace"]

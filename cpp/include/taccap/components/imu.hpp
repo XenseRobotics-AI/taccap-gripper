@@ -53,6 +53,25 @@ struct ImuSampleV3 : ImuSample {
     uint8_t saturation_mask{}; // Endpoints: bits 0..2 accel XYZ, 3..5 gyro XYZ
 };
 
+// Public ranges are physical units, not register codes. -1 selects the
+// firmware's divider-dependent low pass filter for that sensor.
+struct ImuProfile {
+    unsigned accel_g = 8, gyro_dps = 2000;
+    int accel_dlpf = -1, gyro_dlpf = -1;
+    void validate(unsigned divisor) const;
+};
+
+struct ImuReadback {
+    ImuProfile profile;  // resolved settings, never auto
+    unsigned divisor{};
+    uint32_t generation{};
+    uint64_t session{}, sample_us{}, mag_us{};
+    std::array<int16_t,3> mag_raw{}; // device axes before compensation
+    std::array<float,3> mag_uT{};    // full field, compensated
+    uint8_t mag_status{};
+    bool mag_valid() const { return mag_us != 0 && !(mag_status & 8); }
+};
+
 class IMU {
 public:
     using SubId    = bus::Transport::SubscriptionId;
@@ -62,6 +81,9 @@ public:
 
     // Generation zero identifies the build even before streaming. Older firmware
     // rejects this optional request and remains usable through the existing APIs.
+    // Only request snapshots from the application thread, outside callbacks.
+    bool supports_profile();
+    ImuReadback read_config(uint32_t generation);
     protocol::NativeImuTrace native_trace(uint32_t generation);
 
     // Explicit opt-in. A missing hardware backend never implies zero errors.
@@ -146,7 +168,8 @@ private:
     struct Capture;
     std::shared_ptr<Capture> capture_;
     protocol::NativeImuStatus query_native_(bool seal, uint32_t generation);
-    void prepare_native_(unsigned divisor, bool require_v3);
+    void prepare_native_(unsigned divisor, bool require_v3, const ImuProfile* profile);
+    bus::AckResponse start_polled_(const protocol::StreamConfig& sc);
     bool native_v3_() const;
     void cancel_native_();
     protocol::NativeImuStatus await_native_(bool seal, unsigned timeout_ms);

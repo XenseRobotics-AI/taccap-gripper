@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
-from capture import audit, rec, require, t
+from capture import audit, fields, profile_config, rec, require, t
 
 
 def main():
@@ -174,6 +174,27 @@ def main():
             == (root / "derived/SHA256SUMS").read_bytes(),
             "Non-deterministic replay",
         )
+        cap["imu_profile"] = {"accel_g": 8, "gyro_dps": 2000}
+        cap["imu_profile"] = fields(profile_config(cap, 1))
+        for role in ("master", "slave"):
+            for key, stamp in (("initial_profile", 1000000), ("final_profile", 5000000)):
+                cap[role][key] = dict(
+                    profile=fields(t.ImuProfile(8, 2000, 0, 0)),
+                    divisor=1, generation=11, session=cap[role]["finish"]["session"],
+                    sample_us=stamp, mag_us=stamp-1000, mag_status=1, mag_valid=True,
+                    mag_raw=[32000, -32000, 0], mag_uT=[4800.0, -4800.0, 0.0],
+                )
+        configured = audit(root, cap, destination=root / "configured")
+        require(configured["master"]["final_profile"]["mag_uT"][0] == 4800, "Clipped field")
+        final = cap["master"]["final_profile"]
+        final["mag_us"] = cap["master"]["initial_profile"]["mag_us"]
+        try:
+            audit(root, cap, destination=root / "stale-field")
+        except RuntimeError as exc:
+            require("magnetic observation" in str(exc), str(exc))
+        else:
+            raise RuntimeError("Frozen magnetic timestamp accepted")
+        final["mag_us"] = final["sample_us"] - 1000
         (root / "images_slave/0.jpg").write_bytes(b"\xff\xd8" + bytes(996) + b"x")
         try:
             audit(root, cap, destination=root / "changed")

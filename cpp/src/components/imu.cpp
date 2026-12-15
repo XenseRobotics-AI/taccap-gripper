@@ -10,6 +10,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <optional>
 
 namespace xense::taccap {
 
@@ -42,6 +43,7 @@ struct IMU::Capture {
     std::mutex mu;
     std::array<SubId, 3> subs{};
     bool v3{};
+    std::optional<ImuProfile> profile;
     uint8_t accel_fs{}, gyro_fs{};
     unsigned divisor{};
     uint32_t generation{};
@@ -59,6 +61,9 @@ struct IMU::Capture {
             }
             const auto s = IMU::decode(f.payload.data(), f.payload.size());
             if (v3) {
+                if (profile && (f.payload[56] > 3 || f.payload[57] > 3 ||
+                    (2u << f.payload[56]) != profile->accel_g ||
+                    (250u << f.payload[57]) != profile->gyro_dps)) bad = true;
                 if (count && (accel_fs != f.payload[56] || gyro_fs != f.payload[57])) bad = true;
                 accel_fs = f.payload[56];
                 gyro_fs = f.payload[57];
@@ -150,7 +155,94 @@ protocol::NativeImuStatus IMU::query_native_(bool seal, uint32_t generation) {
 
 bool IMU::native_v3_() const { return capture_ && capture_->v3; }
 
-void IMU::prepare_native_(unsigned divisor, bool require_v3) {
+namespace {
+uint8_t range_code(unsigned value, unsigned base) {
+    for (uint8_t i = 0; i < 4; ++i)
+        if (value == (base << i)) return i;
+    throw IoError("Expected accel 2/4/8/16 g and gyro 250/500/1000/2000 dps", EINVAL);
+}
+}
+
+void ImuProfile::validate(unsigned divisor) const {
+    (void)range_code(accel_g, 2);
+    (void)range_code(gyro_dps, 250);
+    // Same tenths of Hz and divider constraints as the firmware.
+    constexpr unsigned a[] = {2460,2460,1114,504,239,115,57,4730};
+    constexpr unsigned g[] = {1966,1518,1195,512,239,116,57,3614};
+    if (!divisor || divisor > protocol::NATIVE_IMU_MAX_DIVISOR ||
+        accel_dlpf < -1 || accel_dlpf > 7 || gyro_dlpf < -1 || gyro_dlpf > 7 ||
+        (accel_dlpf >= 0 && a[accel_dlpf] * divisor >= 5625) ||
+        (gyro_dlpf >= 0 && g[gyro_dlpf] * divisor >= 5625) ||
+        (divisor > 1 && (gyro_dlpf == 0 || gyro_dlpf == 7)))
+        throw IoError("Invalid IMU divisor / DLPF combination", EINVAL);
+}
+
+bool IMU::supports_profile() {
+    try {
+        auto ack = t_.send_cmd(protocol::Cmd::GetImuConfig, {0,0,0,0});
+        const auto err = bus::ack_error_code(ack);
+        if (err == protocol::ErrorCode::InvalidCmd) return false;
+        if (err != protocol::ErrorCode::Ok || ack.data.size() != 2 || ack.data[0] != 1 ||
+            ack.data[1] != sizeof(protocol::ImuProfileSnapshot))
+            throw ProtocolError("Malformed IMU profile capability");
+        return true;
+    } catch (const NackError& e) {
+        if (e.code() == uint8_t(protocol::ErrorCode::InvalidCmd)) return false;
+        throw;
+    }
+}
+
+ImuReadback IMU::read_config(uint32_t generation) {
+    if (!generation) throw ProtocolError("IMU configuration needs a generation");
+    std::vector<uint8_t> req(4);
+    std::memcpy(req.data(), &generation, sizeof(generation));
+    auto ack = t_.send_cmd(protocol::Cmd::GetImuConfig, req, std::chrono::milliseconds(250));
+    protocol::ImuProfileSnapshot w{};
+    if (ack.is_nack || ack.data.size() != sizeof(w))
+        throw ProtocolError("IMU configuration unavailable or malformed");
+    std::memcpy(&w, ack.data.data(), sizeof(w));
+    if (w.version != 1 || w.reserved || w.generation != generation || !w.session ||
+        !w.sample_us || w.mag_us > w.sample_us || (w.mag_status & ~0x0B) ||
+        (w.accel_cfg & 0xc1) != 1 || (w.gyro_cfg & 0xc1) != 1)
+        throw ProtocolError("IMU configuration snapshot mismatch");
+    ImuReadback out{};
+    out.profile = {2u << ((w.accel_cfg >> 1) & 3), 250u << ((w.gyro_cfg >> 1) & 3),
+                   w.accel_cfg >> 3, w.gyro_cfg >> 3};
+    try { out.profile.validate(w.divisor); }
+    catch (const IoError&) { throw ProtocolError("Invalid IMU register readback"); }
+    out.generation = generation;
+    out.divisor = w.divisor;
+    out.session = w.session;
+    out.sample_us = w.sample_us;
+    out.mag_us = w.mag_us;
+    out.mag_status = w.mag_status;
+    for (unsigned i=0; i<3; ++i) {
+        out.mag_raw[i] = w.mag_raw[i];
+        out.mag_uT[i] = w.mag_ut[i];
+        if (!std::isfinite(out.mag_uT[i])) throw ProtocolError("Invalid magnetic field");
+    }
+    return out;
+}
+
+bus::AckResponse IMU::start_polled_(const protocol::StreamConfig& sc) {
+    auto wire = protocol::encode(sc);
+    if (!capture_ || !capture_->profile)
+        return t_.send_cmd(protocol::Cmd::StartStream, wire);
+    const auto& p = *capture_->profile;
+    wire.insert(wire.end(), {1, range_code(p.accel_g, 2), range_code(p.gyro_dps, 250),
+                             uint8_t(p.accel_dlpf), uint8_t(p.gyro_dlpf)});
+    auto ack = t_.send_cmd(protocol::Cmd::SetImuConfig, wire);
+    if (ack.is_nack || ack.data.size() != 1 || ack.data[0] != 0)
+        throw ProtocolError("Configured native IMU start failed");
+    return ack;
+}
+
+void IMU::prepare_native_(unsigned divisor, bool require_v3, const ImuProfile* profile) {
+    if (profile) {
+        profile->validate(divisor);
+        if (!require_v3 || !supports_profile())
+            throw ProtocolError("Firmware does not support configured IMU V3");
+    }
     if (divisor < 1 || divisor > protocol::NATIVE_IMU_MAX_DIVISOR)
         throw IoError("Native IMU divisor must be 1..11", EINVAL);
     (void)query_native_(false, 0);  // Reject older devices before changing streams.
@@ -176,6 +268,7 @@ void IMU::prepare_native_(unsigned divisor, bool require_v3) {
         if (e.code() != uint8_t(protocol::ErrorCode::InvalidParam)) throw;
     }
     if (require_v3 && !c->v3) throw ProtocolError("Native IMU V3 is not supported by firmware");
+    if (profile) c->profile = *profile;
     c->divisor = divisor;
     c->dropped_at_start = t_.stats().queue_dropped;
     unsigned n = 0;
@@ -209,6 +302,18 @@ protocol::NativeImuStatus IMU::await_native_(bool seal, unsigned timeout_ms) {
             t_.stats().queue_dropped != c->dropped_at_start)
             throw ProtocolError("Native IMU mode, queue or acquisition fault");
         c->generation = s.generation;
+        // Never hold the dispatch mutex across a synchronous device request.
+        if (c->profile && (s.flags & flag::Ready)) {
+            const auto actual = read_config(s.generation);
+            const auto& p = *c->profile;
+            const auto& a = actual.profile;
+            const int auto_filter = c->divisor == 1 ? 0 : c->divisor <= 3 ? 2 : c->divisor <= 8 ? 3 : 4;
+            if (actual.session != s.session || actual.divisor != c->divisor ||
+                a.accel_g != p.accel_g || a.gyro_dps != p.gyro_dps ||
+                a.accel_dlpf != (p.accel_dlpf < 0 ? auto_filter : p.accel_dlpf) ||
+                a.gyro_dlpf != (p.gyro_dlpf < 0 ? auto_filter : p.gyro_dlpf))
+                throw ProtocolError("Requested IMU settings differ from readback");
+        }
         {
             std::lock_guard<std::mutex> lock(c->mu);
             if (c->bad || (seal && c->count > s.valid_records))

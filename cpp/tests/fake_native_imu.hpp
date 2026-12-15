@@ -16,12 +16,52 @@ struct FakeNativeImu {
     std::atomic<bool> change_session{false};
     std::atomic<bool> v3{false}, bad_caps{false}, bad_fs{false}, change_fs{false};
     tp::NativeImuStatus s{};
+    std::atomic<bool> profiles{false}, bad_filter{false}, bad_mag_time{false}, overflow{false};
+    uint8_t af = 2, gf = 3, ad = 0, gd = 0;
+
+    bool profile_start(Pty& pty, const tb::Frame& f) {
+        if (f.cmd == tp::Cmd::StartStream) {
+            af = 2; gf = 3; ad = gd = 0;
+            return true;
+        }
+        if (!profiles || f.payload.size()!=17 || f.payload[12]!=1 ||
+            !(f.payload[0] & tp::StreamSrc::ImuV3)) {
+            pty.send_nack(f.seq, tp::ErrorCode::InvalidParam);
+            return false;
+        }
+        af = f.payload[13]; gf = f.payload[14];
+        const auto d = f.payload[3];
+        const uint8_t automatic = d==1 ? 0 : d<=3 ? 2 : d<=8 ? 3 : 4;
+        ad = f.payload[15]==255 ? automatic : f.payload[15];
+        gd = f.payload[16]==255 ? automatic : f.payload[16];
+        return true;
+    }
+
+    void config(Pty& pty, const tb::Frame& f) {
+        if (!profiles) { pty.send_nack(f.seq, tp::ErrorCode::InvalidCmd); return; }
+        if (f.payload.size()!=4) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
+        uint32_t generation;
+        std::memcpy(&generation, f.payload.data(), 4);
+        if (!generation) { pty.send_response(f.seq, f.cmd, {1,52}); return; }
+        tp::ImuProfileSnapshot w{};
+        w.version=1; w.generation=s.generation; w.session=s.session;
+        w.divisor=s.divisor; w.sample_us=s.last_us;
+        // The first simulated leader sample is at 1 us. Zero means no field.
+        w.mag_us=bad_mag_time ? s.last_us+1 : s.last_us;
+        w.accel_cfg=1 | (af<<1) | (ad<<3);
+        w.gyro_cfg=1 | (gf<<1) | ((bad_filter ? 5 : gd)<<3);
+        w.mag_raw[0]=32000; w.mag_raw[1]=-32000; w.mag_status=overflow ? 9 : 1;
+        w.mag_ut[0]=4800; w.mag_ut[1]=-4800;
+        std::vector<uint8_t> bytes(sizeof(w));
+        std::memcpy(bytes.data(), &w, sizeof(w));
+        pty.send_response(f.seq, f.cmd, bytes);
+    }
 
     std::vector<uint8_t> extended(const uint8_t* prefix) const {
         std::vector<uint8_t> data(prefix, prefix + 44);
         // Legacy gyro Z saturates at 327.67 dps. V3 is +1000 dps.
         data[16] = 255; data[17] = 127;
-        data.insert(data.end(), {0,0, 0,0, 0,16, 0,224, 0,0, 0,64, 2,3});
+        data.insert(data.end(), {0,0, 0,0, 0,16, 0,224, 0,0, 0,64, af,gf});
         if (change_fs) data.back() = 2;
         if (bad_fs) data.back() = 4;
         return data;

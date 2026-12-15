@@ -28,6 +28,47 @@ V3 载荷为 58 字节。前 44 字节与 V2 相同，C++ 的 `raw` 字段仍是
 
 可选整数 1 至 11。1125 / divisor 仅为估算，按每段 `measured_hz` 统计实际频率。V2 报文保留原有定点精度和陀螺仪每轴约 ±327.67 °/s 的表示范围。磁力计和温度沿用最近值。
 
+## 配置单次 V3 采集
+
+主从爪共用 C++ 和 Python 的 `ImuProfile`。下例中 `g` 为已连接且未开流的设备。完整记录时先订阅 V3 回调。同步查询放在采集控制线程，不要在回调内查询。
+
+```python
+import time
+from xense.taccap import ImuProfile
+
+settings = ImuProfile(accel_g=4, gyro_dps=500, accel_dlpf=2, gyro_dlpf=3)
+settings.validate(divisor=1)
+if not g.imu.supports_profile():
+    raise RuntimeError("Firmware lacks configurable V3")
+start = g.start_configured_imu_v3(settings, divisor=1)
+try:
+    time.sleep(1)
+    state = g.imu.read_config(start.generation)
+    print(state.profile.accel_g, state.profile.gyro_dps,
+          state.profile.accel_dlpf, state.profile.gyro_dlpf)
+    if state.mag_valid:
+        print(state.mag_raw, state.mag_uT, state.sample_us - state.mag_us)
+    done = g.finish_native_imu()
+except BaseException:
+    g.stop_streaming()
+    raise
+```
+
+| 参数 | 允许值 | 默认值 |
+| --- | --- | --- |
+| accel_g | 2、4、8、16，各表示双向满量程 g | 8 |
+| gyro_dps | 250、500、1000、2000，各表示双向满量程 °/s | 2000 |
+| accel_dlpf | 码 0–7 对应标称带宽 246、246、111.4、50.4、23.9、11.5、5.7、473 Hz | −1 自动 |
+| gyro_dlpf | 码 0–7 对应标称带宽 196.6、151.8、119.5、51.2、23.9、11.6、5.7、361.4 Hz | −1 自动 |
+
+自动档随分频 1、2–3、4–8、9–11 分别选择码 0、2、3、4。显式带宽须小于标称输出率的一半，分频大于 1 时陀螺仪只能选 1–6。滤波器不旁路。窄带滤波会改变延迟，调整后请复核相机时间偏移。
+
+配置只在本次原生采集生效，停流恢复原设置，不写 Flash。旧入口、旧帧和七列 CSV 保持原样。新入口先探测能力，缺少支持时直接报错。开流和封口时按会话、代次、分频、量程及实际滤波码核对。可在下一次开流或重启前回读已封口采集的快照。回读使用配置时逐寄存器核验的结果，不重新访问 SPI。
+
+磁力计量程固定。旧帧磁场仍受 int16 × 0.01 µT 限制。新快照提供设备坐标系补偿前 `mag_raw`（0.15 µT/计数）与补偿后浮点 `mag_uT`。`mag_status` 位 0、1、3 分别为 DRDY、DOR、HOFL。无有效观测或最近读取溢出时 `mag_valid` 为假。磁场会保持上次有效值，比较 `mag_us` 去重，用 `sample_us - mag_us` 检查年龄。时标为 MCU 读到磁场的时刻。快照不保证逐条交付磁转换，不代表磁场与六轴同步。
+
+双腕脚本可在配置顶层加入 `"imu_profile": {"accel_g": 4, "gyro_dps": 500, "accel_dlpf": 2, "gyro_dlpf": 3}`。两台设备各自验证首尾配置，约每秒记录一次诊断和磁场，拒绝全段没有磁场时标更新的采集。省略该键即走原来的 V3 流程。实机请覆盖各档与停流恢复，再测双 1080p30 静置短测和长测。静置仅验证数据通路，满量程、噪声、带宽和延迟精度需额外参考设备验证。
+
 ## Python 最小检查
 
 `g` 为已连接、未开流的 `LeaderGripper` 或 `FollowerGripper`。示例只做短时检查，主爪默认同时读 100 Hz 编码器，从爪默认同时读 100 Hz 电机状态。分别传 `encoder_hz=0` 或 `motor_hz=0` 可只采 IMU。两爪均需独立订阅和核对。

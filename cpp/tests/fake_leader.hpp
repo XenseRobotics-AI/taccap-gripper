@@ -178,8 +178,12 @@ private:
             case tp::Cmd::NativeImuStatus:
                 native.status(pty_, f);
                 return;
+            case tp::Cmd::GetImuConfig: native.config(pty_, f); return;
+            case tp::Cmd::SetImuConfig:
             case tp::Cmd::StartStream: {
-                const auto sc = tp::decode_stream_config(f.payload.data(), f.payload.size());
+                if (!native.profile_start(pty_, f)) return;
+                const auto sc = tp::decode_stream_config(f.payload.data(),
+                    f.cmd==tp::Cmd::SetImuConfig ? 12 : f.payload.size());
                 ++stream_start_attempts_;
                 if (sc.imu_rate > max_imu_rate_.load() && !native.enabled) {
                     pty_.send_nack(f.seq, tp::ErrorCode::InvalidParam);

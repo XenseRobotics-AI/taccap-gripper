@@ -394,10 +394,16 @@ protocol::NativeImuStatus FollowerGripper::start_native_imu_v3(unsigned divisor,
     return start_native_imu_(divisor, motor_hz, true);
 }
 
-protocol::NativeImuStatus FollowerGripper::start_native_imu_(unsigned divisor, unsigned motor_hz, bool require_v3) {
+protocol::NativeImuStatus FollowerGripper::start_configured_imu_v3(const ImuProfile& profile,
+        unsigned divisor, unsigned motor_hz) {
+    return start_native_imu_(divisor, motor_hz, true, &profile);
+}
+
+protocol::NativeImuStatus FollowerGripper::start_native_imu_(unsigned divisor, unsigned motor_hz,
+        bool require_v3, const ImuProfile* profile) {
     if (streaming_ || exchange_) throw IoError("Stop the active stream before native IMU", EBUSY);
     if (motor_hz > 100) throw IoError("Invalid native IMU companion rate", EINVAL);
-    imu_.prepare_native_(divisor, require_v3);
+    imu_.prepare_native_(divisor, require_v3, profile);
     try {
         start_exchange_(motor_hz, 1125, 500, divisor);
         return imu_.await_native_(false, 1500);
@@ -492,7 +498,7 @@ void FollowerGripper::start_exchange_(unsigned motor_hz, unsigned imu_hz, unsign
             sc.source_mask = (sc.source_mask & ~protocol::StreamSrc::ImuV2) | protocol::StreamSrc::ImuV3;
         sc.imu_rate = uint16_t(protocol::NATIVE_IMU_FLAG | divisor);
     }
-    auto ack = t_.send_cmd(protocol::Cmd::StartStream, protocol::encode(sc));
+    auto ack = imu_.start_polled_(sc);
     if (ack.is_nack) {
         throw ProtocolError(std::string("FollowerGripper::start_exchange NACK (firmware "
                             "without polled mode / 0x5D?): ") + protocol::to_string(ack.error_code));

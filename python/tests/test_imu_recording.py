@@ -126,6 +126,30 @@ def make_run(root):
     return c
 
 
+def test_profile_archive_and_reject_mismatched_readback(tmp_path):
+    c = make_run(tmp_path)
+    p = dict(accel_g=8, gyro_dps=2000, accel_dlpf=0, gyro_dlpf=0)
+    c["imu_profile"] = dict(p, gyro_dlpf=-1)
+    for role in ("master", "slave"):
+        for key in ("initial_profile", "final_profile"):
+            c[role][key] = dict(
+                profile=p.copy(), generation=4, session=SID, divisor=1,
+                sample_us=3667, mag_us=932, mag_valid=True, mag_status=1,
+                mag_raw=[32000, -32000, 0], mag_uT=[4800, -4800, 0],
+            )
+    output = tmp_path / "export"
+    rec.export_wrist(tmp_path, output, c)
+    m = json.loads((output / "metadata.json").read_text())
+    assert m["imu"]["slave"]["effective_profile"] == p
+    c["slave"]["final_profile"]["mag_raw"][0] = 32768
+    with pytest.raises(ValueError, match="snapshot"):
+        rec.export_wrist(tmp_path, tmp_path / "bad-mag", c)
+    c["slave"]["final_profile"]["mag_raw"][0] = 32000
+    c["master"]["final_profile"]["profile"]["gyro_dlpf"] = 2
+    with pytest.raises(ValueError, match="snapshot"):
+        rec.export_wrist(tmp_path, tmp_path / "wrong", c)
+
+
 def test_export(tmp_path):
     c = make_run(tmp_path)
     output = tmp_path / "derived"

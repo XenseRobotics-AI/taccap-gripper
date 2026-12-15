@@ -357,6 +357,10 @@ void bind_gripper(py::module_& m) {
              py::arg("divisor") = 1u, py::arg("encoder_hz") = 100u,
              py::call_guard<py::gil_scoped_release>(),
              "Require full-range V3 native FIFO, divisor 1..11. No fallback.")
+        .def("start_configured_imu_v3", &LeaderGripper::start_configured_imu_v3,
+             py::arg("profile"), py::arg("divisor") = 1u, py::arg("encoder_hz") = 100u,
+             py::call_guard<py::gil_scoped_release>(),
+             "Start one V3 interval with verified ranges and filters. No fallback.")
         .def("native_imu_status", &LeaderGripper::native_imu_status,
              py::call_guard<py::gil_scoped_release>(), "Query the current or last native interval.")
         .def("finish_native_imu", &LeaderGripper::finish_native_imu, py::arg("timeout_ms") = 2000u,
@@ -686,6 +690,10 @@ void bind_gripper(py::module_& m) {
              py::arg("divisor") = 1u, py::arg("motor_hz") = 100u,
              py::call_guard<py::gil_scoped_release>(),
              "Require full-range V3 native FIFO, divisor 1..11. No fallback.")
+        .def("start_configured_imu_v3", &FollowerGripper::start_configured_imu_v3,
+             py::arg("profile"), py::arg("divisor") = 1u, py::arg("motor_hz") = 100u,
+             py::call_guard<py::gil_scoped_release>(),
+             "Start one V3 interval with verified ranges and filters. No fallback.")
         .def("native_imu_status", &FollowerGripper::native_imu_status,
              py::call_guard<py::gil_scoped_release>(), "Query the current or last native interval.")
         .def("finish_native_imu", &FollowerGripper::finish_native_imu, py::arg("timeout_ms") = 2000u,

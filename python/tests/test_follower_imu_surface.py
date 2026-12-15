@@ -5,6 +5,25 @@ import re
 import xense.taccap as t
 
 
+def test_configured_v3_profile_surface():
+    import pytest
+
+    for role in (t.LeaderGripper, t.FollowerGripper):
+        assert callable(role.start_configured_imu_v3)
+    for field in ("mag_us", "mag_valid", "mag_status", "mag_uT", "mag_raw", "profile"):
+        assert hasattr(t.ImuReadback, field)
+    for a in [2, 4, 8, 16]:
+        for g in [250, 500, 1000, 2000]:
+            for f in range(8):
+                t.ImuProfile(a, g, f, 7 - f).validate(1)
+    for d in range(1, 12):
+        t.ImuProfile().validate(d)
+    for p in (t.ImuProfile(3), t.ImuProfile(4, 400), t.ImuProfile(accel_dlpf=8),
+              t.ImuProfile(gyro_dlpf=0), t.ImuProfile(gyro_dlpf=7), t.ImuProfile(accel_dlpf=7)):
+        with pytest.raises(t.IoError):
+            p.validate(2)
+
+
 def test_follower_keeps_motor_default_and_opts_in_to_imu():
     doc = t.FollowerGripper.start_streaming.__doc__
     assert re.search(r"motor_hz: [^,]* = 100", doc)

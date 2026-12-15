@@ -80,6 +80,8 @@ TransportStats = _taccap_native.TransportStats
 # ---- Components (typed wrappers around Transport) ---------------------------
 ImuSample = _taccap_native.ImuSample
 ImuSampleV3 = _taccap_native.ImuSampleV3
+ImuProfile = _taccap_native.ImuProfile
+ImuReadback = _taccap_native.ImuReadback
 EncoderSample = _taccap_native.EncoderSample
 MotorStatusSample = _taccap_native.MotorStatusSample
 MotorProtocol = _taccap_native.MotorProtocol  # V1.7
@@ -286,6 +288,8 @@ __all__ = [
     # Components
     "ImuSample",
     "ImuSampleV3",
+    "ImuProfile",
+    "ImuReadback",
     "EncoderSample",
     "MotorStatusSample",
     "MotorProtocol",

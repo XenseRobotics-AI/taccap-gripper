@@ -64,6 +64,7 @@ STRUCT_MAP = {
     "sn_info_t": "SnInfo",
     "imu_data_packet_t": "ImuData",
     "imu_data_v3_t": "ImuDataV3",
+    "imu_profile_snapshot_t": "ImuProfileSnapshot",
     "native_imu_status_t": "NativeImuStatus",
     "imu_pair_trace_t": "ImuPairTrace",
     "imu_capture_trace_t": "ImuCaptureTrace",
@@ -147,6 +148,26 @@ CONSTANT_MAP = [
         for field in ("pending", "high_water", "prepare_us")
     ],
     ("STREAM_SRC_IMU_V3", "tp::StreamSrc::ImuV3"),
+    ("sizeof(imu_profile_start_t)", "sizeof(tp::StreamConfig) + 5"),
+    ("offsetof(imu_profile_start_t, version)", "sizeof(tp::StreamConfig)"),
+    ("IMU_DLPF_AUTO", "255"),
+    *[
+        (
+            f"offsetof(imu_profile_start_t, profile) + offsetof(imu_profile_t, {field})",
+            f"sizeof(tp::StreamConfig) + {index}",
+        )
+        for index, field in enumerate(("accel_fs", "gyro_fs", "accel_dlpf", "gyro_dlpf"), 1)
+    ],
+    *[
+        (
+            f"offsetof(imu_profile_snapshot_t, {field})",
+            f"offsetof(tp::ImuProfileSnapshot, {field})",
+        )
+        for field in (
+            "version divisor accel_cfg gyro_cfg generation session sample_us mag_us "
+            "mag_raw mag_status reserved mag_ut"
+        ).split()
+    ],
     *[
         (f"offsetof(imu_data_v3_t, {field})", f"offsetof(tp::ImuDataV3, {field})")
         for field in ("accel_raw", "gyro_raw", "accel_fs", "gyro_fs")

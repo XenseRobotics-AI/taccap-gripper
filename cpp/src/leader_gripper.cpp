@@ -242,10 +242,16 @@ protocol::NativeImuStatus LeaderGripper::start_native_imu_v3(unsigned divisor, u
     return start_native_imu_(divisor, encoder_hz, true);
 }
 
-protocol::NativeImuStatus LeaderGripper::start_native_imu_(unsigned divisor, unsigned encoder_hz, bool require_v3) {
+protocol::NativeImuStatus LeaderGripper::start_configured_imu_v3(const ImuProfile& profile,
+        unsigned divisor, unsigned encoder_hz) {
+    return start_native_imu_(divisor, encoder_hz, true, &profile);
+}
+
+protocol::NativeImuStatus LeaderGripper::start_native_imu_(unsigned divisor, unsigned encoder_hz,
+        bool require_v3, const ImuProfile* profile) {
     if (streaming_ || exchange_) throw IoError("Stop the active stream before native IMU", EBUSY);
     if (encoder_hz > 500) throw IoError("Invalid native IMU companion rate", EINVAL);
-    imu_.prepare_native_(divisor, require_v3);
+    imu_.prepare_native_(divisor, require_v3, profile);
     try {
         start_exchange_(1125, encoder_hz, 200, false, divisor);
         return imu_.await_native_(false, 1500);
@@ -329,7 +335,7 @@ bool LeaderGripper::start_exchange_(unsigned imu_hz, unsigned encoder_hz, unsign
         sc.imu_rate = uint16_t(protocol::NATIVE_IMU_FLAG | divisor);
     }
     try {
-        t_.send_cmd(protocol::Cmd::StartStream, protocol::encode(sc));
+        imu_.start_polled_(sc);
     } catch (const NackError& e) {
         // A high-rate rejection is not evidence that only polled mode is
         // missing. Preserve its NACK instead of retrying a different mode.

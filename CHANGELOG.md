@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Both grippers expose per-interval ranges and digital low-pass filters via
+  `start_configured_imu_v3`. Use `imu.supports_profile()` and
+  `imu.read_config(generation)` for capability discovery, verified settings
+  and a full-range magnetic snapshot. The original V3 frame stays at 58 bytes.
 - Both grippers support opt-in native IMU acquisition. Use
   `start_native_imu_v3(divisor=1)` with `imu.on_data_v3` for the nominal
   1125 Hz profile. V3 carries six raw counts and the sensor ranges. The SDK

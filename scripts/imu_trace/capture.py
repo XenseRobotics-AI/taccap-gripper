@@ -28,6 +28,22 @@ def fields(obj):
     }
 
 
+def profile_config(config, divisor):
+    if "imu_profile" not in config:
+        return None
+    settings = config["imu_profile"]
+    require(isinstance(settings, dict) and settings, "Expected a nonempty imu_profile")
+    p = t.ImuProfile(**settings)
+    p.validate(divisor)
+    return p
+
+
+def read_profile(g, info):
+    r = g.imu.read_config(info["start"]["generation"])
+    require(r.session == info["start"]["session"], "IMU session changed")
+    return dict(fields(r), profile=fields(r.profile))
+
+
 def inspect_pair(stack, config):
     ports = [
         str(Path(config[r][key]).resolve(strict=True))
@@ -54,6 +70,8 @@ def inspect_pair(stack, config):
             g.firmware_sn == spec["sn"] and g.ota.get_status().state == 0,
             "Wrong device or OTA in progress",
         )
+        if "imu_profile" in config:
+            require(g.imu.supports_profile(), "Firmware lacks native profile support")
         trace = g.imu.native_trace()
         require(
             trace.role == i and trace.build_id == rec.expected_firmware(config, role),
@@ -91,6 +109,7 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
     require(
         4 <= seconds <= 5400 and 1 <= d <= 11, "Invalid duration or hardware divisor"
     )
+    profile = profile_config(config, d)
     root.mkdir(parents=True, exist_ok=False)
     reserve = int((seconds + 12) * 1125 / d * 2 * 540 + 1_500_000_000)
     if images:
@@ -114,6 +133,8 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
             Path(t._taccap_native.__file__).read_bytes()
         ).hexdigest(),
     )
+    if profile is not None:
+        cap["imu_profile"] = fields(profile)
     if "slave_commit" in config:
         cap["slave_commit"] = config["slave_commit"]
     cap["require_tim1"] = config.get("require_tim1", False)
@@ -150,8 +171,15 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
             )
             try:
                 for r, g in dev.items():
-                    cap[r]["start"] = fields(g.start_native_imu_v3(d, 100))
+                    status = (
+                        g.start_configured_imu_v3(profile, d, 100)
+                        if profile is not None
+                        else g.start_native_imu_v3(d, 100)
+                    )
                     started.add(r)
+                    cap[r]["start"] = fields(status)
+                    if profile is not None:
+                        cap[r]["initial_profile"] = read_profile(g, cap[r])
                     if r == "master" and cap["require_tim1"]:
                         cap[r]["initial_capture"] = fields(
                             g.imu.capture_trace(cap[r]["start"]["generation"])
@@ -198,6 +226,15 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             "Disk reserve reached",
                         )
                         snapshot = {r: diagnostics(g) for r, g in dev.items()}
+                        if profile is not None:
+                            for r, g in dev.items():
+                                reading = read_profile(g, cap[r])
+                                require(
+                                    reading["profile"] == cap[r]["initial_profile"]["profile"]
+                                    and reading["divisor"] == d,
+                                    "IMU settings changed during capture",
+                                )
+                                snapshot[r]["imu_config"] = reading
                         if tick % 40 == 0:
                             for r, g in dev.items():
                                 status = g.native_imu_status()
@@ -241,6 +278,8 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     info["exchange"] = fields(g.exchange_stats())
                     info["finish"] = fields(g.finish_native_imu(timeout_ms=3000))
                     started.remove(r)
+                    if profile is not None:
+                        info["final_profile"] = read_profile(g, info)
                     info["trace"] = fields(
                         g.imu.native_trace(info["finish"]["generation"])
                     )
@@ -320,10 +359,17 @@ def audit(root, cap, *, destination=None):
             trace["calibration_valid"] and trace["clock_locked"],
             "Check offset registers or DRDY clock lock",
         )
-        require(
-            (trace["accel_cfg"] >> 1 & 3, trace["gyro_cfg"] >> 1 & 3) == (2, 3),
-            "Unexpected range",
-        )
+        if "imu_profile" not in cap:
+            require(
+                (trace["accel_cfg"] >> 1 & 3, trace["gyro_cfg"] >> 1 & 3) == (2, 3),
+                "Unexpected default range",
+            )
+        else:
+            first, last = info["initial_profile"], info["final_profile"]
+            require(
+                last["mag_valid"] and last["mag_us"] > first["mag_us"],
+                "No new valid magnetic observation during capture",
+            )
         with (root / f"frames_{r}.csv").open() as f:
             rows = list(csv.DictReader(f))
         require(len(rows) >= cap["seconds"] * 29, "Short camera interval")
@@ -405,6 +451,7 @@ def main():
         parser.error("provide a device config or --replay")
     config = json.loads(args.config.read_text())
     if args.output is None:
+        profile_config(config, 1 if args.divisor is None else args.divisor)
         with ExitStack() as stack:
             inspect_pair(stack, config)
         return

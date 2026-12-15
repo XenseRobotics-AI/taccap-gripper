@@ -290,6 +290,8 @@ public:
     // Prefer V3 counts on capable firmware. The strict variant refuses legacy data.
     protocol::NativeImuStatus start_native_imu(unsigned divisor = 1, unsigned encoder_hz = 100);
     protocol::NativeImuStatus start_native_imu_v3(unsigned divisor = 1, unsigned encoder_hz = 100);
+    protocol::NativeImuStatus start_configured_imu_v3(const ImuProfile& profile,
+        unsigned divisor = 1, unsigned encoder_hz = 100);
     protocol::NativeImuStatus native_imu_status();
     protocol::NativeImuStatus finish_native_imu(unsigned timeout_ms = 2000);
     bool is_exchanging() const noexcept { return exchange_ != nullptr; }
@@ -333,7 +335,7 @@ private:
     std::unique_ptr<Camera>         wrist_;
     bool                            streaming_ = false;
     std::shared_ptr<detail::LeaderExchange> exchange_;
-    protocol::NativeImuStatus start_native_imu_(unsigned divisor, unsigned encoder_hz, bool require_v3);
+    protocol::NativeImuStatus start_native_imu_(unsigned divisor, unsigned encoder_hz, bool require_v3, const ImuProfile* profile = nullptr);
     bool start_exchange_(unsigned imu_hz, unsigned encoder_hz, unsigned exchange_hz, bool fallback_to_streaming, unsigned divisor);
     void stop_exchange_() noexcept;
     GripperPosition                 pos_map_;             // raw<->position, cached

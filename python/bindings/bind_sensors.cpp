@@ -220,6 +220,26 @@ void bind_sensors(py::module_& m) {
             std::memcpy(words.data(), s.offset_words, sizeof(words));
             return words;
         });
+    py::class_<ImuProfile>(m, "ImuProfile",
+        "Physical full scales and DLPF codes 0..7, -1 selects automatic filtering.")
+        .def(py::init<unsigned, unsigned, int, int>(), py::arg("accel_g") = 8,
+             py::arg("gyro_dps") = 2000, py::arg("accel_dlpf") = -1, py::arg("gyro_dlpf") = -1)
+        .def_readonly("accel_g", &ImuProfile::accel_g)
+        .def_readonly("gyro_dps", &ImuProfile::gyro_dps)
+        .def_readonly("accel_dlpf", &ImuProfile::accel_dlpf)
+        .def_readonly("gyro_dlpf", &ImuProfile::gyro_dlpf)
+        .def("validate", &ImuProfile::validate, py::arg("divisor") = 1);
+    py::class_<ImuReadback>(m, "ImuReadback")
+        .def_readonly("profile", &ImuReadback::profile)
+        .def_readonly("divisor", &ImuReadback::divisor)
+        .def_readonly("generation", &ImuReadback::generation)
+        .def_readonly("session", &ImuReadback::session)
+        .def_readonly("sample_us", &ImuReadback::sample_us)
+        .def_readonly("mag_us", &ImuReadback::mag_us)
+        .def_readonly("mag_status", &ImuReadback::mag_status)
+        .def_readonly("mag_raw", &ImuReadback::mag_raw)
+        .def_readonly("mag_uT", &ImuReadback::mag_uT)
+        .def_property_readonly("mag_valid", &ImuReadback::mag_valid);
     py::class_<IMU>(m, "IMU",
         "Inertial unit: accelerometer, gyroscope, magnetometer and temperature.\n\n"
         "read_once() polls a single sample over the command channel; on_data()\n"
@@ -230,6 +250,10 @@ void bind_sensors(py::module_& m) {
         .def("capture_trace", &IMU::capture_trace, py::arg("generation"),
              py::call_guard<py::gil_scoped_release>(),
              "Read optional TIM1/DMA counters for this generation. Raises on unsupported firmware.")
+        .def("supports_profile", &IMU::supports_profile, py::call_guard<py::gil_scoped_release>())
+        .def("read_config", &IMU::read_config, py::arg("generation"),
+             py::call_guard<py::gil_scoped_release>(),
+             "Read effective configuration and the last magnetic observation outside callbacks.")
         .def("native_trace", &IMU::native_trace, py::arg("generation") = 0,
              py::call_guard<py::gil_scoped_release>())
         .def("read_once_v3", [](IMU& self, unsigned timeout_ms) {

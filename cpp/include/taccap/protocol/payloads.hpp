@@ -1168,6 +1168,17 @@ namespace NativeImuFlag {
     constexpr uint16_t Ready = 1, Sealed = 2, Fault = 4;
 }
 
+// 0x61 v1, captured register values and latest magnetic field.
+struct ImuProfileSnapshot {
+    uint8_t version, divisor, accel_cfg, gyro_cfg;
+    uint32_t generation;
+    uint64_t session, sample_us, mag_us;
+    int16_t mag_raw[3];
+    uint8_t mag_status, reserved;
+    float mag_ut[3];
+};
+static_assert(sizeof(ImuProfileSnapshot) == 52, "IMU config/field wire size");
+
 // Cmd 0x1A v1. Little endian, one generation per START_STREAM.
 // 0x1A op 3. Optional snapshot, outside the V3 sample payload.
 struct NativeImuTrace {

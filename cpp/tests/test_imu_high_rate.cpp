@@ -653,6 +653,65 @@ TEST(NativeImuV3, ScaleChangeWithinIntervalRejectsSeal) {
     EXPECT_FALSE(g->is_exchanging());
 }
 
+TEST(NativeImuV3, ConfiguredLeaderFullMagAndRestore) {
+    Pty pty; FakeLeader fw(pty); fw.native.enabled = fw.native.v3 = true;
+    auto g = leader(pty);
+    const tx::ImuProfile p{16, 500, 2, 3};
+    EXPECT_FALSE(g->imu().supports_profile());
+    EXPECT_THROW(g->start_configured_imu_v3(p), tx::ProtocolError);
+    EXPECT_EQ(fw.stream_start_attempts(), 0u);
+    fw.native.profiles = true;
+    std::atomic<bool> scaled{false};
+    auto sub = g->imu().on_data_v3([&](const tx::ImuSampleV3& row) {
+        if (row.accel_fs == 3 && row.gyro_fs == 1 && row.accel_mps2[2] > 19.6f &&
+            row.gyro_radps[2] > 4.36f && row.gyro_radps[2] < 4.37f) scaled = true;
+    });
+    auto s = g->start_configured_imu_v3(p);
+    auto r = g->imu().read_config(s.generation);
+    EXPECT_TRUE(scaled.load());
+    EXPECT_EQ(r.profile.accel_g,16u);
+    EXPECT_EQ(r.profile.gyro_dps,500u);
+    EXPECT_EQ(r.mag_raw[1],-32000);
+    EXPECT_FLOAT_EQ(r.mag_uT[0],4800.f);
+    EXPECT_FLOAT_EQ(r.mag_uT[1],-4800.f);
+    EXPECT_TRUE(r.mag_valid());
+    fw.native.overflow = true;
+    EXPECT_FALSE(g->imu().read_config(s.generation).mag_valid());
+    fw.native.overflow = false;
+    g->finish_native_imu();
+    EXPECT_THROW(g->imu().read_config(s.generation+1), tx::ProtocolError);
+    fw.native.bad_mag_time = true;
+    EXPECT_THROW(g->imu().read_config(s.generation), tx::ProtocolError);
+    fw.native.bad_mag_time = false;
+    auto original = g->start_native_imu_v3();
+    auto defaults = g->imu().read_config(original.generation);
+    EXPECT_EQ(defaults.profile.accel_g, 8u);
+    EXPECT_EQ(defaults.profile.gyro_dps, 2000u);
+    g->finish_native_imu();
+    g->imu().off(sub);
+}
+
+TEST(NativeImuV3, ConfiguredFollowerRejectsInvalidOrWrongFilter) {
+    Pty pty; FakeFollower fw(pty); fw.native.enabled = fw.native.v3 = true;
+    fw.native.profiles = true; fw.exchange_v2 = true;
+    fw.set_imu_v2_supported(true); fw.set_exchange_imu_count(3);
+    auto g = open_follower(pty);
+    EXPECT_THROW(g->start_configured_imu_v3({3,500}), tx::IoError);
+    EXPECT_THROW(g->start_configured_imu_v3({2,500,7,0},5), tx::IoError);
+    const tx::ImuProfile p{4,250,-1,4};
+    fw.native.bad_filter = true;
+    EXPECT_THROW(g->start_configured_imu_v3(p,5), tx::ProtocolError);
+    EXPECT_FALSE(g->is_exchanging());
+    fw.native.bad_filter = false;
+    auto s = g->start_configured_imu_v3(p,5);
+    auto r = g->imu().read_config(s.generation);
+    EXPECT_EQ(r.profile.accel_dlpf,3);
+    EXPECT_EQ(r.profile.gyro_dlpf,4);
+    EXPECT_EQ(r.profile.gyro_dps,250u);
+    EXPECT_THROW(g->start_configured_imu_v3(p), tx::IoError);
+    EXPECT_TRUE(g->finish_native_imu().published);
+}
+
 TEST(NativeImuV3, FullScaleCodesRailsAndInvalidLengths) {
     FakeNativeImu fw;
     uint8_t prefix[44]{}; prefix[36] = 1;

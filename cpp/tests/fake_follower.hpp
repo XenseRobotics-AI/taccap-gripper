@@ -503,9 +503,12 @@ private:
             case tp::Cmd::NativeImuStatus:
                 native.status(pty_, f);
                 return;
+            case tp::Cmd::GetImuConfig: native.config(pty_, f); return;
+            case tp::Cmd::SetImuConfig:
             case tp::Cmd::StartStream: {
+                if (!native.profile_start(pty_, f)) return;
                 std::lock_guard<std::mutex> lk(mu_);
-                if (f.payload.size() != sizeof(stream_config_)) {
+                if (f.cmd == tp::Cmd::StartStream && f.payload.size() != sizeof(stream_config_)) {
                     pty_.send_nack(f.seq, tp::ErrorCode::LengthMismatch);
                     return;
                 }
