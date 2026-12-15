@@ -142,6 +142,20 @@ struct FakeNativeImu {
         if (f.payload.size() != 5) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
         uint32_t generation;
         std::memcpy(&generation, f.payload.data()+1, 4);
+        if (f.payload[0] == 9) {
+            if (!trace_enabled) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
+            tp::ImuMagStartup t{};
+            t.version = 1; t.path = 1; t.state = 3; t.flags = s.flags;
+            t.generation = s.generation; t.session = s.session;
+            t.start_us = 2; t.clear_us = 10530; t.ready_us = 17615;
+            t.startup_polls = 12; t.dor_polls = 5; t.dor_events = 1;
+            t.startup_status = 3;
+            t.dor_recoveries = bad_trace ? 0 : 1;
+            std::vector<uint8_t> bytes(sizeof(t));
+            std::memcpy(bytes.data(), &t, sizeof(t));
+            pty.send_response(f.seq, f.cmd, bytes);
+            return;
+        }
         if (f.payload[0] == 8) {
             if (!trace_enabled) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
             tp::ImuMagTrace t{};
@@ -152,6 +166,7 @@ struct FakeNativeImu {
             t.session = s.session;
             t.start_us = 2;
             t.flush_reads = 2;
+            t.first_sample_us = 17615;
             t.max_poll_gap_us = 5396;
             t.window_us = bad_trace ? 1234 : 0;
             std::vector<uint8_t> bytes(sizeof(t));

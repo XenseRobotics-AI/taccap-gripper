@@ -86,6 +86,35 @@ struct IMU::Capture {
     }
 };
 
+protocol::ImuMagStartup IMU::mag_startup(uint32_t generation) {
+    if (!generation) throw ProtocolError("Magnetic startup requires a generation");
+    std::vector<uint8_t> req(5);
+    req[0] = 9;
+    std::memcpy(req.data() + 1, &generation, sizeof(generation));
+    auto ack = t_.send_cmd(protocol::Cmd::NativeImuStatus, req, std::chrono::milliseconds(250));
+    protocol::ImuMagStartup s{};
+    if (ack.is_nack || ack.data.size() != sizeof(s))
+        throw ProtocolError("Magnetic startup unsupported or malformed");
+    std::memcpy(&s, ack.data.data(), sizeof(s));
+    if (s.version != 1 || s.path < 1 || s.path > 3 || s.generation != generation ||
+        !(s.flags & protocol::NativeImuFlag::Ready) || (s.flags & ~7u) || !s.session ||
+        s.state < 1 || s.state > 4 || !s.start_us || !s.startup_polls ||
+        s.dor_recoveries > s.dor_events || s.dor_events > s.dor_polls ||
+        s.dor_polls > s.startup_polls || s.live_recoveries > s.live_events ||
+        bool(s.startup_status & 2u) != bool(s.dor_polls) || bool(s.dor_polls) != bool(s.dor_events) ||
+        s.retries > s.dor_events || s.dor_events - s.dor_recoveries > 1 ||
+        s.live_events - s.live_recoveries > 1 || (s.state != 3 && s.live_events) ||
+        (s.startup_status & ~11u) || s.retries > 3 || s.reason > 7 ||
+        (s.clear_us && s.clear_us < s.start_us) ||
+        (s.state == 1 && s.clear_us) || (s.state == 2 && !s.clear_us) ||
+        (s.state == 3) != bool(s.ready_us) || (s.state == 4) != bool(s.failed_us) ||
+        (s.state == 4) != bool(s.reason) || (s.failed_us && s.failed_us < s.start_us) ||
+        (s.ready_us && (!s.clear_us || s.ready_us <= s.clear_us ||
+                        s.ready_us - s.start_us >= 50000 || s.dor_events != s.dor_recoveries)))
+        throw ProtocolError("Invalid magnetic startup");
+    return s;
+}
+
 protocol::ImuMagTrace IMU::mag_trace(uint32_t generation) {
     if (!generation) throw ProtocolError("Magnetic trace requires a generation");
     std::vector<uint8_t> req(5);

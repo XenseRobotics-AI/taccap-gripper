@@ -1,5 +1,6 @@
 """Magnetic archive boundary, independent of any physical gripper."""
 
+import io
 from types import SimpleNamespace
 
 import pytest
@@ -208,3 +209,127 @@ def test_magnetic_fault_or_progress_cannot_disappear(tmp_path, key):
         writer.poll(imu)
         with pytest.raises(ValueError, match="regressed"):
             writer.poll(imu)
+
+
+def _startup(**kwargs):
+    s = dict(
+        version=1,
+        path=1,
+        flags=1,
+        generation=42,
+        session=2**63 + 1,
+        start_us=10000,
+        clear_us=14000,
+        ready_us=27613,
+        failed_us=0,
+        startup_polls=16,
+        dor_polls=5,
+        dor_events=1,
+        dor_recoveries=1,
+        live_events=0,
+        live_recoveries=0,
+        state=3,
+        reason=0,
+        startup_status=3,
+        retries=0,
+    )
+    s.update(kwargs)
+    return s
+
+
+def test_quarantine_wait_and_recovered_seal():
+    assert callable(t.IMU.mag_startup)
+    pages = iter(
+        [
+            _startup(state=1, ready_us=0, clear_us=0, dor_recoveries=0),
+            _startup(state=2, ready_us=0),
+            _startup(),
+        ]
+    )
+    imu = SimpleNamespace(mag_startup=lambda g: SimpleNamespace(**next(pages)))
+    info = {}
+    rec.wait_mag_startup(imu, SimpleNamespace(**_startup()), "shadow", 1, info)
+    assert info["mag_startup_checks"] == 3
+    assert info["initial_mag_startup"] == _startup()
+    trace = dict(
+        path=1,
+        generation=42,
+        session=2**63 + 1,
+        start_us=10000,
+        first_sample_us=27613,
+        first_reason=0,
+        window_reason=0,
+        first_fault_us=0,
+        window_us=0,
+    )
+    info.update(initial_mag_trace=trace, mag_trace=trace, mag_startup=_startup(flags=3))
+    rec.verify_mag_startup(info, False)
+    rec.verify_mag_startup(info, True)
+    for bad in (
+        None,
+        _startup(flags=3, dor_polls=6),
+        _startup(flags=3, ready_us=27614),
+        _startup(),
+    ):
+        with pytest.raises(ValueError):
+            rec.verify_mag_startup(dict(info, mag_startup=bad), True)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(state=4, reason=7, failed_us=60000, ready_us=0),
+        dict(session=1),
+        dict(generation=1),
+        dict(clear_us=0),
+        dict(ready_us=60000),
+        dict(dor_recoveries=0),
+        dict(live_events=1, live_recoveries=1),
+        dict(path=3),
+        dict(startup_status=1),
+        dict(retries=4),
+    ],
+)
+def test_bad_startup_stops_with_evidence(change):
+    report = _startup(**change)
+    imu = SimpleNamespace(mag_startup=lambda g: SimpleNamespace(**report))
+    info = {}
+    with pytest.raises(ValueError):
+        rec.wait_mag_startup(imu, SimpleNamespace(**_startup()), "shadow", 1, info)
+    assert info == dict(mag_startup_checks=1, initial_mag_startup=report)
+
+
+def test_stuck_startup_host_timeout(monkeypatch):
+    clock = iter([0, 0.25, 0.51])
+    monkeypatch.setattr(rec.time, "monotonic", lambda: next(clock))
+    imu = SimpleNamespace(
+        mag_startup=lambda g: SimpleNamespace(**_startup(state=2, ready_us=0))
+    )
+    with pytest.raises(ValueError, match="timed out"):
+        rec.wait_mag_startup(imu, SimpleNamespace(**_startup()), "shadow", 1, {})
+
+
+def test_wait_first_must_get_clean_history(monkeypatch):
+    writer = rec.MagWriter(io.StringIO(), SimpleNamespace(**_startup()))
+    page = dict(dor=0, hofl=0, bus_errors=0, incomplete=0)
+    monkeypatch.setattr(writer, "poll", lambda imu: dict(page, dor=1))
+    with pytest.raises(ValueError, match="dirty"):
+        writer.wait_first(None, 10, 20)
+    clock = iter([0, 0.5])
+    monkeypatch.setattr(rec.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(writer, "poll", lambda imu: page)
+    with pytest.raises(ValueError, match="published"):
+        writer.wait_first(None, 10, 20)
+
+
+def test_first_published_conversion_and_warmup():
+    for ready in (50, 10000):
+        writer = rec.MagWriter(io.StringIO(), SimpleNamespace(**_startup()))
+        assert writer.wait_first(FakeImu(), 100, ready)["published"] == 30
+        assert writer.first_us == 10000
+    for first_ag, ready in ((100, 9999), (100, 10001), (10001, 50)):
+        writer = rec.MagWriter(io.StringIO(), SimpleNamespace(**_startup()))
+        with pytest.raises(ValueError, match="coverage"):
+            writer.wait_first(FakeImu(), first_ag, ready)
+    with pytest.raises(ValueError, match="coverage"):
+        rec._check_first_mag(30101, 100, 30101)

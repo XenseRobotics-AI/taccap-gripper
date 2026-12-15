@@ -249,6 +249,10 @@ cursor = page.next_cursor
 
 在 `strict_imu`、`require_mag_history` 均为 true 的配置中，可选填 `"mag_path": "shadow"`（A）或 `"mag_path": "fifo"`（B）。A 在分频 1–3 走门控，4–11 走自动整组影子。B 要求专用实验固件。两组保持双 TIM1 和 V3。两次运行仅更换磁场路径，先比较同一滤波档的启动记录，再比较各分频、长尾延迟、六轴连续性及从爪控制周期。固件提交号相同也需核验实际路径。
 
+- 可在上述配置中显式加入 `"require_mag_startup": true`。此时在启动相机前分别查询两爪 `imu.mag_startup(generation)`（可选的 `0x1A` 操作 9），核对路径、会话和代次，等到首条有效观测且读到可发布的磁场历史。未开启此选项的 V3 采集及旧数据复读不依赖操作 9。显式请求时若固件不支持，拒收并保留错误，不静默降级。
+- `state` 取 1 清理、2 等新观测、3 已接纳、4 本代启动失败。MCU 从预读结束起要求在 50 ms 内接纳，期间最多退回清理三次。SDK 的状态轮询和等待首条历史分别设 500 ms、250 ms 主机等待预算，单条命令有独立超时。六轴 READY 不能替代磁场就绪。
+- `initial_mag_startup`、`mag_startup` 分别是开启与封口快照，失败时尽量保存 `failure_mag_startup`。核对 `ready_us` 与操作 8 的 `first_sample_us`，检查启动证据未被改写。启动期 `dor_polls` 为命中次数，`dor_events` 为连续异常段数，须全部恢复。运行期 `live_events` 非零即使随后恢复也不能通过磁场验收。通过后在 quality.json 与 metadata.json 中保留诊断。
+- 单独测六轴可显式指定 `"six_axis_only": true`，需 strict_imu 开启且 require_mag_history 关闭。仍核对六轴、配置、身份和所选路径，仅跳过对磁场更新的要求。该结果不能作为磁场验收证据。
 - 新接口 `imu.mag_trace(generation)` 对应 `0x1A` 操作 8。未指定 mag_path 的脚本不发送该查询，可复读旧记录。显式要求该证据时，老固件不支持、路径不符、换代或封口不一致都会拒收。
 - `initial_mag_trace` 和 `mag_trace` 保存启动与封口快照。启动状态并集可能包含已隔离的 DOR。运行期 DOR、HOFL、总线错误、读取歧义和启动隔离失败仍会使磁场验收失败。比较 `window_us - previous_us` 和 `window_us - request_us` 时需确认对应时刻非零。前者为观测窗口，后者为请求耗时。
 - 首次故障码依次为 1 DOR、2 HOFL、3 辅助总线、4 疑似重复、5 积压或跨窗、6 超时或未确认、7 启动隔离失败。首次窗口故障单独保留。磁场时间仍为 MCU 观测或 FIFO 槽时刻，无法从连续索引推断不可见的芯片内部转换。

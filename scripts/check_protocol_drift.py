@@ -69,6 +69,7 @@ STRUCT_MAP = {
     "imu_mag_header_t": "MagHeader",
     "imu_mag_record_t": "MagRecord",
     "native_imu_status_t": "NativeImuStatus",
+    "imu_mag_startup_t": "ImuMagStartup",
     "imu_mag_trace_t": "ImuMagTrace",
     "imu_guard_trace_t": "ImuGuardTrace",
     "imu_pair_trace_t": "ImuPairTrace",
@@ -235,7 +236,10 @@ CONSTANT_MAP = [
         ).split()
     ],
     *[
-        (f"offsetof(imu_guard_trace_t, {field})", f"offsetof(tp::ImuGuardTrace, {field})")
+        (
+            f"offsetof(imu_guard_trace_t, {field})",
+            f"offsetof(tp::ImuGuardTrace, {field})",
+        )
         for field in "version source flags generation session checks sweeps edge_faults bank reg expected actual fault_us mag_ambiguous mag_fifo mag_pending config_fault reserved".split()
     ],
     *[
@@ -245,6 +249,17 @@ CONSTANT_MAP = [
             "request_us first_sample_us max_poll_gap_us max_request_us records flush_reads "
             "flush_status first_reason first_status window_reason flush_elapsed_us max_records "
             "window_status pending_status"
+        ).split()
+    ],
+    *[
+        (
+            f"offsetof(imu_mag_startup_t, {field})",
+            f"offsetof(tp::ImuMagStartup, {field})",
+        )
+        for field in (
+            "version path flags generation session start_us clear_us ready_us failed_us "
+            "startup_polls dor_polls dor_events dor_recoveries live_events live_recoveries "
+            "state reason startup_status retries"
         ).split()
     ],
     # 0x1A Native IMU v1. Include offsets to catch same-size field changes.

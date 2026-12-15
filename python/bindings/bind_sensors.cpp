@@ -135,6 +135,27 @@ void bind_sensors(py::module_& m) {
                                "or not 8-bit 3-channel.");
 
     // ---- IMU ------------------------------------------------------------
+    using MagStartup = protocol::ImuMagStartup;
+    py::class_<MagStartup>(m, "ImuMagStartup")
+        .def_readonly("version", &MagStartup::version)
+        .def_readonly("path", &MagStartup::path)
+        .def_readonly("flags", &MagStartup::flags)
+        .def_readonly("generation", &MagStartup::generation)
+        .def_readonly("session", &MagStartup::session)
+        .def_readonly("start_us", &MagStartup::start_us)
+        .def_readonly("clear_us", &MagStartup::clear_us)
+        .def_readonly("ready_us", &MagStartup::ready_us)
+        .def_readonly("failed_us", &MagStartup::failed_us)
+        .def_readonly("startup_polls", &MagStartup::startup_polls)
+        .def_readonly("dor_polls", &MagStartup::dor_polls)
+        .def_readonly("dor_events", &MagStartup::dor_events)
+        .def_readonly("dor_recoveries", &MagStartup::dor_recoveries)
+        .def_readonly("live_events", &MagStartup::live_events)
+        .def_readonly("live_recoveries", &MagStartup::live_recoveries)
+        .def_readonly("state", &MagStartup::state)
+        .def_readonly("reason", &MagStartup::reason)
+        .def_readonly("startup_status", &MagStartup::startup_status)
+        .def_readonly("retries", &MagStartup::retries);
     using MagTrace = protocol::ImuMagTrace;
     py::class_<MagTrace>(m, "ImuMagTrace")
         .def_readonly("version", &MagTrace::version)
@@ -323,6 +344,9 @@ void bind_sensors(py::module_& m) {
         "Inertial unit: accelerometer, gyroscope, magnetometer and temperature.\n\n"
         "read_once() polls a single sample over the command channel; on_data()\n"
         "subscribes to the stream that start_streaming() drives.")
+        .def("mag_startup", &IMU::mag_startup, py::arg("generation"),
+             py::call_guard<py::gil_scoped_release>(),
+             "Read optional startup state, quarantine and DOR episodes outside callbacks.")
         .def("mag_trace", &IMU::mag_trace, py::arg("generation"),
              py::call_guard<py::gil_scoped_release>(),
              "Read optional magnetic startup and first-fault timing for this capture.")

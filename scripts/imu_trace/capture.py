@@ -164,6 +164,21 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
             "A/B requires strict IMU and a known magnetic path",
         )
         cap["mag_path"] = config["mag_path"]
+    six_only = config.get("six_axis_only", False)
+    require(
+        type(six_only) is bool
+        and (not six_only or (cap["strict_imu"] and not magnetic)),
+        "six_axis_only requires strict IMU with no magnetic history",
+    )
+    if six_only:
+        cap["six_axis_only"] = True
+    startup = config.get("require_mag_startup", False)
+    require(
+        type(startup) is bool and (not startup or (magnetic and "mag_path" in cap)),
+        "Magnetic startup requires strict history and path",
+    )
+    if startup:
+        cap["require_mag_startup"] = True
     mag_writers = {}
     writers = {}
     started = set()
@@ -209,6 +224,8 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             and guard["flags"] == 1,
                             f"{r} requires active TIM1 capture and live guard",
                         )
+                    if startup:
+                        rec.wait_mag_startup(g.imu, status, cap["mag_path"], d, cap[r])
                     if "mag_path" in cap:
                         initial = cap[r]["initial_mag_trace"] = fields(
                             g.imu.mag_trace(status.generation)
@@ -222,12 +239,28 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             status.session,
                             False,
                         )
+                        if magnetic:
+                            require(
+                                not initial["first_reason"]
+                                and not initial["window_reason"],
+                                f"{r} magnetic startup fault: {initial}",
+                            )
+                        if startup:
+                            rec.verify_mag_startup(cap[r], False)
                     if magnetic:
                         stream = files.enter_context(
                             (root / f"mag_{r}.csv").open("x", newline="")
                         )
                         mag_writers[r] = rec.MagWriter(stream, status)
-                        cap[r]["magnetic"] = mag_writers[r].poll(g.imu)
+                        cap[r]["magnetic"] = (
+                            mag_writers[r].wait_first(
+                                g.imu,
+                                status.first_us,
+                                cap[r]["initial_mag_startup"]["ready_us"],
+                            )
+                            if startup
+                            else mag_writers[r].poll(g.imu)
+                        )
                     if profile is not None:
                         cap[r]["initial_profile"] = read_profile(g, cap[r])
                     if r in tim1_roles:
@@ -256,6 +289,18 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                 rec.record_raw_clock(cap)
                 service_for(1)
                 rec.record_raw_clock(cap)
+                if startup:
+                    for r in dev:
+                        page = cap[r]["magnetic"]
+                        require(
+                            not any(
+                                page[k]
+                                for k in ("dor", "hofl", "incomplete", "bus_errors")
+                            )
+                            and page["published"] > 0
+                            and 0 <= page["poll_us"] - page["latest_us"] <= 30000,
+                            f"{r} magnetic fault or stale page before camera start: {page}",
+                        )
                 for r, g in dev.items():
                     require(writers[r].count > 0, "No samples after READY")
                     cap[r]["during"].append(rec.probe_clock(g))
@@ -349,6 +394,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                                         snapshot[r]["mag_trace"] = fields(
                                             g.imu.mag_trace(status.generation)
                                         )
+                                    if startup:
+                                        snapshot[r]["mag_startup"] = fields(
+                                            g.imu.mag_startup(status.generation)
+                                        )
                                 snapshot[r]["trace"] = fields(
                                     g.imu.native_trace(status.generation)
                                 )
@@ -401,6 +450,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                         info["mag_trace"] = fields(
                             g.imu.mag_trace(info["finish"]["generation"])
                         )
+                    if startup:
+                        info["mag_startup"] = fields(
+                            g.imu.mag_startup(info["finish"]["generation"])
+                        )
                     if magnetic:
                         info["magnetic"] = mag_writers[r].drain(g.imu, sealed=True)
                     if profile is not None:
@@ -436,6 +489,13 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             cap[r]["failure_mag_trace"] = fields(
                                 g.imu.mag_trace(cap[r]["start"]["generation"])
                             )
+                        if startup:
+                            try:
+                                cap[r]["failure_mag_startup"] = fields(
+                                    g.imu.mag_startup(cap[r]["start"]["generation"])
+                                )
+                            except Exception as exc:
+                                cap[r]["mag_startup_error"] = str(exc)
                         cap[r]["failure_trace"] = fields(
                             g.imu.native_trace(cap[r]["start"]["generation"])
                         )
@@ -498,7 +558,7 @@ def audit(root, cap, *, destination=None, verify_shared_rate=False):
                 (trace["accel_cfg"] >> 1 & 3, trace["gyro_cfg"] >> 1 & 3) == (2, 3),
                 "Unexpected default range",
             )
-        else:
+        elif not cap.get("six_axis_only"):
             first, last = info["initial_profile"], info["final_profile"]
             require(
                 last["mag_valid"] and last["mag_us"] > first["mag_us"],

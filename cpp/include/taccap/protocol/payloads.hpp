@@ -1216,6 +1216,20 @@ struct NativeImuTrace {
 };
 static_assert(sizeof(NativeImuTrace) == 132);
 
+// Optional 0x1A op 9. State 1 clearing, 2 awaiting first sample,
+// 3 ready, 4 failed. Independent of the native A/G READY flag.
+struct ImuMagStartup {
+    uint8_t version, path;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session;
+    uint64_t start_us, clear_us, ready_us, failed_us;
+    uint32_t startup_polls, dor_polls, dor_events, dor_recoveries;
+    uint32_t live_events, live_recoveries;
+    uint8_t state, reason, startup_status, retries;
+};
+static_assert(sizeof(ImuMagStartup) == 76);
+
 // Optional 0x1A op 8, independent of the V3 sample/guard wire sizes.
 struct ImuMagTrace {
     uint8_t version, path;

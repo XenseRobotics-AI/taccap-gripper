@@ -35,6 +35,16 @@ def _check(ok, why):
 MAG_HEADER = "session generation index mcu_us raw_x raw_y raw_z status".split()
 
 
+def _check_first_mag(first, first_ag, ready):
+    # A conversion completed in warmup may predate the first retained A/G row.
+    _check(
+        0 < ready <= first
+        and 0 <= first - first_ag <= 30000
+        and (ready < first_ag or ready == first),
+        "First magnetic row does not match startup or coverage",
+    )
+
+
 class MagWriter:
     """Poll on the application thread, never from a sensor callback."""
 
@@ -43,7 +53,7 @@ class MagWriter:
         self.writer = csv.writer(file, lineterminator="\n")
         self.writer.writerow(MAG_HEADER)
         self.session, self.generation = start.session, start.generation
-        self.cursor = self.previous = 0
+        self.cursor = self.previous = self.first_us = 0
 
         self.live_polls = self.max_service_gap_us = self.max_backlog = 0
         self.last_live_ns = None
@@ -58,6 +68,21 @@ class MagWriter:
         self.last_live_ns = now
         self.live_polls += 1
         return self._read(imu, sealed=False, single=True)
+
+    def wait_first(self, imu, first_ag, ready):
+        """A conversion during A/G warmup may precede history cursor zero."""
+        deadline = time.monotonic() + 0.25
+        while True:
+            page = self.poll(imu)
+            _check(
+                not any(page[k] for k in ("dor", "hofl", "bus_errors", "incomplete")),
+                f"Magnetic history dirty at startup: {page}",
+            )
+            if self.cursor:
+                _check_first_mag(self.first_us, first_ag, ready)
+                return page
+            _check(time.monotonic() < deadline, "No published magnetic observation")
+            time.sleep(0.004)
 
     def drain(self, imu, *, sealed=False):
         """Keep the existing full-drain API, including the final sealed tail."""
@@ -111,6 +136,8 @@ class MagWriter:
                         row.status,
                     ]
                 )
+                if not self.cursor:
+                    self.first_us = row.time_us
                 self.previous = row.time_us
                 self.cursor += 1
             _check(
@@ -139,7 +166,7 @@ class MagWriter:
                 return result
 
 
-def audit_mag(path, finish, stats):
+def audit_mag(path, finish, stats, *, ready_us=None):
     """Check MCU observations. These cannot prove the ADC lost exactly zero conversions."""
     _check(
         stats["sealed"]
@@ -194,6 +221,8 @@ def audit_mag(path, finish, stats):
         and max_gap <= 30000,
         "Magnetic coverage or count mismatch",
     )
+    if ready_us is not None:
+        _check_first_mag(first, finish["first_us"], ready_us)
     hz = (n - 1) * 1e6 / (last - first)
     _check(95 <= hz <= 105, "Unexpected magnetic rate")
     return dict(
@@ -408,6 +437,85 @@ def verify_mag_path(trace, guard, expected, divisor, generation, session, sealed
     )
 
 
+def _startup_identity(s, path, generation, session, sealed):
+    _check(
+        isinstance(s, dict)
+        and s.get("version") == 1
+        and s.get("path") == path
+        and s.get("flags") == (3 if sealed else 1)
+        and s.get("generation") == generation
+        and s.get("session") == session
+        and s.get("state") in (1, 2, 3, 4),
+        f"Wrong magnetic startup state or session: {s}",
+    )
+
+
+def _startup_ready(s):
+    _check(
+        s["state"] == 3
+        and s.get("reason") == s.get("failed_us") == 0
+        and 0 < s.get("start_us", 0) <= s.get("clear_us", 0) < s.get("ready_us", 0)
+        and s["ready_us"] - s["start_us"] < 50000
+        and s.get("startup_polls", 0) > 0
+        and 0
+        <= s.get("dor_recoveries", -1)
+        == s.get("dor_events", -1)
+        <= s.get("dor_polls", -1)
+        <= s["startup_polls"]
+        and 0 <= s.get("retries", -1) <= min(3, s["dor_events"])
+        and not s.get("startup_status", -1) & ~11
+        and bool(s["startup_status"] & 2)
+        == bool(s["dor_polls"])
+        == bool(s["dor_events"])
+        and s.get("live_events") == s.get("live_recoveries") == 0,
+        f"Magnetic startup failed, late or dirty: {s}",
+    )
+
+
+def wait_mag_startup(imu, status, expected, divisor, info):
+    """Poll outside callbacks. Host command allowance is separate from MCU time."""
+    path = 3 if expected == "fifo" else (1 if divisor <= 3 else 2)
+    deadline = time.monotonic() + 0.5
+    while True:
+        report = imu.mag_startup(status.generation)
+        s = info["initial_mag_startup"] = {
+            k: getattr(report, k)
+            for k in (
+                "version path flags generation session start_us clear_us ready_us failed_us "
+                "startup_polls dor_polls dor_events dor_recoveries live_events live_recoveries "
+                "state reason startup_status retries"
+            ).split()
+        }
+        info["mag_startup_checks"] = info.get("mag_startup_checks", 0) + 1
+        _startup_identity(s, path, status.generation, status.session, False)
+        if s["state"] in (3, 4):
+            _startup_ready(s)
+            return
+        _check(time.monotonic() < deadline, f"Magnetic startup timed out: {s}")
+        time.sleep(0.004)
+
+
+def verify_mag_startup(info, sealed):
+    trace = info["mag_trace" if sealed else "initial_mag_trace"]
+    s = info.get("mag_startup" if sealed else "initial_mag_startup")
+    _startup_identity(s, trace["path"], trace["generation"], trace["session"], sealed)
+    _startup_ready(s)
+    _check(
+        s["start_us"] == trace["start_us"]
+        and s["ready_us"] == trace.get("first_sample_us")
+        and not any(
+            trace.get(k, -1)
+            for k in ("first_reason", "window_reason", "first_fault_us", "window_us")
+        ),
+        f"Magnetic startup and observation trace disagree: {trace}",
+    )
+    if sealed:
+        _check(
+            s == dict(info["initial_mag_startup"], flags=3),
+            "Magnetic startup evidence changed",
+        )
+
+
 def _verify_mag_trace(cap, info):
     b = info["finish"]
     for sealed in (False, True):
@@ -422,6 +530,8 @@ def _verify_mag_trace(cap, info):
             b["session"],
             sealed,
         )
+        if cap.get("require_mag_startup"):
+            verify_mag_startup(info, sealed)
     start, trace = info["initial_mag_trace"], info["mag_trace"]
     _check(
         all(
@@ -674,6 +784,21 @@ def _verify_segment(cap, role, *, verify_shared_rate=False):
     )
     strict = cap.get("strict_imu", False)
     _check(type(strict) is bool, "Invalid strict_imu setting")
+    six_only = cap.get("six_axis_only", False)
+    _check(
+        type(six_only) is bool
+        and (not six_only or (strict and cap.get("require_mag_history") is False)),
+        "Invalid six-axis-only selection",
+    )
+    startup = cap.get("require_mag_startup", False)
+    _check(
+        type(startup) is bool
+        and (
+            not startup
+            or (strict and cap.get("require_mag_history") is True and "mag_path" in cap)
+        ),
+        "Magnetic startup requires strict history and path",
+    )
     if d.get("model_records") and "warmup" in b:
         _check(
             d["drdy_events"] == b["valid_records"] + b["warmup"]
@@ -1045,7 +1170,12 @@ def export_wrist(
             q.update(raw_sha256=_sha(raw), frames_sha256=_sha(frames))
             if capture.get("require_mag_history"):
                 q["magnetic"] = audit_mag(
-                    source / f"mag_{role}.csv", info["finish"], info["magnetic"]
+                    source / f"mag_{role}.csv",
+                    info["finish"],
+                    info["magnetic"],
+                    ready_us=info["mag_startup"]["ready_us"]
+                    if capture.get("require_mag_startup")
+                    else None,
                 )
             item["update_rate"] = q["mapped_hz"]
             if "imu_profile" in capture:
@@ -1055,6 +1185,9 @@ def export_wrist(
             if "mag_path" in capture:
                 q["mag_trace"] = info["mag_trace"]
                 item["mag_path"] = capture["mag_path"]
+                if capture.get("require_mag_startup"):
+                    q["mag_startup"] = info["mag_startup"]
+                    item["mag_startup"] = info["mag_startup"]
             if "guard_trace" in info:
                 guard = q["guard_trace"] = info["guard_trace"]
                 if "magnetic" in q:
