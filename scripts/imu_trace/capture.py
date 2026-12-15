@@ -70,6 +70,8 @@ def inspect_pair(stack, config):
             g.firmware_sn == spec["sn"] and g.ota.get_status().state == 0,
             "Wrong device or OTA in progress",
         )
+        if config.get("require_mag_history", False):
+            require(g.imu.supports_mag_history(), "No native magnetic history support")
         if "imu_profile" in config:
             require(g.imu.supports_profile(), "Firmware lacks native profile support")
         trace = g.imu.native_trace()
@@ -112,6 +114,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
     profile = profile_config(config, d)
     root.mkdir(parents=True, exist_ok=False)
     reserve = int((seconds + 12) * 1125 / d * 2 * 540 + 1_500_000_000)
+    magnetic = config.get("require_mag_history", False)
+    require(type(magnetic) is bool, "require_mag_history must be a boolean")
+    if magnetic:
+        reserve += (seconds + 12) * 2 * 110 * 128
     if images:
         reserve += seconds * 60 * 1_000_000
     require(
@@ -145,6 +151,8 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
         and (not cap["require_pair_trace"] or cap["require_tim1"]),
         "Pair trace requires TIM1",
     )
+    cap["require_mag_history"] = magnetic
+    mag_writers = {}
     writers = {}
     started = set()
     cams = {}
@@ -179,6 +187,11 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     )
                     started.add(r)
                     cap[r]["start"] = fields(status)
+                    if magnetic:
+                        stream = files.enter_context(
+                            (root / f"mag_{r}.csv").open("x", newline="")
+                        )
+                        mag_writers[r] = rec.MagWriter(stream, status)
                     if profile is not None:
                         cap[r]["initial_profile"] = read_profile(g, cap[r])
                     if r == "master" and cap["require_tim1"]:
@@ -194,6 +207,8 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                 time.sleep(1)
                 rec.record_raw_clock(cap)
                 for r, g in dev.items():
+                    if magnetic:
+                        mag_writers[r].drain(g.imu)
                     require(writers[r].count > 0, "No samples after READY")
                     cap[r]["during"].append(rec.probe_clock(g))
                     f = files.enter_context((root / f"frames_{r}.csv").open("x"))
@@ -206,9 +221,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     files.callback(stop_camera, cams[r])
                 start = time.monotonic()
                 tick = 0
+                ticks_per_second = 5 if magnetic else 4
                 with (root / "diagnostics.jsonl").open("x") as log:
                     while any(p.poll() is None for p in cams.values()):
-                        time.sleep(0.25)
+                        time.sleep(1 / ticks_per_second)
                         tick += 1
                         require(
                             time.monotonic() - start < seconds + 8, "Camera timeout"
@@ -222,7 +238,10 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             "Writer stopped",
                         )
                         rec.record_raw_clock(cap)
-                        if tick % 4:
+                        if magnetic:
+                            for r, g in dev.items():
+                                cap[r]["magnetic"] = mag_writers[r].drain(g.imu)
+                        if tick % ticks_per_second:
                             continue
                         cap["host_clock"].append(rec.wall_probe())
                         require(
@@ -230,6 +249,25 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             "Disk reserve reached",
                         )
                         snapshot = {r: diagnostics(g) for r, g in dev.items()}
+                        if magnetic:
+                            for r in dev:
+                                mag = snapshot[r]["magnetic"] = cap[r]["magnetic"]
+                                print(
+                                    r,
+                                    "AK09916",
+                                    {
+                                        key: mag[key]
+                                        for key in (
+                                            "published",
+                                            "dor",
+                                            "hofl",
+                                            "bus_errors",
+                                            "incomplete",
+                                            "max_age_us",
+                                        )
+                                    },
+                                    flush=True,
+                                )
                         if profile is not None:
                             for r, g in dev.items():
                                 reading = read_profile(g, cap[r])
@@ -240,7 +278,7 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                                     "IMU settings changed during capture",
                                 )
                                 snapshot[r]["imu_config"] = reading
-                        if tick % 40 == 0:
+                        if tick % (10 * ticks_per_second) == 0:
                             for r, g in dev.items():
                                 status = g.native_imu_status()
                                 snapshot[r]["status"] = fields(status)
@@ -285,6 +323,8 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     info["exchange"] = fields(g.exchange_stats())
                     info["finish"] = fields(g.finish_native_imu(timeout_ms=3000))
                     started.remove(r)
+                    if magnetic:
+                        info["magnetic"] = mag_writers[r].drain(g.imu, sealed=True)
                     if profile is not None:
                         info["final_profile"] = read_profile(g, info)
                     info["trace"] = fields(
@@ -409,6 +449,8 @@ def audit(root, cap, *, destination=None, verify_shared_rate=False):
         root, destination, cap, verify_shared_rate=verify_shared_rate
     )
     for r, q in quality.items():
+        if "magnetic" in q:
+            print(r, "AK09916", q["magnetic"])
         print(
             r,
             q["rows"],

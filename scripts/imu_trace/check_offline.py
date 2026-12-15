@@ -174,6 +174,44 @@ def main():
             == (root / "derived/SHA256SUMS").read_bytes(),
             "Non-deterministic replay",
         )
+        cap["require_mag_history"] = True
+        for role in ("master", "slave"):
+            sid = cap[role]["finish"]["session"]
+            with (root / f"mag_{role}.csv").open("x", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(rec.MAG_HEADER)
+                for k in range(401):
+                    writer.writerow(
+                        [sid, 11, k, 1000000 + k * 10000, 32000, -32000, 0, 1]
+                    )
+            cap[role]["magnetic"] = dict(
+                generation=11,
+                session=sid,
+                divisor=1,
+                mode=8,
+                delay_ctrl=128,
+                slv0_ctrl=0x81,
+                status=0,
+                published=401,
+                observations=401,
+                sealed=True,
+                fault=False,
+                latest_us=5000000,
+                poll_us=5000100,
+                age_count=n,
+                age_over_20ms=0,
+                max_age_us=9900,
+                polls=n,
+                dor=0,
+                hofl=0,
+                bus_errors=0,
+                incomplete=0,
+            )
+        paired = audit(root, cap, destination=root / "magnetic")
+        require(
+            all(paired[r]["magnetic"]["measured_hz"] == 100 for r in paired),
+            "Magnetic replay",
+        )
         cap["imu_profile"] = {"accel_g": 8, "gyro_dps": 2000}
         cap["imu_profile"] = fields(profile_config(cap, 1))
         for role in ("master", "slave"):

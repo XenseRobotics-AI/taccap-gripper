@@ -1168,6 +1168,28 @@ namespace NativeImuFlag {
     constexpr uint16_t Ready = 1, Sealed = 2, Fault = 4;
 }
 
+// 0x6A v1. Standalone cursor-based history, no changes to V3 samples.
+constexpr unsigned MAG_PAGE_SIZE = 24, MAG_CAPACITY = 256;
+struct MagRequest {
+    uint32_t generation, cursor;
+    uint64_t session;
+};
+struct MagHeader {
+    uint8_t version, count, flags, divisor;
+    uint32_t generation;
+    uint64_t session, poll_us, latest_us;
+    uint32_t published, first, observations, dor, hofl, bus_errors, incomplete, polls;
+    uint32_t age_count, age_over_20ms, max_age_us;
+    uint8_t mode, slv0_ctrl, delay_ctrl, status;
+};
+struct MagRecord {
+    uint64_t time_us;
+    int16_t raw[3];
+    uint8_t status, reserved;
+};
+static_assert(sizeof(MagRequest)==16 && sizeof(MagHeader)==80 && sizeof(MagRecord)==16,
+              "Magnetic history wire format");
+
 // 0x61 v1, captured register values and latest magnetic field.
 struct ImuProfileSnapshot {
     uint8_t version, divisor, accel_cfg, gyro_cfg;

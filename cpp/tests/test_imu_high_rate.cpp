@@ -653,6 +653,53 @@ TEST(NativeImuV3, ScaleChangeWithinIntervalRejectsSeal) {
     EXPECT_FALSE(g->is_exchanging());
 }
 
+TEST(NativeImuV3, MagneticHistoryChecksCursorSessionTimeAndSeal) {
+    Pty pty; FakeLeader fw(pty); fw.native.enabled = fw.native.v3 = true;
+    auto g = leader(pty);
+    EXPECT_FALSE(g->imu().supports_mag_history());
+    fw.native.mag_enabled = true;
+    ASSERT_TRUE(g->imu().supports_mag_history());
+    auto start = g->start_native_imu_v3();
+    auto read = [&](uint32_t cursor) {
+        return g->imu().read_mag_batch(start.generation, start.session, cursor);
+    };
+    auto page = read(0);
+    ASSERT_EQ(page.samples.size(), 24u);
+    EXPECT_FALSE(page.sealed);
+    EXPECT_EQ(page.dropped, 44u);
+    EXPECT_EQ(page.samples.front().index, 44u);
+    EXPECT_EQ(page.samples.back().time_us, 680000u);
+    EXPECT_EQ(page.next_cursor(), 68u);
+    EXPECT_TRUE(page.fresh());
+    EXPECT_FALSE(page.fresh(99));
+    EXPECT_FLOAT_EQ(page.samples[0].uT[1], -4800.0f);
+    EXPECT_EQ(read(44).samples.front().time_us, page.samples[0].time_us);
+    EXPECT_EQ(read(page.next_cursor()).dropped, 0u);
+    for (int i = 1; i <= 6; ++i) {
+        fw.native.corrupt_mag = i;
+        EXPECT_THROW(read(44), tx::ProtocolError) << i;
+    }
+    fw.native.corrupt_mag = 0;
+    g->finish_native_imu();
+    EXPECT_TRUE(read(299).sealed);
+    EXPECT_TRUE(read(300).samples.empty());
+    EXPECT_THROW(g->imu().read_mag_batch(0, start.session), tx::ProtocolError);
+    EXPECT_THROW(g->imu().read_mag_batch(start.generation, 0), tx::ProtocolError);
+}
+
+TEST(NativeImuV3, FollowerMagneticHistoryWithExchange) {
+    Pty pty; FakeFollower fw(pty);
+    fw.native.enabled = fw.native.v3 = fw.native.mag_enabled = true;
+    fw.set_imu_v2_supported(true); fw.exchange_v2 = true;
+    auto g = open_follower(pty);
+    auto start = g->start_native_imu_v3();
+    const auto page = g->imu().read_mag_batch(start.generation, start.session, 299);
+    ASSERT_EQ(page.samples.size(), 1u);
+    EXPECT_EQ(page.samples[0].raw[0], 32000);
+    EXPECT_EQ(page.next_cursor(), page.published);
+    EXPECT_GT(g->finish_native_imu().published, 0u);
+}
+
 TEST(NativeImuV3, ConfiguredLeaderFullMagAndRestore) {
     Pty pty; FakeLeader fw(pty); fw.native.enabled = fw.native.v3 = true;
     auto g = leader(pty);
@@ -675,6 +722,10 @@ TEST(NativeImuV3, ConfiguredLeaderFullMagAndRestore) {
     EXPECT_FLOAT_EQ(r.mag_uT[0],4800.f);
     EXPECT_FLOAT_EQ(r.mag_uT[1],-4800.f);
     EXPECT_TRUE(r.mag_valid());
+    EXPECT_TRUE(r.mag_fresh());
+    r.sample_us += 30001;
+    EXPECT_TRUE(r.mag_valid());
+    EXPECT_FALSE(r.mag_fresh());
     fw.native.overflow = true;
     EXPECT_FALSE(g->imu().read_config(s.generation).mag_valid());
     fw.native.overflow = false;

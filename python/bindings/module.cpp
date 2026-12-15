@@ -159,6 +159,7 @@ PYBIND11_MODULE(_taccap_native, m) {
         .value("MotorCanExtXfer",    tp::Cmd::MotorCanExtXfer)
         .value("SetMotorFwVersion",  tp::Cmd::SetMotorFwVersion)
         .value("SetImuConfig",       tp::Cmd::SetImuConfig)
+        .value("GetImuMagBatch",     tp::Cmd::GetImuMagBatch)
         .value("GetImuConfig",       tp::Cmd::GetImuConfig)
         .value("SetEncoderConfig",   tp::Cmd::SetEncoderConfig)
         .value("GetEncoderConfig",   tp::Cmd::GetEncoderConfig)

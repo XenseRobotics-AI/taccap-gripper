@@ -5,6 +5,7 @@
 #include <taccap/protocol/codec.hpp>
 
 #include <thread>
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
@@ -190,6 +191,87 @@ bool IMU::supports_profile() {
         if (e.code() == uint8_t(protocol::ErrorCode::InvalidCmd)) return false;
         throw;
     }
+}
+
+bool IMU::supports_mag_history() {
+    using namespace protocol;
+    try {
+        auto ack = t_.send_cmd(Cmd::GetImuMagBatch, std::vector<uint8_t>(sizeof(MagRequest)));
+        auto code = bus::ack_error_code(ack);
+        if (code == ErrorCode::InvalidCmd) return false;
+        if (code != ErrorCode::Ok ||
+            ack.data != std::vector<uint8_t>{1, sizeof(MagHeader), sizeof(MagRecord), MAG_PAGE_SIZE})
+            throw ProtocolError("Malformed magnetic history capability");
+        return true;
+    } catch (const NackError& e) {
+        if (e.code() == uint8_t(ErrorCode::InvalidCmd)) return false;
+        throw;
+    }
+}
+
+MagBatch IMU::read_mag_batch(uint32_t generation, uint64_t session, uint32_t cursor) {
+    using namespace protocol;
+    if (!generation || !session) throw ProtocolError("Magnetic history needs a native session");
+    MagRequest request{generation, cursor, session};
+    auto ack = t_.send_cmd(Cmd::GetImuMagBatch, encode_pod(request), std::chrono::milliseconds(250));
+    MagHeader h{};
+    if (ack.is_nack || ack.data.size() < sizeof(h))
+        throw ProtocolError("Magnetic history unavailable or truncated");
+    std::memcpy(&h, ack.data.data(), sizeof(h));
+    if (h.version != 1 || h.generation != generation || h.session != session ||
+        !h.divisor || h.divisor > NATIVE_IMU_MAX_DIVISOR || !(h.flags & 1) || (h.flags & ~15) ||
+        !h.poll_us || !h.polls || h.latest_us > h.poll_us || bool(h.latest_us) != bool(h.published) ||
+        h.age_count > h.polls || h.age_over_20ms > h.age_count ||
+        h.published > h.observations || h.published < cursor || h.first < cursor ||
+        h.first > h.published || h.published - h.first > MAG_CAPACITY ||
+        (h.first != cursor && h.published - h.first != MAG_CAPACITY) ||
+        h.count != std::min<unsigned>(MAG_PAGE_SIZE, h.published - h.first) ||
+        ack.data.size() != sizeof(h) + h.count * sizeof(MagRecord) || (h.status & ~11) ||
+        (h.slv0_ctrl != 0x81 && h.slv0_ctrl != 0x89) || (h.delay_ctrl & 0x81) != 0x80)
+        throw ProtocolError("Inconsistent magnetic history header");
+    MagBatch out{};
+    out.generation = generation;
+    out.session = session;
+    out.divisor = h.divisor;
+    out.first = h.first;
+    out.dropped = h.first - cursor;
+    out.published = h.published;
+    out.observations = h.observations;
+    out.sealed = h.flags & 2;
+    out.fault = h.flags & 12;
+    out.poll_us = h.poll_us;
+    out.latest_us = h.latest_us;
+    out.dor = h.dor;
+    out.hofl = h.hofl;
+    out.bus_errors = h.bus_errors;
+    out.incomplete = h.incomplete;
+    out.polls = h.polls;
+    out.age_count = h.age_count;
+    out.age_over_20ms = h.age_over_20ms;
+    out.max_age_us = h.max_age_us;
+    out.mode = h.mode;
+    out.slv0_ctrl = h.slv0_ctrl;
+    out.delay_ctrl = h.delay_ctrl;
+    out.status = h.status;
+    out.samples.reserve(h.count);
+    for (unsigned i = 0; i < h.count; ++i) {
+        MagRecord r{};
+        std::memcpy(&r, ack.data.data() + sizeof(h) + i * sizeof(r), sizeof(r));
+        if (r.reserved || !(r.status & 1) || (r.status & ~3) || !r.time_us ||
+            (i && r.time_us <= out.samples.back().time_us) || r.time_us > h.latest_us ||
+            ((h.first + i + 1 == h.published) != (r.time_us == h.latest_us)))
+            throw ProtocolError("Invalid magnetic observation");
+        MagSample s{};
+        s.index = h.first + i;
+        s.time_us = r.time_us;
+        s.status = r.status;
+        for (unsigned axis = 0; axis < 3; ++axis) {
+            s.raw[axis] = r.raw[axis];
+            s.uT[axis] = 0.15f * s.raw[axis];
+        }
+        out.samples.push_back(s);
+    }
+    return out;
 }
 
 ImuReadback IMU::read_config(uint32_t generation) {

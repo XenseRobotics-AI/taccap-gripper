@@ -4,6 +4,7 @@
 #include "pty_helper.hpp"
 #include <taccap/protocol/payloads.hpp>
 #include <atomic>
+#include <algorithm>
 
 namespace taccap_test {
 
@@ -35,6 +36,44 @@ struct FakeNativeImu {
         ad = f.payload[15]==255 ? automatic : f.payload[15];
         gd = f.payload[16]==255 ? automatic : f.payload[16];
         return true;
+    }
+
+    std::atomic<bool> mag_enabled{false};
+    std::atomic<int> corrupt_mag{0};
+
+    void magnetic(Pty& pty, const tb::Frame& f) {
+        if (!mag_enabled) { pty.send_nack(f.seq, tp::ErrorCode::InvalidCmd); return; }
+        tp::MagRequest q{};
+        if (f.payload.size() != sizeof(q)) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
+        std::memcpy(&q, f.payload.data(), sizeof(q));
+        if (!q.session && !q.generation && !q.cursor) {
+            pty.send_response(f.seq, f.cmd, {1,80,16,24});
+            return;
+        }
+        if (!q.session || s.session != q.session || s.generation != q.generation || q.cursor > 300) {
+            pty.send_nack(f.seq, tp::ErrorCode::InvalidParam);
+            return;
+        }
+        tp::MagHeader h{};
+        h.version = 1; h.flags = s.flags; h.divisor = s.divisor;
+        h.generation = s.generation; h.session = s.session;
+        h.published = h.observations = 300; h.latest_us = 3000000; h.poll_us = 3000100;
+        h.first = q.cursor < 44 ? 44 : q.cursor;
+        h.count = std::min(24u, 300 - h.first);
+        h.mode = 8; h.delay_ctrl = 0x80; h.slv0_ctrl = 0x81; h.polls = 3400; h.age_count = 3300; h.max_age_us = 9876;
+        if (corrupt_mag == 1) ++h.session;
+        if (corrupt_mag == 2) ++h.first;
+        if (corrupt_mag == 3) h.poll_us = h.latest_us - 1;
+        std::vector<uint8_t> bytes(sizeof(h) + h.count * sizeof(tp::MagRecord));
+        std::memcpy(bytes.data(), &h, sizeof(h));
+        for (unsigned i=0; i<h.count; ++i) {
+            tp::MagRecord r{(h.first+i+1)*10000ULL, {32000,-32000,7}, 1, 0};
+            if (corrupt_mag == 4) r.status = 2;
+            if (corrupt_mag == 5 && i) r.time_us -= 10000;
+            std::memcpy(bytes.data()+sizeof(h)+i*sizeof(r), &r, sizeof(r));
+        }
+        if (corrupt_mag == 6) bytes.pop_back();
+        pty.send_response(f.seq, f.cmd, bytes);
     }
 
     void config(Pty& pty, const tb::Frame& f) {

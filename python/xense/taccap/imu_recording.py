@@ -32,6 +32,137 @@ def _check(ok, why):
         raise ValueError(why)
 
 
+MAG_HEADER = "session generation index mcu_us raw_x raw_y raw_z status".split()
+
+
+class MagWriter:
+    """Poll on the application thread, never from a sensor callback."""
+
+    def __init__(self, file, start):
+        self.file = file
+        self.writer = csv.writer(file, lineterminator="\n")
+        self.writer.writerow(MAG_HEADER)
+        self.session, self.generation = start.session, start.generation
+        self.cursor = self.previous = 0
+
+    def drain(self, imu, *, sealed=False):
+        # Stop at the initial high-water mark even if the producer is busy.
+        target = None
+        while True:
+            page = imu.read_mag_batch(self.generation, self.session, self.cursor)
+            _check(
+                page.session == self.session
+                and page.generation == self.generation
+                and page.sealed == sealed
+                and not page.fault
+                and not page.dropped
+                and page.first == self.cursor,
+                "Magnetic history fault, reader overrun or wrong epoch",
+            )
+            if target is None:
+                target = page.published
+            _check(page.published >= target, "Magnetic producer counter regressed")
+            for row in page.samples:
+                _check(
+                    row.time_us > self.previous
+                    and row.index == self.cursor
+                    and row.status in (1, 3),
+                    "Magnetic sample discontinuity",
+                )
+                self.writer.writerow(
+                    [
+                        self.session,
+                        self.generation,
+                        row.index,
+                        row.time_us,
+                        *row.raw,
+                        row.status,
+                    ]
+                )
+                self.previous = row.time_us
+                self.cursor += 1
+            _check(
+                page.next_cursor == self.cursor <= page.published
+                and (self.cursor == page.published or self.cursor > page.first),
+                "Magnetic page made no progress",
+            )
+            if self.cursor >= target:
+                self.file.flush()
+                return {
+                    key: getattr(page, key)
+                    for key in (
+                        "session generation divisor sealed fault poll_us latest_us observations published "
+                        "dor hofl bus_errors incomplete polls mode status slv0_ctrl delay_ctrl "
+                        "age_count age_over_20ms max_age_us"
+                    ).split()
+                }
+
+
+def audit_mag(path, finish, stats):
+    """Check MCU observations. These cannot prove the ADC lost exactly zero conversions."""
+    _check(
+        stats["sealed"]
+        and finish["sealed"]
+        and not stats["fault"]
+        and not finish["fault"]
+        and all(stats[k] == finish[k] for k in ("session", "generation", "divisor"))
+        and stats["mode"] == 8
+        and stats["slv0_ctrl"] in (0x81, 0x89)
+        and stats["delay_ctrl"] & 0x81 == 0x80
+        and stats["observations"] == stats["published"] > 1,
+        "Unsealed or inconsistent magnetic capture",
+    )
+    _check(
+        not any(stats[k] for k in ("dor", "hofl", "bus_errors", "incomplete"))
+        and stats["status"] & ~1 == 0,
+        "Magnetic overrun, overflow, bus or read-window fault",
+    )
+    _check(
+        0 < stats["age_count"] <= stats["polls"]
+        and 0 <= stats["age_over_20ms"] * 100 <= stats["age_count"]
+        and 0 <= stats["poll_us"] - stats["latest_us"] <= stats["max_age_us"] <= 30000,
+        "Stale magnetic observations",
+    )
+    first = last = n = max_gap = 0
+    with Path(path).open(newline="") as source:
+        rows = csv.reader(source)
+        _check(next(rows, None) == MAG_HEADER, "Unexpected magnetic CSV header")
+        for row in rows:
+            session, generation, index, us, x, y, z, status = map(int, row)
+            _check(
+                session == finish["session"]
+                and generation == finish["generation"]
+                and index == n
+                and us > last
+                and status == 1
+                and all(-32768 <= a <= 32767 for a in (x, y, z)),
+                "Invalid magnetic observation",
+            )
+            if n:
+                max_gap = max(max_gap, us - last)
+            else:
+                first = us
+            n += 1
+            last = us
+    _check(
+        n == stats["published"]
+        and last == stats["latest_us"]
+        and 0 <= first - finish["first_us"] <= 30000
+        and 0 <= stats["poll_us"] - finish["last_us"] <= 30000
+        and max_gap <= 30000,
+        "Magnetic coverage or count mismatch",
+    )
+    hz = (n - 1) * 1e6 / (last - first)
+    _check(95 <= hz <= 105, "Unexpected magnetic rate")
+    return dict(
+        rows=n,
+        measured_hz=hz,
+        max_gap_us=max_gap,
+        raw_sha256=_sha(path),
+        diagnostics=stats,
+    )
+
+
 def probe_clock(gripper, count=3):
     """Call from a control thread. Record the complete RTT bracket for every request."""
     out = []
@@ -754,6 +885,10 @@ def export_wrist(
                     "Unverified hardware offsets or clock not locked",
                 )
             q.update(raw_sha256=_sha(raw), frames_sha256=_sha(frames))
+            if capture.get("require_mag_history"):
+                q["magnetic"] = audit_mag(
+                    source / f"mag_{role}.csv", info["finish"], info["magnetic"]
+                )
             item["update_rate"] = q["mapped_hz"]
             if "imu_profile" in capture:
                 item["requested_profile"] = capture["imu_profile"]

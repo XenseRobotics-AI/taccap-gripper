@@ -81,6 +81,8 @@ TransportStats = _taccap_native.TransportStats
 ImuSample = _taccap_native.ImuSample
 ImuSampleV3 = _taccap_native.ImuSampleV3
 ImuProfile = _taccap_native.ImuProfile
+MagSample = _taccap_native.MagSample
+MagBatch = _taccap_native.MagBatch
 ImuReadback = _taccap_native.ImuReadback
 EncoderSample = _taccap_native.EncoderSample
 MotorStatusSample = _taccap_native.MotorStatusSample
@@ -289,6 +291,8 @@ __all__ = [
     "ImuSample",
     "ImuSampleV3",
     "ImuProfile",
+    "MagSample",
+    "MagBatch",
     "ImuReadback",
     "EncoderSample",
     "MotorStatusSample",

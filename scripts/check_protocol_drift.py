@@ -65,6 +65,9 @@ STRUCT_MAP = {
     "imu_data_packet_t": "ImuData",
     "imu_data_v3_t": "ImuDataV3",
     "imu_profile_snapshot_t": "ImuProfileSnapshot",
+    "imu_mag_request_t": "MagRequest",
+    "imu_mag_header_t": "MagHeader",
+    "imu_mag_record_t": "MagRecord",
     "native_imu_status_t": "NativeImuStatus",
     "imu_pair_trace_t": "ImuPairTrace",
     "imu_capture_trace_t": "ImuCaptureTrace",
@@ -132,6 +135,23 @@ WIRE_SIZE_MACRO = {
 # firmware that lacks a listed macro fails the probe build, which is the point:
 # the SDK then speaks an op the firmware does not define.
 CONSTANT_MAP = [
+    ("IMU_MAG_CAPACITY", "tp::MAG_CAPACITY"),
+    ("IMU_MAG_PAGE", "tp::MAG_PAGE_SIZE"),
+    *[
+        (f"offsetof({fw}, {field})", f"offsetof(tp::{sdk}, {field})")
+        for fw, sdk, fields in (
+            ("imu_mag_request_t", "MagRequest", "generation cursor session"),
+            (
+                "imu_mag_header_t",
+                "MagHeader",
+                "version count flags divisor generation session poll_us latest_us published first "
+                "observations dor hofl bus_errors incomplete polls age_count age_over_20ms "
+                "max_age_us mode slv0_ctrl delay_ctrl status",
+            ),
+            ("imu_mag_record_t", "MagRecord", "time_us raw status reserved"),
+        )
+        for field in fields.split()
+    ],
     ("EXCHANGE_VERSION", "tp::EXCHANGE_VERSION"),
     ("EXCHANGE_VERSION_V2", "tp::EXCHANGE_VERSION_V2"),
     ("EXCHANGE_IMU_MAX", "tp::EXCHANGE_IMU_MAX"),

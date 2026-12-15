@@ -178,6 +178,7 @@ private:
             case tp::Cmd::NativeImuStatus:
                 native.status(pty_, f);
                 return;
+            case tp::Cmd::GetImuMagBatch: native.magnetic(pty_, f); return;
             case tp::Cmd::GetImuConfig: native.config(pty_, f); return;
             case tp::Cmd::SetImuConfig:
             case tp::Cmd::StartStream: {

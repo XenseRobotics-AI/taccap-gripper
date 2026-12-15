@@ -206,3 +206,28 @@ python scripts/imu_trace/capture.py --replay /data/soak --output /data/replayed
 新版 TIM1 主爪支持只读的 `imu.pair_trace(generation)`。0x1A/5 返回与原生批次同时冻结的 104 字节现场。默认采集保持兼容，旧固件不支持时显式查询会报错。配置 `require_tim1=true` 和 `require_pair_trace=true` 时，要求同一代次、会话和封口状态，waits 与 recovered 相等，first_error、各类配对错误与 gap_slots 全为零。短暂等待只推迟取数，不改写硬件时间戳。
 
 first_error 的值 1 至 6 依次表示间隔过短或逆序、过长、边沿晚于 COUNT、边沿多、边沿少、持续无数据。现场包含前后候选边沿、COUNT 时间、DMA 消费位置和 CCR。late 与时钟模型的 drdy_late 分开解释。失败后可调用 `imu_recording.inspect_partial(path, divisor=1)` 逐行读取原始 CSV，报告时序异常及估计空缺时隙，仅用于诊断，不会生成验收数据或恢复缺失样本。
+
+## 独立磁场观测与验收
+
+两种角色共用可选的 `0x6A` 能力。原 IMU V3 样本、两种交换包和 `read_config` 快照保持原有大小。旧固件返回不支持时仍可使用原接口。只有要求独立磁场历史的采集才需拒绝旧固件。请在应用线程调用，避免在传输回调中执行同步命令。
+
+```python
+# g 是已连接的夹爪。开始前检查 g.imu.supports_mag_history()。
+# start 是 start_native_imu_v3 或 start_configured_imu_v3 的返回值。
+cursor = 0
+page = g.imu.read_mag_batch(start.generation, start.session, cursor)
+if page.fault or page.dropped:
+    raise RuntimeError("磁场历史不连续")
+for m in page.samples:
+    print(m.index, m.time_us, m.raw, m.uT, m.status)
+cursor = page.next_cursor
+```
+
+- 每条记录只对应一次已确认的磁场观测。相同的三轴值可以来自两次真实转换。索引从 0 开始，每段重置。原始值已转到设备轴，`uT` 按每计数 0.15 µT 换算，保留补偿前的值。`read_config().mag_uT` 沿用固件补偿后的定义。
+- `time_us` 为 MCU 确认观测的时间。磁场采集独立于六轴，不能将磁场按六轴频率复制或把观测时间当成 ADC 转换时间、UTC 纳秒或相机曝光时间。快照的 `mag_valid` 表示存在可用缓存，`mag_fresh()` 和批次的 `fresh()` 默认使用 30 ms 年龄限制。
+- 每页最多 24 条。若 `next_cursor < published` 则立即接着读取。可重读最近 256 条，100 Hz 时约 2.56 秒。按 100–200 ms 间隔轮询并预留调度余量。`dropped` 是本次请求游标已落后于历史起点的记录数，DOR 是传感器状态告警，二者分开统计。上层应在本次采集内核验前后页的时间、代次和会话。
+- `finish_native_imu()` 后继续读取到 `sealed` 且 `next_cursor == published`。在下一次启动前完成。封口固定已完成的观测，不会强制结束正在进行的芯片读取。分频 1–3 时 `slv0_ctrl == 0x89` 表示正在等待读取完成。零缺号只能证明已发布记录的连续性。
+
+在双腕采集脚本的 JSON 配置顶层增加 `"require_mag_history": true` 可启用双爪逐条记录。默认关闭。脚本在采集期间主动取页，封口后读尾部，保存 `mag_master.csv`、`mag_slave.csv` 及独立诊断信息。CSV 按会话、代次、索引、MCU 微秒、三轴原始计数、状态排列。仅在要求磁场历史时启用额外验收。六轴交付 CSV 仍为原七列。
+
+本项目的静置台架目标为 95–105 Hz、正常工况零 DOR/HOFL/总线异常/不完整读取、已确认观测与发布及复读总数一致、每次接纳轮询的磁场年龄 P99 ≤20 ms、最大年龄及相邻观测间隔 ≤30 ms。P99 通过统计超过 20 ms 的比例是否 ≤1% 判断。复读还会检查首尾覆盖、严格递增及重复索引。这些为内部工程门限，无法单独证明每次物理转换都被捕获。先做各档短测和双腕 300 秒并发，确认六轴、通信、控制周期及磁场诊断后再做 90 分钟实机验证。

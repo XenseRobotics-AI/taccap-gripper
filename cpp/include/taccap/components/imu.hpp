@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace xense::taccap {
 
@@ -69,7 +70,34 @@ struct ImuReadback {
     std::array<int16_t,3> mag_raw{}; // device axes before compensation
     std::array<float,3> mag_uT{};    // full field, compensated
     uint8_t mag_status{};
+    // Cached validity for 0x61 compatibility. Not a new-conversion indicator.
     bool mag_valid() const { return mag_us != 0 && !(mag_status & 8); }
+    bool mag_fresh(uint64_t max_age_us = 30000) const {
+        return mag_valid() && sample_us >= mag_us && sample_us - mag_us <= max_age_us;
+    }
+};
+
+struct MagSample {
+    uint32_t index{};    // zero-based in this generation, independent of V3 seq
+    uint64_t time_us{};  // MCU observation, not UTC or ADC conversion time
+    std::array<int16_t, 3> raw{};
+    std::array<float, 3> uT{};  // device axes, before hard/soft iron
+    uint8_t status{};
+};
+
+struct MagBatch {
+    uint32_t generation{}, first{}, published{}, observations{}, dropped{};
+    uint32_t dor{}, hofl{}, bus_errors{}, incomplete{}, polls{};
+    uint32_t age_count{}, age_over_20ms{}, max_age_us{};
+    uint64_t session{}, poll_us{}, latest_us{};
+    uint8_t divisor{}, mode{}, slv0_ctrl{}, delay_ctrl{}, status{};
+    bool sealed{}, fault{};
+    std::vector<MagSample> samples;
+    uint32_t next_cursor() const { return first + static_cast<uint32_t>(samples.size()); }
+    bool fresh(uint64_t max_age_us = 30000) const {
+        return latest_us && poll_us >= latest_us && poll_us - latest_us <= max_age_us &&
+               !(status & 8) && !fault;
+    }
 };
 
 class IMU {
@@ -83,6 +111,10 @@ public:
     // rejects this optional request and remains usable through the existing APIs.
     // Only request snapshots from the application thread, outside callbacks.
     bool supports_profile();
+    bool supports_mag_history();
+    // Application thread only. Reads are idempotent within the retention
+    // window. Check dropped and fault before accepting a continuous run.
+    MagBatch read_mag_batch(uint32_t generation, uint64_t session, uint32_t cursor = 0);
     ImuReadback read_config(uint32_t generation);
     protocol::NativeImuTrace native_trace(uint32_t generation);
 

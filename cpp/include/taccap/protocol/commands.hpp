@@ -157,6 +157,7 @@ enum class Cmd : uint8_t {
     // Config (0x60–0x6F)
     SetImuConfig        = 0x60,
     GetImuConfig        = 0x61,
+    GetImuMagBatch      = 0x6A,    // optional native magnetic history
     SetEncoderConfig    = 0x62,
     GetEncoderConfig    = 0x63,
     SetEskinConfig      = 0x64,

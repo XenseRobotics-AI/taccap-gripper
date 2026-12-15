@@ -229,6 +229,39 @@ void bind_sensors(py::module_& m) {
         .def_readonly("accel_dlpf", &ImuProfile::accel_dlpf)
         .def_readonly("gyro_dlpf", &ImuProfile::gyro_dlpf)
         .def("validate", &ImuProfile::validate, py::arg("divisor") = 1);
+    py::class_<MagSample>(m, "MagSample")
+        .def_readonly("index", &MagSample::index)
+        .def_readonly("time_us", &MagSample::time_us)
+        .def_readonly("raw", &MagSample::raw)
+        .def_readonly("uT", &MagSample::uT)
+        .def_readonly("status", &MagSample::status);
+    py::class_<MagBatch>(m, "MagBatch")
+        .def_readonly("generation", &MagBatch::generation)
+        .def_readonly("session", &MagBatch::session)
+        .def_readonly("divisor", &MagBatch::divisor)
+        .def_readonly("first", &MagBatch::first)
+        .def_readonly("published", &MagBatch::published)
+        .def_readonly("observations", &MagBatch::observations)
+        .def_readonly("dropped", &MagBatch::dropped)
+        .def_readonly("dor", &MagBatch::dor)
+        .def_readonly("hofl", &MagBatch::hofl)
+        .def_readonly("bus_errors", &MagBatch::bus_errors)
+        .def_readonly("incomplete", &MagBatch::incomplete)
+        .def_readonly("polls", &MagBatch::polls)
+        .def_readonly("age_count", &MagBatch::age_count)
+        .def_readonly("age_over_20ms", &MagBatch::age_over_20ms)
+        .def_readonly("max_age_us", &MagBatch::max_age_us)
+        .def_readonly("poll_us", &MagBatch::poll_us)
+        .def_readonly("latest_us", &MagBatch::latest_us)
+        .def_readonly("mode", &MagBatch::mode)
+        .def_readonly("slv0_ctrl", &MagBatch::slv0_ctrl)
+        .def_readonly("delay_ctrl", &MagBatch::delay_ctrl)
+        .def_readonly("status", &MagBatch::status)
+        .def_readonly("sealed", &MagBatch::sealed)
+        .def_readonly("fault", &MagBatch::fault)
+        .def_readonly("samples", &MagBatch::samples)
+        .def_property_readonly("next_cursor", &MagBatch::next_cursor)
+        .def("fresh", &MagBatch::fresh, py::arg("max_age_us") = 30000);
     py::class_<ImuReadback>(m, "ImuReadback")
         .def_readonly("profile", &ImuReadback::profile)
         .def_readonly("divisor", &ImuReadback::divisor)
@@ -239,6 +272,7 @@ void bind_sensors(py::module_& m) {
         .def_readonly("mag_status", &ImuReadback::mag_status)
         .def_readonly("mag_raw", &ImuReadback::mag_raw)
         .def_readonly("mag_uT", &ImuReadback::mag_uT)
+        .def("mag_fresh", &ImuReadback::mag_fresh, py::arg("max_age_us") = 30000)
         .def_property_readonly("mag_valid", &ImuReadback::mag_valid);
     py::class_<IMU>(m, "IMU",
         "Inertial unit: accelerometer, gyroscope, magnetometer and temperature.\n\n"
@@ -250,6 +284,10 @@ void bind_sensors(py::module_& m) {
         .def("capture_trace", &IMU::capture_trace, py::arg("generation"),
              py::call_guard<py::gil_scoped_release>(),
              "Read optional TIM1/DMA counters for this generation. Raises on unsupported firmware.")
+        .def("supports_mag_history", &IMU::supports_mag_history, py::call_guard<py::gil_scoped_release>())
+        .def("read_mag_batch", &IMU::read_mag_batch, py::arg("generation"), py::arg("session"),
+             py::arg("cursor") = 0, py::call_guard<py::gil_scoped_release>(),
+             "Read independent magnetic observations outside callbacks. Check dropped before advancing.")
         .def("supports_profile", &IMU::supports_profile, py::call_guard<py::gil_scoped_release>())
         .def("read_config", &IMU::read_config, py::arg("generation"),
              py::call_guard<py::gil_scoped_release>(),
