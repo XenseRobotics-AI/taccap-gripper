@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Both grippers support opt-in native IMU acquisition. Use
+  `start_native_imu_v3(divisor=1)` with `imu.on_data_v3` for the nominal
+  1125 Hz profile. V3 carries six raw counts and the sensor ranges. The SDK
+  converts them to m/s² and rad/s and reports clipping at the raw endpoints.
+- `finish_native_imu` seals the current generation and drains accepted
+  records. Per-device diagnostics distinguish FIFO faults, exchange backlog,
+  sequence discontinuities and optional leader capture and pairing faults.
+- The Python wrist recorder exports seven-column UTC CSVs, frame timestamps,
+  clock diagnostics and checksums. `reexport_wrist` and the bench
+  `--replay` command can recheck sealed recordings in a new directory.
+
+### Changed
+
+- Follower exchange V2 can return up to six IMU samples per reply and report
+  backlog. The SDK bounds catch-up reads and avoids an extra wait after a
+  successful late exchange. Leader exchange stays at V1.
+- The development recorder now maps device time between adjacent low-RTT
+  probes using integer nanoseconds. Independent prediction and clock-step
+  checks retain the 1 ms screening limit. A 90-minute stationary recording
+  that failed the previous global fit passed offline replay with all
+  12,312,635 valid samples verified.
+
+### Compatibility
+
+- Existing fixed-rate interfaces keep their sampling behavior. Strict V3
+  requires compatible firmware on each device. The firmware bundled with
+  0.5.2 lacks the native extension. Rebuild C++ clients and Python bindings.
+  See the [release notes](docs/RELEASE_NOTES.md) for the measured profiles,
+  replay instructions and remaining hardware checks.
+
 ## [0.5.2] - 2026-12-04
 
 **Bundled firmware: leader / follower 1.3.3** (was 1.3.1; protocol V2.12, unchanged
