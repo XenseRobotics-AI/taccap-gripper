@@ -249,7 +249,7 @@ cursor = page.next_cursor
 
 | 开关 | 检查内容 |
 | --- | --- |
-| `require_ag_startup` | 双爪读取 `g.imu.ag_startup(generation)`（0x1A 操作 10）。要求启动、首样、预热计数、会话、代次与封口一致。仅允许 READY 前因 FIFO 持续字节错位（6）或速率异常（16）进行有限恢复。核验首末原因、尝试次数和恢复耗时，只有一次恢复时原因必须相同。READY 后禁止重启拼接。保存 `initial_ag_startup`、`before_video` 和 `ag_startup`，并在开相机前、采集中、封口后检查。旧固件缺少操作 10 时，开启此项会拒收。 |
+| `require_ag_startup` | 双爪读取 `g.imu.ag_startup(generation)`（0x1A 操作 10）。要求启动、首样、预热计数、会话、代次与封口一致。仅允许 READY 前因 FIFO 持续字节错位（6）、首边沿与 FIFO 解除复位重叠（9）或速率异常（16）进行有限恢复。核验首末原因、尝试次数和恢复耗时，只有一次恢复时原因必须相同。READY 后禁止重启拼接。保存 `initial_ag_startup`、`before_video` 和 `ag_startup`，并在开相机前、采集中、封口后检查。旧固件缺少操作 10 时，开启此项会拒收。 |
 | `require_frame_gate` | 使用随本版重编的 frames。双路各自记录 `warm_角色.csv`，需连续 30 个有效间隔（16–50 ms）后才允许共用未来的主机单调时钟起点。两路等待上限 6 秒。就绪后异常直接失败。正式段按驱动时间取左闭右开区间，复读校验帧号、时钟、间隔、帧数、两端覆盖。相机分辨率及帧率仍为 1080p30。 |
 | `strict_mag_gaps` | 同时要求 `require_mag_history`。离线复读也拒收超过 `max(18000, 2000 × divisor)` µs 的磁场间隔。分频 10、11 为两个轮询时隙预留余量。报告 `gap_limit_us`、`suspect_gaps`。 |
 

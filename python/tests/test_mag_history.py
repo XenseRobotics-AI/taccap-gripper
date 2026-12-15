@@ -471,7 +471,13 @@ def test_ag_startup_freeze_and_retries():
         ).items():
             with pytest.raises(ValueError):
                 rec.verify_ag_startup(dict(info, **{name: dict(a, **{k: v})}), sealed)
-    for first, last, errors in [(6, 6, 1), (6, 16, 2), (16, 6, 3)]:
+    for first, last, errors in [
+        (6, 6, 1),
+        (6, 16, 2),
+        (16, 6, 3),
+        (9, 9, 1),
+        (9, 6, 2),
+    ]:
         fields = dict(
             first_reason=first,
             last_reason=last,
@@ -484,7 +490,7 @@ def test_ag_startup_freeze_and_retries():
             ag_startup=dict(info["ag_startup"], **fields),
         )
         rec.verify_ag_startup(changed, True)
-    for first, last in [(6, 16), (16, 6), (2, 2), (3, 3)]:
+    for first, last in [(6, 16), (16, 6), (2, 2), (3, 3), (8, 8)]:
         with pytest.raises(ValueError, match="did not qualify"):
             rec.verify_ag_startup(
                 dict(info, ag_startup=dict(a, first_reason=first, last_reason=last)),

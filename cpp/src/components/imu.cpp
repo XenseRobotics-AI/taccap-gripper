@@ -96,9 +96,9 @@ protocol::ImuAgStartup IMU::ag_startup(uint32_t generation) {
     if (ack.is_nack || ack.data.size() != sizeof(s))
         throw ProtocolError("Six-axis startup unavailable or malformed");
     std::memcpy(&s, ack.data.data(), sizeof(s));
-    // Only a pre-publication FIFO alignment (6) or rate (16) fault
+    // Only a pre-publication FIFO alignment (6), arm (9) or rate (16) fault
     // can be recovered. A single incident has only one possible cause.
-    const auto recoverable = [](uint8_t reason) { return reason == 6 || reason == 16; };
+    const auto recoverable = [](uint8_t reason) { return reason == 6 || reason == 9 || reason == 16; };
     if (s.version != 1 || s.reserved || s.generation != generation || (s.flags & ~7u) ||
         s.state < 1 || s.state > 3 || !s.attempts || s.attempts > 4 ||
         !s.warmup || s.warmup > 128 || !s.start_us ||

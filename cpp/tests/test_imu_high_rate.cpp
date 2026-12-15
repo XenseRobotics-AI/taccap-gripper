@@ -567,6 +567,10 @@ TEST(NativeImuV3, FollowerGuardAndTim1AreOptInAndGenerationBound) {
     EXPECT_THROW(imu.ag_startup(id), tx::ProtocolError);
     fw.native.ag_last = 6;
     EXPECT_EQ(imu.ag_startup(id).first_reason, 6u);
+    fw.native.ag_first = fw.native.ag_last = 9;
+    EXPECT_EQ(imu.ag_startup(id).last_reason, 9u);
+    fw.native.ag_first = fw.native.ag_last = 8;
+    EXPECT_THROW(imu.ag_startup(id), tx::ProtocolError);
     fw.native.ag_first = fw.native.ag_last = 2;  // SPI cannot be retried
     EXPECT_THROW(imu.ag_startup(id), tx::ProtocolError);
     fw.native.ag_first = fw.native.ag_last = 16;
