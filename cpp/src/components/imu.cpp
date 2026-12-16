@@ -774,8 +774,12 @@ ImuCalibrationState IMU::calibration_transaction(ImuAction action, ImuCalibratio
                                                   const ImuCalibrationRecord* record) {
     std::vector<uint8_t> payload{1};
     if (action != ImuAction::Read) {
-        if (action > ImuAction::Restore || key.version != 1 || !key.transaction || !key.session ||
-            !key.groups || key.groups > 7 || ((action == ImuAction::Stage) != (record != nullptr)))
+        const bool gyro = key.groups == kImuGyroOnly;
+        if ((gyro && action != ImuAction::StaticGyro && action != ImuAction::Verify &&
+             action != ImuAction::Commit && action != ImuAction::Abort) ||
+            (!gyro && action == ImuAction::StaticGyro) ||
+            action > ImuAction::StaticGyro || key.version != 1 || !key.transaction || !key.session ||
+            !key.groups || key.groups > kImuGyroOnly || ((action == ImuAction::Stage) != (record != nullptr)))
             throw ProtocolError("Invalid IMU calibration transaction");
         key.action = static_cast<uint8_t>(action);
         payload.resize(sizeof(key) + (record ? sizeof(*record) : 0));
@@ -793,7 +797,7 @@ ImuCalibrationState IMU::calibration_transaction(ImuAction action, ImuCalibratio
     ImuCalibrationState state{};
     std::memcpy(&state,ack.data.data(),sizeof(state));
     const auto& k=state.key;
-    if (k.version!=1 || k.action>2 || !k.role || k.role>2 || !k.session || k.groups>7 ||
+    if (k.version!=1 || k.action>2 || !k.role || k.role>2 || !k.session || k.groups>kImuGyroOnly ||
         (action!=ImuAction::Read && (k.role!=key.role || k.session!=key.session ||
                                       std::memcmp(k.uid,key.uid,sizeof(k.uid)))))
         throw ProtocolError("IMU calibration identity or version mismatch");

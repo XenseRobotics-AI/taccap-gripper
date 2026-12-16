@@ -154,3 +154,62 @@ def test_unsupported_extension_does_not_retry_or_fall_back():
     with pytest.raises(RuntimeError, match="InvalidCmd"):
         Calibration(Legacy()).commit_verified(TICKET, VERIFIED, TARGET, confirmed=True)
     assert calls == [b"\x01"]
+
+
+def test_gyro_only_whitelist_and_restart(tmp_path):
+    from xense.taccap.imu_calibration import GYRO_ONLY, save_gyro_receipt
+
+    ticket = replace(TICKET, groups=GYRO_ONLY)
+    verified = replace(VERIFIED, groups=GYRO_ONLY)
+    path = tmp_path / "gyro.json"
+    save_gyro_receipt(path, ticket, verified)
+    link = Link(pre=verified)
+    for change in [
+        dict(accel_words=(0, 0, 0)),
+        dict(valid=0),
+        dict(hard_iron_ut=(1.0, 2.0, 3.0)),
+        dict(soft_iron_row_major=tuple(x * 1.1 for x in IDENTITY)),
+        dict(model=Model(flags=1, divisor=1, matrix=IDENTITY * 2)),
+    ]:
+        bad = replace(TARGET, **change)
+        link.now = replace(verified, active=bad)
+        with pytest.raises(ValueError):
+            link.commit_verified(ticket, link.now, bad, confirmed=True)
+    assert link.writes == 0
+    cold = replace(AFTER, session=88)
+    for change in [
+        dict(session=77),
+        dict(uid="ff" * 12),
+        dict(role=2),
+        dict(saved=BAD),
+        dict(active=BAD),
+        dict(last_commit=1),
+        dict(revision=10),
+        dict(chip_factory=(0,) * 7),
+        dict(flags=13),
+    ]:
+        link.now = replace(cold, **change)
+        with pytest.raises(ValueError):
+            link.verify_gyro_restart(path)
+    link.now = cold
+    assert link.verify_gyro_restart(path) == cold
+    path.write_text(path.read_text().replace("ab" * 12, "cd" * 12))
+    with pytest.raises(ValueError):
+        link.verify_gyro_restart(path)
+
+
+def test_gyro_only_rejected_command_cannot_fall_back():
+    from xense.taccap.imu_calibration import GYRO_ONLY
+
+    sent = []
+
+    class Old:
+        def _calibration_rpc(self, payload):
+            sent.append(payload)
+            raise RuntimeError("InvalidCmd")
+
+    api = Calibration(Old())
+    api.read = lambda: BEFORE
+    with pytest.raises(RuntimeError, match="InvalidCmd"):
+        api.static_gyro(api.prepare(BEFORE, GYRO_ONLY), confirmed_stationary=True)
+    assert len(sent) == 1 and sent[0][:4] == bytes([1, 9, 1, 8])

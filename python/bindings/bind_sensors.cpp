@@ -399,6 +399,7 @@ void bind_sensors(py::module_& m) {
         "Inertial unit: accelerometer, gyroscope, magnetometer and temperature.\n\n"
         "read_once() polls a single sample over the command channel; on_data()\n"
         "subscribes to the stream that start_streaming() drives.")
+        .def_static("_gyro_calibration_group", [](){ return kImuGyroOnly; })
         .def("read_corrected", [](IMU& self){
             ImuCorrected v{};
             { py::gil_scoped_release release; v=self.read_corrected(); }

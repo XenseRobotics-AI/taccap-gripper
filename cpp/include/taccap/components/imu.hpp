@@ -136,7 +136,9 @@ struct ImuCalibrationState {
 #pragma pack(pop)
 static_assert(sizeof(ImuCalibrationState) == 455);
 static_assert(sizeof(ImuCalibrationKey) == 36);
-enum class ImuAction : uint8_t { Read=0, Stage=1, Static=2, Verify=3, Commit=4, Abort=5, Reset=6, Provision=7, Restore=8 };
+// Standalone group, never combined with AG, magnetics or a model.
+inline constexpr uint8_t kImuGyroOnly = 8;
+enum class ImuAction : uint8_t { Read=0, Stage=1, Static=2, Verify=3, Commit=4, Abort=5, Reset=6, Provision=7, Restore=8, StaticGyro=9 };
 
 class IMU {
 public:

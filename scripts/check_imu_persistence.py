@@ -146,6 +146,85 @@ def exercise(wire, role, backup):
     print(f"role={role} PASS revision={final.revision} commits={wire.commits}")
 
 
+def exercise_gyro(wire, role, folder):
+    from xense.taccap.imu_calibration import GYRO_ONLY, save_gyro_receipt
+
+    api = Calibration(wire)
+    initial = api.read()
+    assert initial.role == role and not initial.saved.valid
+
+    def stage(state):
+        t = api.prepare(state, GYRO_ONLY)
+        expect(ValueError, api.static_gyro, t)
+        expect(ValueError, api.static, t)
+        expect(ValueError, api.reset, t)
+        expect(ValueError, api.commit, t, confirmed=True)
+        v = api.static_gyro(t, confirmed_stationary=True)
+        assert v.active.accel_words == state.active.accel_words
+        assert v.active.gyro_words[1] == state.active.gyro_words[1] - 26
+        return t, api.verify(t)
+
+    t, v = stage(initial)
+    api.abort(t)
+    assert api.read() == initial
+    t, v = stage(initial)
+    wire.event(251)
+    expect(ValueError, api.commit_verified, t, v, v.active, confirmed=True)
+    assert api.read() == initial and wire.commits == 0
+    t, v = stage(initial)
+    api.commit_verified(t, v, v.active, confirmed=True)
+    wire.event(250)
+    base = api.verify_persistence(t, v, v.active, require_restart=True)
+    assert base.saved.accel_words == initial.active.accel_words
+    assert base.chip_factory == initial.chip_factory
+    rich = replace(
+        base.saved,
+        hard_iron_ut=(1.0, 2.0, 3.0),
+        soft_iron_row_major=(1.1, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.9),
+        model=Model(
+            flags=15,
+            divisor=1,
+            low=20,
+            high=40,
+            bias=(0.01,) * 6,
+            slope=(0.0001,) * 6,
+            matrix=(1.01,) + IDENTITY[1:] + IDENTITY,
+        ),
+    )
+    t = api.prepare(base, ALL)
+    api.stage(t, rich)
+    v = api.verify(t)
+    base = api.commit_verified(t, v, rich, confirmed=True)
+    t, v = stage(base)
+    wire.event(252)
+    expect(Rejected, api.commit_verified, t, v, v.active, confirmed=True)
+    wire.event(250)
+    assert api.read().active == base.saved
+    base = api.read()
+    t, v = stage(base)
+    assert v.active.model.flags == 11
+    assert v.active.model.matrix[:9] == base.saved.model.matrix[:9]
+    assert v.active.model.slope[:3] == base.saved.model.slope[:3]
+    assert v.active.model.bias[:3] == base.saved.model.bias[:3]
+    assert v.active.model.bias[3:] == (0.0,) * 3
+    path = folder / "receipt.json"
+    save_gyro_receipt(path, t, v)
+    wire.lose_reply = True
+    expect(TimeoutError, api.commit_verified, t, v, v.active, confirmed=True)
+    actual = api.verify_persistence(t, v, v.active)
+    expect(ValueError, api.verify_gyro_restart, path)
+    wire.event(250)
+    cold = api.verify_gyro_restart(path)
+    assert cold == replace(actual, session=cold.session)
+    assert cold.revision == base.revision + 1 and wire.commits == 4
+    assert cold.saved.accel_words == base.saved.accel_words
+    assert cold.saved.hard_iron_ut == base.saved.hard_iron_ut
+    assert cold.saved.soft_iron_row_major == base.saved.soft_iron_row_major
+    print(
+        f"role={role} gyro-only PASS factory, expiry, abort, corruption, lost ACK, reboot, preserved accel/mag"
+    )
+
+
 def main():
     if not __debug__:
         raise RuntimeError("run with assertions enabled")
@@ -154,6 +233,18 @@ def main():
     args = parser.parse_args()
     for role, name in enumerate(("MASTER", "SLAVE"), 1):
         program = args.host_dir.resolve() / f"txn-{name}"
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            subprocess.Popen(
+                [program], stdin=subprocess.PIPE, stdout=subprocess.PIPE
+            ) as child,
+        ):
+            try:
+                exercise_gyro(SimulatedIMU(child), role, Path(tmp))
+            finally:
+                child.stdin.close()
+            if child.wait(timeout=5):
+                raise RuntimeError(f"failed {name} host process")
         with (
             tempfile.TemporaryDirectory() as tmp,
             subprocess.Popen(

@@ -18,6 +18,7 @@ _KEY = struct.Struct("<4B12sQQI")
 _TRIM = struct.Struct("<6hB")
 _RECORD = struct.Struct("<6hB12f")
 AG, MAG, BOTH, MODEL, ALL = 1, 2, 3, 4, 7
+GYRO_ONLY = 8  # Exclusive operation, never part of ALL.
 _MODEL = struct.Struct("<6B2x32f")
 IDENTITY = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
 
@@ -215,7 +216,7 @@ class State:
             or not session
             or role not in (1, 2)
             or phase > 2
-            or groups > 7
+            or groups > GYRO_ONLY
             or flags & ~15
             or not any(uid)
             or uid == b"\xff" * 12
@@ -297,6 +298,71 @@ class Ticket:
     transaction: int
 
 
+def gyro_target(base, candidate):
+    """Derive the complete expected record independently of firmware output."""
+    saved = base.saved
+    gyro = candidate.gyro_words
+    if base.candidate or base.flags & 2 or not base.active.valid:
+        raise ValueError("busy or invalid active calibration")
+    if saved.valid:
+        if base.active != saved:
+            raise ValueError("saved and active trims differ")
+    elif (
+        len(base.chip_factory) != 7
+        or base.chip_factory[-1] != 1
+        or any(saved.gyro_words + saved.accel_words)
+        or saved.model.flags & 6
+        or base.active
+        != replace(
+            saved,
+            gyro_words=base.chip_factory[:3],
+            accel_words=base.chip_factory[3:6],
+            valid=1,
+        )
+    ):
+        raise ValueError("factory trims missing or inconsistent")
+    model = saved.model
+    if gyro != base.active.gyro_words and model.flags & 4:
+        if model.flags & 2:
+            model = replace(
+                model,
+                flags=model.flags & ~4,
+                bias=model.bias[:3] + (0.0,) * 3,
+                slope=model.slope[:3] + (0.0,) * 3,
+                matrix=model.matrix[:9] + IDENTITY,
+            )
+        else:
+            model = Model.profile(*model.settings()) if model.flags & 1 else Model()
+    target = replace(base.active, gyro_words=gyro, model=model)
+    if target != candidate:
+        raise ValueError("unexpected gyro-only calibration changes")
+    return target
+
+
+def save_gyro_receipt(path, ticket, verified):
+    """Durable intent for an independent post-reboot read, including lost ACKs."""
+    if ticket.groups != GYRO_ONLY:
+        raise ValueError("gyro-only ticket required")
+    target = _persistence_target(ticket, verified, verified.active)
+    base = ticket.base
+    payload = dict(
+        schema=1,
+        uid=base.uid,
+        role=base.role,
+        session=base.session,
+        transaction=ticket.transaction,
+        revision=base.revision + 1,
+        flags=verified.flags | 1,
+        factory=list(base.chip_factory),
+        previous=base.saved.encode(ALL).hex(),
+        expected=target.encode(ALL).hex(),
+    )
+    with Path(path).open("x", encoding="utf-8") as f:
+        json.dump(dict(payload=payload, sha256=_digest(payload)), f, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+
+
 def _persistence_target(t, verified, expected):
     """Match a full intended Flash record to a verified on-chip candidate."""
     b = t.base
@@ -306,7 +372,7 @@ def _persistence_target(t, verified, expected):
         or b.revision == 0xFFFFFFFF
         or not t.transaction
         or t.transaction == b.last_commit
-        or t.groups not in range(1, 8)
+        or t.groups not in range(1, GYRO_ONLY + 1)
         or verified.identity != b.identity
         or verified.candidate != t.transaction
         or verified.groups != t.groups
@@ -323,6 +389,10 @@ def _persistence_target(t, verified, expected):
     # Compare float32 wire values, including every group that must stay unchanged.
     target = Record.decode(expected.encode(ALL))
     old = b.saved
+    if t.groups == GYRO_ONLY:
+        if target != verified.active:
+            raise ValueError("unexpected verified gyro record")
+        return gyro_target(b, target)
     if not t.groups & AG and (target.gyro_words, target.accel_words, target.valid) != (
         old.gyro_words,
         old.accel_words,
@@ -370,12 +440,14 @@ class Calibration:
 
     @staticmethod
     def prepare(state, groups=BOTH):
-        if state.flags & 2 or state.candidate or groups not in range(1, 8):
+        if state.flags & 2 or state.candidate or groups not in range(1, GYRO_ONLY + 1):
             raise ValueError("storage blocked, busy or invalid group")
         return Ticket(state, groups, secrets.randbits(64) or 1)
 
     def _action(self, t, action, body=b""):
         b = t.base
+        if t.groups == GYRO_ONLY and action not in (3, 4, 5, 9):
+            raise ValueError("gyro-only group requires static_gyro")
         key = _KEY.pack(
             1,
             action,
@@ -444,12 +516,58 @@ class Calibration:
             raise ValueError("static calibration requires AG group")
         return self._action(t, 2)
 
+    def static_gyro(self, t, *, confirmed_stationary=False):
+        """Stage in any fixed orientation. No Flash write. Abort on failure."""
+        if t.groups != GYRO_ONLY or confirmed_stationary is not True:
+            raise ValueError(
+                "gyro-only ticket and confirmed stationary fixture required"
+            )
+        gyro_target(t.base, t.base.active)
+        if self.read() != t.base:
+            raise ValueError("device or calibration changed")
+        trial = self._action(t, 9)
+        gyro_target(t.base, trial.active)
+        return trial
+
+    def verify_gyro_restart(self, path):
+        """Read only. Match the complete saved and active records on a new boot."""
+        path = Path(path)
+        if path.stat().st_size > 8192:
+            raise ValueError("oversize receipt")
+        envelope = json.loads(path.read_text(encoding="utf-8"))
+        p = envelope["payload"]
+        if p["schema"] != 1 or envelope["sha256"] != _digest(p):
+            raise ValueError("invalid receipt")
+        s = self.read()
+        if s.session == p["session"]:
+            raise ValueError("power cycle required")
+        if (
+            s.uid != p["uid"]
+            or s.role != p["role"]
+            or s.revision != p["revision"]
+            or s.last_commit != p["transaction"]
+            or not s.last_commit
+            or s.flags != p["flags"]
+            or not s.flags & 1
+            or s.candidate
+            or s.phase
+            or s.groups
+            or list(s.chip_factory) != p["factory"]
+            or not s.saved.valid
+            or s.saved.encode(ALL).hex() != p["expected"]
+            or s.active != s.saved
+        ):
+            raise ValueError("gyro persistence not confirmed")
+        return s
+
     def verify(self, t):
         return self._action(t, 3)
 
     def commit(self, t, *, confirmed=False):
         if confirmed is not True:
             raise ValueError("explicit confirmation required")
+        if t.groups == GYRO_ONLY:
+            raise ValueError("use commit_verified for gyro-only")
         return self._action(t, 4)
 
     def commit_verified(self, t, verified, expected, *, confirmed=False):
@@ -463,7 +581,10 @@ class Calibration:
         target = _persistence_target(t, verified, expected)
         if self.read() != verified:
             raise ValueError("verified candidate changed or expired")
-        self.commit(t, confirmed=True)
+        if t.groups == GYRO_ONLY:
+            self._action(t, 4)
+        else:
+            self.commit(t, confirmed=True)
         return self._check_persistence(t, verified, target, self.read(), False)
 
     def verify_persistence(self, t, verified, expected, *, require_restart=False):
