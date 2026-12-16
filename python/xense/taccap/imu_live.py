@@ -1,5 +1,6 @@
 """Exclusive, cancellable native V3 intervals. Never execute commands in the callback."""
 
+import math
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -8,15 +9,15 @@ from threading import Event
 from time import monotonic
 from typing import Callable
 
-from .imu_bias import DynamicGyroBias
 from .imu_calibration import Calibration, Model
-from .imu_fusion import Attitude, SessionGyroBias, _check_calibration, _require, binding
+from .imu_compensation import GyroCompensator
+from .imu_fusion import Attitude, _check_calibration, _require, binding
 from .imu_precision import observation
 
 
 @dataclass(frozen=True)
 class RestTracking:
-    """Opt-in six-axis diagnostics. Authorize only a known stationary first 15 s."""
+    """Opt-in tracking. A one-time rest declaration covers only the first fit."""
 
     density: tuple
     process_noise: tuple
@@ -24,34 +25,86 @@ class RestTracking:
     diagnostics: Callable | None = None
     stationary: Callable | None = None
     stable_only: bool = False
+    startup_timeout_s: float = 45.0
+    startup_diagnostics: Callable | None = None
 
     def __post_init__(self):
-        _require(self.confirmed_initial_rest is True, "initial rest must be confirmed")
+        _require(
+            type(self.confirmed_initial_rest) is bool
+            and (self.confirmed_initial_rest or self.stationary is not None),
+            "initial rest must be confirmed",
+        )
         _require(type(self.stable_only) is bool, "invalid stable_only")
-        for fn in (self.diagnostics, self.stationary):
+        _require(
+            math.isfinite(self.startup_timeout_s) and self.startup_timeout_s >= 15,
+            "invalid startup timeout",
+        )
+        for fn in (self.diagnostics, self.stationary, self.startup_diagnostics):
             _require(fn is None or callable(fn), "expected callback")
 
     def start(self, uid, trace, take, cancel, calibration):
-        rows = []
+        """Prepare a tracker for Attitude. The caller owns all following rows."""
+        run = _RestSession(self, uid, trace, calibration)
         while not cancel.is_set():
-            row = take()
-            rows.append(row)
-            if row.mcu_timestamp_us - rows[0].mcu_timestamp_us >= 15_000_000:
-                seed = SessionGyroBias.fit(
-                    uid, trace, rows, confirmed_stationary=self.confirmed_initial_rest
-                )
-                return DynamicGyroBias(
-                    uid,
-                    trace,
-                    seed,
-                    density=self.density,
-                    process_noise=self.process_noise,
-                    auto_rest=True,
-                    stable_only=self.stable_only,
-                    calibration=calibration,
-                )
-            _require(len(rows) < 20000, "invalid bootstrap interval")
+            run.feed(take())
+            if run.compensator.ready:
+                return run.compensator._tracker
         return None
+
+    def decision(self, row):
+        value = self.stationary(row) if self.stationary is not None else None
+        _require(value is None or type(value) is bool, "invalid rest decision")
+        return value
+
+
+class _RestSession:
+    """Share startup authorization and diagnostics across both live readers."""
+
+    def __init__(self, options, uid, trace, calibration=None):
+        self.options = options
+        self.compensator = GyroCompensator(
+            uid,
+            trace,
+            density=options.density,
+            process_noise=options.process_noise,
+            stable_only=options.stable_only,
+            calibration=calibration,
+        )
+        self._start = None
+        self._first_fit = options.confirmed_initial_rest
+        self._next_display = 0
+        self._expired = False
+
+    def feed(self, row):
+        now = row.mcu_timestamp_us
+        if self._start is None:
+            self._start = now
+        boot = not self.compensator.ready
+        decision = self.options.decision(row)
+        if boot:
+            # After any veto or rejected window the original promise is spent.
+            # Require per-row evidence to proceed. Do not infer rest from low spin.
+            if decision is False:
+                self._first_fit = False
+            elif self._first_fit:
+                decision = True
+            # Process the first sample at or past the deadline, including
+            # the one that can complete a fit on a non-integer ODR.
+            _require(not self._expired, "rest initialization timed out")
+            self._expired = now - self._start >= self.options.startup_timeout_s * 1e6
+        result = self.compensator.feed(row, confirmed_stationary=decision)
+        if boot and self._first_fit and now - self._start >= 15_000_000:
+            self._first_fit = False
+            if not self.compensator.ready and self.options.stationary is None:
+                raise ValueError(self.compensator.status()["reason"])
+        # Legacy consumers expect a complete runtime covariance and estimate.
+        report = self.options.startup_diagnostics if boot else self.options.diagnostics
+        if boot and self.compensator.ready:
+            self._next_display = 0
+        elif report is not None and now >= self._next_display:
+            report(self.compensator.status())
+            self._next_display = now + 30_000
+        return result
 
 
 @contextmanager
@@ -216,8 +269,8 @@ def monitor(
             while fields and fields[0].sample_us <= now:
                 mag = fields.popleft()
             decision = None
-            if tracking is not None and tracking.stationary is not None:
-                decision = tracking.stationary(row)
+            if tracking is not None:
+                decision = tracking.decision(row)
             rotation = pose.feed(row, mag, confirmed_stationary=decision)
             if pose.mode == "9axis":
                 accepted = pose.mag_us

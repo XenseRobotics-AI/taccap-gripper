@@ -86,6 +86,15 @@ def _interval(prev, s):
     return dt
 
 
+class _UnstableRest(ValueError):
+    """A valid stream with insufficient physical evidence of rest."""
+
+
+def _require_rest(ok, why):
+    if not ok:
+        raise _UnstableRest(why)
+
+
 def _window(rows, trace, *, session_fit=False):
     # The caller independently confirms physical stillness. Low constant
     # turn rate alone cannot be distinguished from gyroscope bias.
@@ -115,14 +124,17 @@ def _window(rows, trace, *, session_fit=False):
         # the excursions and drift of one-second averages. Never smooth the gyro.
         blocks = np.array_split(np.asarray(temp), max(1, int(times[-1] // 1_000_000)))
         _require(
-            np.all(np.abs(np.diff(times) - period) < 0.5 * period)
-            and np.max(np.abs(temp - np.mean(temp))) <= 1
+            np.all(np.abs(np.diff(times) - period) < 0.5 * period),
+            "discontinuous V3 stationary interval",
+        )
+        _require_rest(
+            np.max(np.abs(temp - np.mean(temp))) <= 1
             and np.ptp([x.mean() for x in blocks]) <= 0.5
             and np.max(np.linalg.norm(a - a.mean(0), axis=1)) < 0.05
             and np.max(np.linalg.norm(w - w.mean(0), axis=1)) < 1.5,
             "unstable stationary interval",
         )
-    _require(
+    _require_rest(
         (session_fit or np.ptp(temp) <= 1)
         and abs(np.linalg.norm(a.mean(0)) - 1) <= 0.03
         and a.std(0).max() <= 0.008

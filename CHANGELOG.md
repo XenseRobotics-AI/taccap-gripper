@@ -9,30 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Add opt-in host rest detection for raw V3, two-rate residual gyro bias
-  updates, temperature model composition and per-frame quality diagnostics.
-  Explicit motion vetoes learning. Magnetic fusion pauses during degradation.
-- Isolate optional fusion consumers from raw nine-axis callbacks and provide
-  an explicit six-axis diagnostic mode for V3 devices without calibration management.
-- Keep a stable fallback on covariance expiry and reacquire after continuous
-  rest evidence. Set `strict=True` on `DynamicGyroBias` for fail-fast expiry.
-  Discontinuous samples and incompatible calibration still invalidate the tracker.
-
-- Add experimental per-device gyro forecasts from verified rest blocks,
-  with three-axis uncertainty and a separate time-aligned heading aid.
-  Forecasts stay off by default and cannot drive magnetic fusion.
-- Check independent field magnitude and direction across standalone,
-  assembled and powered sweeps in Python. Accept qualified surveys in
-  Attitude and live monitoring without changing V3 or writing device settings.
-
-- Measure overlapping Allan variance per SI axis and reject unsupported
-  white noise and bias random walk fits in Python.
-- Add opt-in, session-bound gyro bias tracking with external rest confirmation,
-  innovation and uncertainty checks, and a separate estimate for motion.
-- Require original validation evidence for fitted magnetic corrections and
-  for session biases used with magnetic heading. Python and C++ now check
-  slower field rotation and reject faulty cached observations. See the
-  [fusion and validation guide](docs/IMU_FUSION.md).
+- Measure overlapping Allan variance per SI axis in Python. Reject white
+  noise and bias random walk fits that lack support in the measured band.
+- Track gyro bias per session with `DynamicGyroBias`. External rest
+  confirmation is the default. Opt into `auto_rest=True` for motion checks,
+  provisional and confirmed estimates, and per-frame quality diagnostics.
+  Apply temperature compensation once before estimating residual bias. Set `stable_only=True` with automatic detection to keep
+  provisional corrections out of the output. Explicit motion always vetoes
+  learning. Raw V3 samples and callbacks remain independent of fusion.
+- Inspect recovery with `assess_recovery`. It reports elapsed time from
+  release, time since the last rejection and whether the deadline expired.
+- Add an experimental per-device gyro forecast with three-axis uncertainty
+  and a separate time-aligned heading aid. Forecasts stay off by default
+  and cannot drive magnetic fusion.
+- Verify independent field magnitude and direction in standalone, assembled
+  and powered sweeps. Python attitude and live monitoring accept qualified
+  surveys without writing device settings. Python and C++ check slow field
+  rotation and reject faulty cached observations. Magnetic heading requires
+  validation evidence for fitted corrections and session biases.
+- Provide explicit six-axis diagnostics for V3 devices without calibration
+  management. See the [fusion and validation guide](docs/IMU_FUSION.md).
 
 - Check calibration candidates and read back saved and active records with
   `Calibration.commit_verified`. Reconcile lost responses and check persistence
@@ -108,6 +104,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks retain the 1 ms screening limit. A 90-minute stationary recording
   that failed the previous global fit passed offline replay with all
   12,312,635 valid samples verified.
+
+### Fixed
+
+- On excessive uncertainty, retain a valid stable bias and pause magnetic
+  fusion. Reacquire after qualified rest instead of permanently losing the
+  estimate. `strict=True` retains fail-fast behavior. Discontinuities and
+  incompatible calibration still invalidate the tracker.
+- Pause briefly on isolated noisy blocks without crediting them as rest.
+  In the first short recording, follower recovery fell from 5.849 s to
+  4.437 s on replay. A rejection no longer moves the deadline. Both
+  disturbed recoveries in the second recording still exceeded 5 s.
+- Recheck each candidate's observation time and gravity-axis residual
+  against adjacent windows before committing a bias update. This prevents
+  recent quiet data from validating older motion after a stop. Stable
+  updates from motion fell from 2/32 to 0/32 on the same injected cases.
+  Fast provisional corrections can still affect integrated angles. See
+  the [replay results and limitations](docs/RELEASE_NOTES.md).
 
 ### Compatibility
 
