@@ -135,6 +135,9 @@ public:
         // firmware. 0 (default) = read from firmware. Useful on pre-V2.1
         // firmware, or to normalize against a span the host already knows.
         float       encoder_max_rad     = 0.0f;
+        // Allow one same-sequence replay of the read-only 0x5D exchange
+        // even when writes and all other commands have max_retries=0.
+        bool        retry_leader_exchange = false;
     };
 
     // Construct from explicit config (for tests, custom topologies).

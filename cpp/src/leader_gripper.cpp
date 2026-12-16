@@ -28,6 +28,7 @@ bus::Transport::Config make_transport_config(const LeaderGripper::Config& cfg) {
     out.peer                    = protocol::Address::MCU;
     out.ack_timeout             = std::chrono::milliseconds(cfg.ack_timeout_ms);
     out.max_retries             = cfg.max_retries;
+    out.retry_leader_exchange   = cfg.retry_leader_exchange;
     return out;
 }
 
