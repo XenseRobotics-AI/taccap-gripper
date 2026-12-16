@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Wrist exports accept either the original `world_anchor_mono_ns` or an
+  explicit `world_anchor_utc_ns` on the recording's UTC timeline. Replay
+  supports `--bindings` with one anchor option. Metadata records the input
+  domain, original timestamp, clock coverage and per-wrist file associations.
 - The dual-wrist recorder samples host MONOTONIC_RAW where available.
   Per-device MCU clocks map through that reference to the shared monotonic
   video timeline and UTC. Clock audit files retain the original predictions
@@ -33,6 +37,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--replay` command can recheck sealed recordings in a new directory.
 
 ### Changed
+
+- Reject ambiguous or out-of-window world anchors and incomplete UTC
+  coverage before publishing wrist files. Bound exports check calibration
+  identities, archived input hashes when available, and retained JPEGs.
+  The V3 wire format and seven-column IMU CSV remain unchanged.
 
 - Follower exchange V2 can return up to six IMU samples per reply and report
   backlog. The SDK bounds catch-up reads and avoids an extra wait after a

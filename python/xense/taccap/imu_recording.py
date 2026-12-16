@@ -346,23 +346,68 @@ def wall_probe():
 
 def utc_offset(probes, limit_ns=1_000_000):
     """One common UTC epoch for both devices, video and host-stamped anchors."""
+    return _host_utc(probes, limit_ns)["offset_ns"]
+
+
+def _host_utc(probes, limit_ns=1_000_000):
+    """Keep the support of the accepted brackets, including on offline replay."""
     offsets = []
+    times = []
+    rejected = 0
     previous = None
     for mono, wall, width in probes:
         _check(
             all(type(x) is int for x in (mono, wall, width))
+            and 0 <= mono < 2**63
+            and 0 < wall < 2**63
             and (previous is None or mono > previous)
             and width >= 0,
             "Invalid host UTC probe or monotonic clock reset",
         )
         if width <= limit_ns:
             offsets.append(wall - mono)
+            times.append(mono)
+        else:
+            rejected += 1
         previous = mono
     _check(
         len(offsets) >= 2 and max(offsets) - min(offsets) <= limit_ns,
         "Host UTC step or insufficient stable probes",
     )
-    return statistics.median_low(offsets)
+    return dict(
+        offset_ns=statistics.median_low(offsets),
+        first_mono_ns=times[0],
+        last_mono_ns=times[-1],
+        accepted=len(times),
+        rejected=rejected,
+        offset_span_ns=max(offsets) - min(offsets),
+        max_gap_ns=max(b - a for a, b in zip(times, times[1:])),
+        limit_ns=limit_ns,
+    )
+
+
+def _anchor_time(host, mono_ns, utc_ns):
+    """Resolve one explicit time domain without guessing units by magnitude."""
+    _check(
+        (mono_ns is None) != (utc_ns is None),
+        "Supply exactly one world anchor in host MONOTONIC or Unix UTC ns",
+    )
+    is_utc = utc_ns is not None
+    value = utc_ns if is_utc else mono_ns
+    _check(type(value) is int and 0 < value < 2**63, "Invalid world anchor ns")
+    if is_utc:
+        mono_ns = value - host["offset_ns"]
+    else:
+        utc_ns = value + host["offset_ns"]
+    _check(
+        0 < utc_ns < 2**63 and host["first_mono_ns"] <= mono_ns <= host["last_mono_ns"],
+        "World anchor outside accepted UTC probes. Check recording, clock domain and ns units",
+    )
+    return {"time_ns": utc_ns}, dict(
+        input_domain="unix_utc_ns" if is_utc else "host_monotonic_ns",
+        input_ns=value,
+        mono_ns=mono_ns,
+    )
 
 
 class ImuWriter:
@@ -1195,7 +1240,7 @@ def _verify_segment(cap, role, *, verify_shared_rate=False):
         raise ValueError(f"{role}: {exc}") from exc
 
 
-def _export_samples(path, target, info, clock, offset):
+def _export_samples(path, target, info, clock, offset, *, customer=False):
     status = info["finish"]
     trace = info["trace"]
     af = (trace["accel_cfg"] >> 1) & 3
@@ -1259,6 +1304,11 @@ def _export_samples(path, target, info, clock, offset):
                 "Raw endpoint or clipping",
             )
             values = [float(row[k]) for k in AXES]
+            if customer:
+                _check(
+                    math.isfinite(float(row["temperature_c"])),
+                    "Invalid IMU temperature",
+                )
             for i, (x, v, k) in enumerate(zip(raw, values, factors)):
                 _check(
                     math.isfinite(v)
@@ -1340,6 +1390,32 @@ def _export_samples(path, target, info, clock, offset):
     )
 
 
+def audit_images(root, role, *, create=False):
+    """Create the initial JPEG manifest or verify all archived images in order."""
+    root = Path(root)
+    _check(role in ("master", "slave"), "Invalid image role")
+    manifest = root / f"images_{role}.sha256"
+    with (
+        (root / f"frames_{role}.csv").open(newline="") as frames,
+        manifest.open("x" if create else "r") as sums,
+    ):
+        for row in csv.DictReader(frames):
+            path = root / f"images_{role}" / f"{int(row['seq'])}.jpg"
+            data = path.read_bytes()
+            _check(
+                len(data) == int(row["bytes"]) and data[:2] == b"\xff\xd8",
+                "Missing JPEG",
+            )
+            line = f"{hashlib.sha256(data).hexdigest()}  {path.relative_to(root)}"
+            if create:
+                print(line, file=sums)
+            else:
+                _check(sums.readline().rstrip() == line, "Image checksum mismatch")
+        if not create:
+            _check(not sums.readline(), "Unexpected image checksum")
+    return _sha(manifest)
+
+
 def _export_frames(path, target, offset, quality, window=None):
     max_gap = 0
     prev = seq = None
@@ -1396,8 +1472,14 @@ def _export_frames(path, target, offset, quality, window=None):
 
 def _extrinsic(t):
     _check(
-        len(t) == 4
-        and all(len(r) == 4 and all(math.isfinite(x) for x in r) for r in t)
+        isinstance(t, (list, tuple))
+        and len(t) == 4
+        and all(
+            isinstance(r, (list, tuple))
+            and len(r) == 4
+            and all(type(x) in (int, float) and math.isfinite(x) for x in r)
+            for r in t
+        )
         and list(t[3]) == [0, 0, 0, 1],
         "Invalid T_cam_imu",
     )
@@ -1414,6 +1496,82 @@ def _extrinsic(t):
     )
 
 
+def _check_bindings(capture, bindings):
+    roles = ("master", "slave")
+    _check(
+        isinstance(bindings, dict) and set(bindings) == set(roles),
+        "Missing wrist bindings",
+    )
+    for role in roles:
+        b, info = bindings[role], capture[role]
+        _check(
+            isinstance(b, dict) and b.get("side") in ("left", "right"),
+            f"{role}: Invalid wrist side",
+        )
+        for key, field in (("serial", "sn"), ("camera_serial", "camera_serial")):
+            value = b.get(key)
+            _check(
+                isinstance(value, str) and value.strip() and value == info.get(field),
+                f"{role}: Calibration {key} mismatch",
+            )
+        _extrinsic(b.get("T_cam_imu"))
+    for key in ("side", "serial", "camera_serial"):
+        _check(
+            bindings["master"][key] != bindings["slave"][key], f"Duplicate wrist {key}"
+        )
+
+
+def _customer_evidence(source, capture):
+    """Cross-check a sealed bench export when it exists. Never rewrite it."""
+    _check(type(capture.get("images", False)) is bool, "Invalid images flag")
+    if capture.get("strict_imu"):
+        for role in ("master", "slave"):
+            info = capture[role]
+            for key in ("transport_before", "transport_after", "exchange"):
+                _check(
+                    isinstance(info.get(key), dict) and info[key],
+                    f"{role}: Missing {key}",
+                )
+    slave = capture["slave"]
+    if (
+        capture.get("strict_imu")
+        or "control_before" in slave
+        or "control_after" in slave
+    ):
+        before = slave.get("control_before", {}).get("deadline_miss_count")
+        after = slave.get("control_after", {}).get("deadline_miss_count")
+        _check(
+            type(before) is int and type(after) is int and before == after,
+            "Missing control evidence or new control deadline miss",
+        )
+    bench = source / "derived"
+    if not bench.exists():
+        return None
+    # Only read fixed filenames, never use a path supplied by the manifest.
+    lines = (bench / "SHA256SUMS").read_text().splitlines()
+    for name in ("capture.json", "quality.json"):
+        _check(
+            lines.count(f"{_sha(bench / name)}  {name}") == 1,
+            f"Invalid bench checksum for {name}",
+        )
+    _check(
+        json.loads((bench / "capture.json").read_text(encoding="utf8")) == capture,
+        "Capture differs from original bench record",
+    )
+    return json.loads((bench / "quality.json").read_text(encoding="utf8"))
+
+
+def _match_original(q, original):
+    for key in ("raw_sha256", "frames_sha256"):
+        _check(original.get(key) == q[key], f"Original {key} mismatch")
+    if "magnetic" in q:
+        _check(
+            original.get("magnetic", {}).get("raw_sha256")
+            == q["magnetic"]["raw_sha256"],
+            "Original magnetic checksum mismatch",
+        )
+
+
 def export_wrist(
     source,
     destination,
@@ -1421,10 +1579,13 @@ def export_wrist(
     *,
     bindings=None,
     world_anchor_mono_ns=None,
+    world_anchor_utc_ns=None,
     verify_shared_rate=False,
 ):
     """Publish both wrists together after validation. Keep the raw directory.
     In side-bound mode require per-device measured extrinsics and a host-stamped anchor.
+    Pass the event on the recording host's monotonic timeline OR its Unix UTC
+    equivalent from the same epoch. Neither argument accepts device or RAW time.
     This never certifies the head camera/IMU or supplies invented calibration values.
     """
     source, dest = Path(source), Path(destination)
@@ -1433,20 +1594,21 @@ def export_wrist(
     roles = ("master", "slave")
     _check(not capture.get("user_stopped"), "Interrupted capture")
     _check(all(capture[r].get("finish") for r in roles), "Unsealed capture")
-    offset = utc_offset(capture["host_clock"])
-    if bindings is not None:
+    host = _host_utc(capture["host_clock"])
+    offset = host["offset_ns"]
+    anchored = world_anchor_mono_ns is not None or world_anchor_utc_ns is not None
+    if verify_shared_rate:
         _check(
-            set(bindings) == set(roles)
-            and {bindings[r]["side"] for r in roles} == {"left", "right"}
-            and capture["master"].get("camera_serial")
-            != capture["slave"].get("camera_serial")
-            and type(world_anchor_mono_ns) is int,
-            "Missing wrist bindings or anchor",
+            bindings is None and not anchored,
+            "Shared-rate replay is for bench diagnosis only",
         )
+    if bindings is not None:
+        _check_bindings(capture, bindings)
     metadata = dict(
         imu={},
         clock="Unix UTC ns",
         host_offset_ns=offset,
+        host_clock=host,
         scope="wrists_only",
         strict_imu=capture.get("strict_imu", False),
         firmware_commit=capture["firmware_commit"],
@@ -1458,21 +1620,19 @@ def export_wrist(
         },
         notes="One aligned six-axis FIFO record per row. Gravity retained. Only clock conversion uses interpolation. No resampled IMU values.",
     )
-    if world_anchor_mono_ns is not None:
-        _check(
-            type(world_anchor_mono_ns) is int
-            and 0 < world_anchor_mono_ns + offset < 2**63,
-            "Invalid host monotonic anchor",
+    if anchored or bindings is not None:
+        metadata["world_anchor"], metadata["anchor_clock"] = _anchor_time(
+            host, world_anchor_mono_ns, world_anchor_utc_ns
         )
-        metadata["world_anchor"] = {"time_ns": world_anchor_mono_ns + offset}
     quality = {}
     _check(capture["master"]["sn"] != capture["slave"]["sn"], "Duplicate device")
     if verify_shared_rate:
-        _check(
-            bindings is None and world_anchor_mono_ns is None,
-            "Shared-rate replay is for bench diagnosis only",
-        )
         metadata["scope"] = "legacy_bench_diagnostic_only"
+    original = None
+    if bindings is not None:
+        original = _customer_evidence(source, capture)
+        metadata["checked_against_bench"] = original is not None
+        metadata["images_in_source"] = capture.get("images", False)
     clocks = {
         role: _verify_segment(capture, role, verify_shared_rate=verify_shared_rate)
         for role in roles
@@ -1484,6 +1644,18 @@ def export_wrist(
             clock.lo <= b["first_us"] < b["last_us"] <= clock.hi,
             f"{role}: Sample outside clock probes",
         )
+        if anchored:
+            # Both video intervals are checked against both IMUs below. Check
+            # UTC coverage before reading potentially millions of raw rows.
+            _check(
+                host["first_mono_ns"] <= clock(b["first_us"])
+                and clock(b["last_us"]) <= host["last_mono_ns"],
+                f"{role}: UTC probes do not span the IMU recording",
+            )
+            _check(
+                host["max_gap_ns"] <= clock.report["gap_limit_us"] * 1000,
+                "UTC probe gap exceeds the device clock gap limit",
+            )
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".imu-") as tmp:
         stage = Path(tmp)
         for role in roles:
@@ -1491,6 +1663,7 @@ def export_wrist(
             info = capture[role]
             label = role
             item = dict(
+                role=role,
                 serial=info["sn"],
                 firmware_commit=expected_firmware(capture, role),
                 axes="device = (-chip_y, chip_x, chip_z)",
@@ -1498,22 +1671,23 @@ def export_wrist(
             )
             if bindings is not None:
                 binding = bindings[role]
-                _check(binding["serial"] == info["sn"], "Calibration serial mismatch")
-                _check(
-                    info.get("camera_serial")
-                    and binding["camera_serial"] == info["camera_serial"],
-                    "Wrong camera calibration",
-                )
                 item["camera_serial"] = info["camera_serial"]
-                _extrinsic(binding["T_cam_imu"])
                 label = "umi_" + binding["side"]
                 item.update(T_cam_imu=binding["T_cam_imu"])
             item["file"] = f"imu_{label}.csv"
+            item["video_timestamps"] = f"video_{label}_timestamps.csv"
             item["clock_file"] = f"clock_{label}.csv"
             clock.write_audit(stage / item["clock_file"])
             raw = source / f"raw_{role}.csv"
             frames = source / f"frames_{role}.csv"
-            q = _export_samples(raw, stage / item["file"], info, clock, offset)
+            q = _export_samples(
+                raw,
+                stage / item["file"],
+                info,
+                clock,
+                offset,
+                customer=bindings is not None,
+            )
             window = capture.get("frame_window")
             if capture.get("require_frame_gate"):
                 _check(
@@ -1523,9 +1697,7 @@ def export_wrist(
                     "Missing camera warmup evidence",
                 )
                 q["frame_window"] = window
-            _export_frames(
-                frames, stage / f"video_{label}_timestamps.csv", offset, q, window
-            )
+            _export_frames(frames, stage / item["video_timestamps"], offset, q, window)
             if capture.get("require_ag_startup"):
                 q["ag_startup"] = info["ag_startup"]
             if capture.get("stationary"):
@@ -1539,6 +1711,8 @@ def export_wrist(
                     q["calibration_verified"] and info["trace"]["clock_locked"],
                     "Unverified hardware offsets or clock not locked",
                 )
+                if capture.get("images"):
+                    q["images_sha256"] = audit_images(source, role)
             q.update(raw_sha256=_sha(raw), frames_sha256=_sha(frames))
             if capture.get("require_mag_history"):
                 q["magnetic"] = audit_mag(
@@ -1550,6 +1724,8 @@ def export_wrist(
                     if capture.get("require_mag_startup")
                     else None,
                 )
+            if original is not None:
+                _match_original(q, original[role])
             item["update_rate"] = q["mapped_hz"]
             if "imu_profile" in capture:
                 item["requested_profile"] = capture["imu_profile"]
@@ -1602,6 +1778,7 @@ def reexport_wrist(
     *,
     bindings=None,
     world_anchor_mono_ns=None,
+    world_anchor_utc_ns=None,
     verify_shared_rate=False,
 ):
     """Replay a sealed capture offline. Never overwrite a previous export."""
@@ -1613,5 +1790,6 @@ def reexport_wrist(
         capture,
         bindings=bindings,
         world_anchor_mono_ns=world_anchor_mono_ns,
+        world_anchor_utc_ns=world_anchor_utc_ns,
         verify_shared_rate=verify_shared_rate,
     )
