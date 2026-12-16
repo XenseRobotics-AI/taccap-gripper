@@ -18,6 +18,52 @@ from .imu_fusion import (
 )
 
 
+def assess_recovery(status, *, release_us=None, timeout_us=5_000_000):
+    """Classify one degraded recovery from a DynamicGyroBias.status() snapshot.
+
+    Use the same MCU clock for an optional externally scheduled release. The
+    first allowed sample is the default origin. Never move the deadline to a
+    rejection or use a late disturbance to excuse an earlier timeout.
+    """
+    start = status["recovery_start_us"]
+    now = status["time_us"]
+    end = status["recovery_end_us"]
+    hit = status["recovery_first_disturbance_us"]
+    last = status["recovery_last_reject_us"]
+    _require(type(timeout_us) is int and timeout_us > 0, "invalid recovery timeout")
+    if release_us is None:
+        release_us = start
+    _require(
+        start is not None
+        and isinstance(release_us, (int, np.integer))
+        and not isinstance(release_us, bool)
+        and 0 <= release_us <= start <= now
+        and (end is None or start <= end <= now)
+        and all(
+            t is None or start <= t <= (end if end is not None else now)
+            for t in (hit, last)
+        )
+        and status["quality"] != "invalid",
+        "invalid or missing recovery interval",
+    )
+    stop = end if end is not None else now
+    deadline = int(release_us) + timeout_us
+    late = stop > deadline
+    if hit is not None and hit <= deadline:
+        outcome = "disturbed"
+    elif late:
+        outcome = "late" if end is not None else "timeout"
+    else:
+        outcome = "recovered" if end is not None else "pending"
+    return dict(
+        outcome=outcome,
+        timed_out=late,
+        elapsed_us=stop - release_us,
+        after_reject_us=None if last is None else stop - last,
+        recovered=end is not None,
+    )
+
+
 class _RestBlock(NamedTuple):
     mean: np.ndarray
     direction: np.ndarray
@@ -89,6 +135,13 @@ class DynamicGyroBias:
         self._tilt = deque(maxlen=50)
         self.reanchors = 0
         self._turn = deque(maxlen=15)
+        self._prior_turn = deque(maxlen=self._turn.maxlen)
+        self._shift = 0
+        self._onset_us = None
+        self._freeze_fast = False
+        self._restarting = False
+        self._veto_through = 0
+        self._reset_recovery()
         self._turning = False
         self.corrected_accel = None
         self.applied_radps = self.applied_quality = None
@@ -199,6 +252,12 @@ class DynamicGyroBias:
             last_candidate_us=self.last_candidate_us,
             provisional_updates=self.provisional_updates,
             rollbacks=self.rollbacks,
+            recovery_start_us=self._recovery_start,
+            recovery_end_us=self._recovery_end,
+            recovery_interruptions=self._interruptions,
+            recovery_last_reject_us=self._rejected_at,
+            recovery_last_reason=self._recovery_reason,
+            recovery_first_disturbance_us=self._disturbance,
             recovery_evidence_s=self._stable if self._degraded else 0.0,
             gyro_scatter_radps=tuple(map(float, self._scatter)),
             last_gain=tuple(map(float, self._gain)),
@@ -277,15 +336,29 @@ class DynamicGyroBias:
             _require(not self._strict, "uncertain bias, reinitialize")
             self._degrade()
 
+    def _reset_recovery(self):
+        self._recovery_start = self._recovery_end = None
+        self._rejected_at = self._recovery_reason = self._disturbance = None
+        self._interruptions = 0
+
+    def _interrupt(self, reason, *, disturbed=False):
+        if self._degraded and self._recovery_start is not None:
+            self._interruptions += 1
+            self._rejected_at = self._last[0]
+            self._recovery_reason = reason
+            if disturbed and self._disturbance is None:
+                self._disturbance = self._last[0]
+
     def _degrade(self):
         if not self._degraded:
             self._release()
             # Hold the vetted slow component, dropping only the fast estimate
             # and forecast. Removing the DC trim would introduce a rate step.
             self._bias = self._settled.copy()
-            self._turn.clear()
+            self._clear_direction()
             self._turning = False
             self._degraded = True
+            self._reset_recovery()
             self.degradations += 1
             self._recent.clear()
             self._window.clear()
@@ -315,6 +388,7 @@ class DynamicGyroBias:
         if self._degraded:
             self._degraded = False
             self.recoveries += 1
+            self._recovery_end = self._last[0]
             self._settled = mean.copy()
         self._gain = gain
         if automatic:
@@ -333,7 +407,8 @@ class DynamicGyroBias:
         self.updates += 1
         self.reason = "updated"
 
-    def _reject(self, reason):
+    def _reject(self, reason, *, disturbed=False):
+        self._interrupt(reason, disturbed=disturbed)
         self.reason = reason
         self._release()
         self.rejections += 1
@@ -383,7 +458,7 @@ class DynamicGyroBias:
         self._anchor = self._settled.copy()
         self._bias = self._settled.copy()
         self._release()
-        self._turn.clear()
+        self._clear_direction()
         self._turning = False
         self._recent.clear()
         self._tilt.clear()
@@ -410,8 +485,8 @@ class DynamicGyroBias:
             > 0.5
         ):
             self._tilt.clear()
-            self._turn.clear()
-            self._reject("motion or temperature")
+            self._clear_direction()
+            self._reject("motion or temperature", disturbed=True)
             return
         if automatic and not noisy:
             self._check_tilt(mean, gravity, temperatures.mean())
@@ -424,7 +499,7 @@ class DynamicGyroBias:
         ) or np.linalg.norm(mean - reference) > math.radians(
             0.14 if automatic else 0.10
         ):
-            self._turn.clear()
+            self._clear_direction()
             self._reject("motion or temperature")
             return
         # Non-overlapping averages. Use the larger of the modeled white
@@ -451,12 +526,51 @@ class DynamicGyroBias:
             if self.reason == "updated":
                 self.last_observation_us = end_us
 
+    def _clear_direction(self):
+        self._turn.clear()
+        self._prior_turn.clear()
+        self._shift = 0
+        self._onset_us = None
+        self._freeze_fast = False
+        self._restarting = False
+
+    def _check_shift(self, signed, now):
+        previous = sum(self._prior_turn) / len(self._prior_turn)
+        if self._shift:
+            # A single window drifting just below the release threshold
+            # during a turn cannot certify its own return to rest.
+            if self._shift * signed <= 0 or max(
+                self._shift * signed, self._shift * previous
+            ) < math.radians(0.010):
+                self._shift = 0
+                self._freeze_fast = False
+            return
+        step = signed - previous
+        if (
+            abs(signed) > math.radians(0.022)
+            and abs(step) > math.radians(0.030)
+            and signed * step > 0
+        ):
+            self._shift = 1 if signed > 0 else -1
+            # A preceding short onset corroborates the independent slow
+            # trend. Drop the temporary estimate without resetting the seed.
+            self._freeze_fast = (
+                self._onset_us is not None and now - self._onset_us <= 3_200_000
+            )
+
     def _auto_observe(self, block, noisy):
         g = block.direction
         change = block.mean - self._settled
+        if len(self._turn) == self._turn.maxlen:
+            self._prior_turn.append(self._turn[0])
         self._turn.append(float(change @ g))
         if len(self._turn) == self._turn.maxlen:
-            yaw = abs(sum(self._turn) / len(self._turn))
+            signed = sum(self._turn) / len(self._turn)
+            yaw = abs(signed)
+            # Compare adjacent, disjoint windows. A local change can be
+            # visible even if drift has cancelled much of the absolute rate.
+            if len(self._prior_turn) == self._prior_turn.maxlen and not self._degraded:
+                self._check_shift(signed, block.end_us)
             self._turning = yaw > math.radians(0.018 if self._turning else 0.030)
         # A short directional test can veto a candidate before the longer
         # hysteresis test enters. Both use the slow, not the fast, estimate.
@@ -464,9 +578,15 @@ class DynamicGyroBias:
             self._turning
             and len(self._turn) >= 6
             and all(abs(v) < math.radians(0.015) for v in list(self._turn)[-6:])
+            # A corroborated shift also needs near-zero signed motion to
+            # take this early exit. Otherwise retain both trend windows.
+            and (
+                not self._shift
+                or abs(sum(list(self._turn)[-6:]) / 6) < math.radians(0.005)
+            )
         ):
             self._turning = False
-            self._turn.clear()
+            self._clear_direction()
         if self._turning:
             self._reject("sustained rotation")
             return
@@ -507,6 +627,12 @@ class DynamicGyroBias:
         change = block.mean - self._settled
         self._recent.append(block)
         quiet = all(v.sigma.max() < math.radians(0.01) for v in self._recent)
+        if (
+            not self._from_seed
+            and len(self._recent) < 6
+            and abs(change @ g) > math.radians(0.015)
+        ):
+            self._veto_through = block.end_us
         if len(self._recent) < (3 if self._from_seed else 6):
             self.reason = "checking rest"
             return
@@ -531,6 +657,7 @@ class DynamicGyroBias:
                     self._stable = 0.0
                     self._rest_sum.fill(0)
                     self.reason = "ambiguous recovery yaw"
+                    self._interrupt(self.reason)
                     self.rejections += 1
                 return
             self._accept(block.mean, block.variance, block.duration, automatic=True)
@@ -550,12 +677,20 @@ class DynamicGyroBias:
         onset = abs(pair) > math.radians(0.037) and (
             abs(pair - baseline) > math.radians(0.025) or yaw > math.radians(0.030)
         )
+        if onset:
+            self._onset_us = block.end_us
+        if self._freeze_fast:
+            self._veto_through = block.end_us
+            self._rollback()
+            self.reason = "directional shift"
+            return
         startup = (
             not self._tracking
             and len(self._turn) >= 12
             and abs(sum(self._turn) / len(self._turn)) > math.radians(0.022)
         )
         if onset or abs(change @ g) > math.radians(0.075) or startup:
+            self._veto_through = block.end_us
             # Do not carry an opposite-sign correction into a possible turn.
             if (
                 startup
@@ -565,8 +700,25 @@ class DynamicGyroBias:
                 self._rollback()
             self.reason = "suspected motion"
             return
+        if self._shift:
+            self._veto_through = block.end_us
+        if not self._tracking and not self._from_seed:
+            # The first evidence after a break straddles an unknown boundary.
+            # Require a return to low yaw before enabling fast updates.
+            level = abs(sum(history) / len(history))
+            if level > math.radians(0.022):
+                self._restarting = True
+            elif level < math.radians(0.010):
+                self._restarting = False
+        if self._restarting:
+            self._veto_through = block.end_us
+            self._rollback()
+            self.reason = "uncertain direction"
+            return
         self.reason = "candidate"
-        if not self._stable_only:
+        if not self._stable_only and abs(
+            (prev.mean - self._settled) @ prev.direction
+        ) <= math.radians(0.075):
             gain = 0.80 / (1 + 0.05 * (yaw / math.radians(0.030)) ** 2)
             self._bias += gain * (prev.mean - self._bias)
             self.last_candidate_us = prev.end_us
@@ -577,6 +729,15 @@ class DynamicGyroBias:
         ):
             return
         candidate = self._recent.popleft()
+        # Recheck the candidate and its local context before committing.
+        # A quiet tail after stopping cannot certify the earlier motion.
+        if (
+            self._shift
+            or candidate.end_us <= self._veto_through
+            or abs((candidate.mean - self._settled) @ candidate.direction)
+            > math.radians(0.055)
+        ):
+            return
         lag = (block.end_us - candidate.end_us) * 1e-6
         effective = candidate.variance + self._q**2 * lag
         if abs(sum(self._turn) / len(self._turn)) > math.radians(0.015):
@@ -608,8 +769,10 @@ class DynamicGyroBias:
             self._release(allow_prediction=mode == "hold")
             self._from_seed = recent_rest
         self._tilt.clear()
-        self._turn.clear()
+        self._clear_direction()
         self._turning = False
+        if self._degraded:
+            self._reset_recovery()
         self._mode = mode
         self._window.clear()
         self._recent.clear()
@@ -649,6 +812,8 @@ class DynamicGyroBias:
             )
             self._switch(mode)
             self._predict(dt)
+            if self._degraded and mode != "hold" and self._recovery_start is None:
+                self._recovery_start = now
             # Smooth only the unmodelled thermal guard. Calibrated values
             # always use the actual temperature, including range checks.
             self._filtered_temp += (-math.expm1(-dt)) * (temp - self._filtered_temp)

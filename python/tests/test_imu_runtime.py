@@ -384,3 +384,130 @@ def test_ambiguous_yaw_keeps_only_a_veto_window_when_reacquiring():
     assert b.recoveries == 1 and b.quality == "tracking"
     # No part of the earlier ambiguous observation trained the estimate.
     np.testing.assert_allclose(b.motion_bias_radps, b.seed.bias_radps, atol=1e-12)
+
+
+@pytest.mark.parametrize("stable_only", [False, True])
+@pytest.mark.parametrize("tail", [-0.045, -0.024])
+def test_stop_does_not_confirm_a_pending_turn(stable_only, tail):
+    b = tracker(auto_rest=True, stable_only=stable_only)
+    i = 0
+    for _ in range(20):
+        i = _block(b, i, noise=0.14)
+    rest_end = b.status()["time_us"]
+    # An innovation reset near the end of a turn leaves only its last
+    # block before rest. A trailing mean can dilute even a large rate.
+    for spin in (-0.15, -0.084, tail):
+        i = _block(b, i, spin=spin, noise=0.14)
+    stop = b.status()["time_us"]
+    for _ in range(35):
+        i = _block(b, i, noise=0.14)
+        assert not rest_end < b.last_observation_us <= stop
+        assert not rest_end < (b.last_candidate_us or 0) <= stop
+    assert b.last_observation_us > stop
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_shifted_yaw_with_quiet_tail_cannot_confirm_motion(sign):
+    b = tracker(auto_rest=True)
+    i = 0
+    for _ in range(25):
+        i = _block(b, i, spin=-sign * 0.007, noise=0.14)
+    rest_end = b.status()["time_us"]
+    # A 0.04 dps onset partly cancelled by slow drift. A brief low
+    # rolling mean inside the turn is not independent rest evidence.
+    for spin in [0.024] * 30 + [0.012] * 17 + [0.023] * 15:
+        i = _block(b, i, spin=sign * spin, noise=0.14)
+        assert b.last_observation_us <= rest_end
+
+
+def test_recovery_preserves_deadline_and_distinguishes_input_disruption():
+    b = tracker(auto_rest=True, process_noise=(0.0004,) * 3)
+    i = 0
+    for _ in range(30):
+        i = _block(b, i, decision=False)
+    assert b.quality == "degraded" and b.status()["recovery_start_us"] is None
+    start = row(i).mcu_timestamp_us
+    for _ in range(12):
+        i = _block(b, i, noise=0.14)
+    assert b.status()["recovery_evidence_s"] > 1
+    i = _block(b, i, spin=4)
+    hit = b.status()["time_us"]
+    for _ in range(23):
+        i = _block(b, i, noise=0.14)
+    x = b.status()
+    assert x["recovery_start_us"] == start
+    assert x["recovery_interruptions"] == 1
+    assert x["recovery_last_reason"] == "motion or temperature"
+    assert x["recovery_first_disturbance_us"] == x["recovery_last_reject_us"] == hit
+    assert x["recovery_end_us"] - start > 5_000_000
+    assert x["recovery_end_us"] - hit < 5_000_000
+    for _ in range(30):
+        i = _block(b, i, decision=False)
+    for _ in range(23):
+        i = _block(b, i, noise=0.14)
+    x = b.status()
+    assert x["recovery_start_us"] > hit
+    assert x["recovery_first_disturbance_us"] is None
+    assert x["recovery_interruptions"] == 0 and x["recoveries"] == 2
+
+
+def test_unresolved_yaw_does_not_restart_recovery_timer():
+    b = tracker(auto_rest=True, process_noise=(0.0004,) * 3)
+    i = 0
+    for _ in range(30):
+        i = _block(b, i, decision=False)
+    start = row(i).mcu_timestamp_us
+    for _ in range(30):
+        i = _block(b, i, spin=0.04, noise=0.14)
+    x = b.status()
+    assert x["recovery_start_us"] == start and x["time_us"] - start > 5_000_000
+    assert x["recovery_first_disturbance_us"] is x["recovery_end_us"] is None
+    assert x["recovery_interruptions"] > 0
+
+
+@pytest.mark.parametrize(
+    "end,hit,expected,late",
+    [
+        (5_000_000, None, "recovered", False),
+        (5_000_001, None, "late", True),
+        (None, None, "timeout", True),
+        (6_000_000, 2_000_000, "disturbed", True),
+        (6_000_000, 5_000_001, "late", True),
+        (4_000_000, 100_000, "disturbed", False),
+    ],
+)
+def test_recovery_timeout_from_original_release(end, hit, expected, late):
+    from xense.taccap.imu_bias import assess_recovery
+
+    origin = 2**32 + 50
+    status = tracker().status()
+    with pytest.raises(ValueError):
+        assess_recovery(status)
+    status.update(
+        time_us=origin + 7_000_000,
+        recovery_start_us=origin + 880,
+        recovery_end_us=origin + end if end else None,
+        recovery_first_disturbance_us=origin + hit if hit else None,
+        recovery_last_reject_us=origin + hit if hit else None,
+    )
+    verdict = assess_recovery(status, release_us=origin)
+    assert verdict["outcome"] == expected and verdict["timed_out"] is late
+    assert verdict["elapsed_us"] == (end or 7_000_000)
+    with pytest.raises(ValueError):
+        assess_recovery(status, release_us=origin + 900)
+    with pytest.raises(ValueError):
+        assess_recovery(status, timeout_us=-1)
+
+
+def test_short_dip_within_rotation_does_not_rearm_candidates():
+    b = tracker(auto_rest=True)
+    i = 0
+    for _ in range(26):
+        i = _block(b, i, spin=-0.006, noise=0.14)
+    last_rest = b.status()["time_us"]
+    for d in [0.028] * 26 + [0.007] * 15 + [0.013] * 30:
+        i = _block(b, i, spin=d, noise=0.14)
+        assert b.last_observation_us <= last_rest
+    for _ in range(45):
+        i = _block(b, i, noise=0.14)
+    assert b.last_observation_us > last_rest
