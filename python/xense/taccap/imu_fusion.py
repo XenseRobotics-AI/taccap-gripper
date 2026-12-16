@@ -1,4 +1,4 @@
-"""Opt-in V3 attitude in device axes. No edits to raw samples or autonomous stationary detection.
+"""Opt-in V3 attitude in device axes. Keeps raw samples immutable.
 
 Use one instance per verified stream, from a consumer thread. Snapshots are
 already hard/soft iron corrected. A MagBatch or the cached prefix is not a
@@ -372,6 +372,25 @@ def _step(v):
     )
 
 
+def _check_calibration(trace, residual):
+    residual.encode()
+    _require(
+        residual.flags & 6
+        and residual.divisor == trace.accel_div + 1 == trace.gyro_div + 1,
+        "incompatible or duplicate compensation",
+    )
+    for cfg, fs, f in (
+        (trace.accel_cfg, residual.accel_fs, residual.accel_filter),
+        (trace.gyro_cfg, residual.gyro_fs, residual.gyro_filter),
+    ):
+        d = residual.divisor
+        auto = 0 if d == 1 else 2 if d <= 3 else 3 if d <= 8 else 4
+        _require(
+            cfg == ((auto if f == 255 else f) << 3 | fs << 1 | 1),
+            "residual profile mismatch",
+        )
+
+
 class Attitude:
     """Body to Z-up world. Feed each V3 once with an optional calibrated ImuReadback.
 
@@ -448,23 +467,8 @@ class Attitude:
             stationary_bias._bind(key, trace)
         self.residual = residual
         if residual is not None:
-            residual.encode()
-            _require(
-                model is None
-                and residual.flags & 6
-                and residual.divisor == trace.accel_div + 1 == trace.gyro_div + 1,
-                "incompatible or duplicate compensation",
-            )
-            for cfg, fs, f in (
-                (trace.accel_cfg, residual.accel_fs, residual.accel_filter),
-                (trace.gyro_cfg, residual.gyro_fs, residual.gyro_filter),
-            ):
-                d = residual.divisor
-                auto = 0 if d == 1 else 2 if d <= 3 else 3 if d <= 8 else 4
-                _require(
-                    cfg == ((auto if f == 255 else f) << 3 | fs << 1 | 1),
-                    "residual profile mismatch",
-                )
+            _require(model is None, "duplicate compensation")
+            _check_calibration(trace, residual)
         self.trace, self.model, self.field = trace, model, field_ut
         self.reset()
 
@@ -519,7 +523,7 @@ class Attitude:
         """Relative world acceleration using standard gravity, for derived output only."""
         return self._rotation() @ self.corrected_accel - [0, 0, 9.80665]
 
-    def feed(self, sample, snapshot=None, *, confirmed_stationary=False):
+    def feed(self, sample, snapshot=None, *, confirmed_stationary=None):
         try:
             a, w = _sample(sample, self.trace)
             dt = _interval(self.last, sample) if self.last else 0.0
@@ -532,6 +536,7 @@ class Attitude:
                 w = self.dynamic_bias.feed(
                     sample, confirmed_stationary=confirmed_stationary
                 )
+                a = self.dynamic_bias.corrected_accel
             if self.stationary_bias is not None:
                 b = self.stationary_bias
                 elapsed = (
@@ -551,7 +556,9 @@ class Attitude:
                 w = w - b.bias_radps
             if self.model:
                 w = w - self.model.bias(_temp(sample))
-            self.thermal = self.model is not None
+            self.thermal = self.model is not None or (
+                self.dynamic_bias is not None and self.dynamic_bias.thermal
+            )
             if self.residual is not None:
                 from .imu_precision import correct
 
@@ -581,7 +588,14 @@ class Attitude:
                 self.rotation = self.rotation @ _step(w * dt)
             self.last = now, sample.seq
             self.mode = "6axis" if use_accel else "gyro"
-            self.reason = self._field(snapshot, now, use_accel)
+            if (
+                self.dynamic_bias is not None
+                and self.dynamic_bias.applied_quality == "degraded"
+            ):
+                self.streak = 0
+                self.reason = "degraded gyro bias"
+            else:
+                self.reason = self._field(snapshot, now, use_accel)
             return self.rotation.copy()
         except (ValueError, TypeError, AttributeError, OverflowError):
             if self.dynamic_bias is not None:

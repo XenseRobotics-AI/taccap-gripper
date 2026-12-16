@@ -86,7 +86,7 @@ def test_no_double_compensation_or_unqualified_magnetic_input():
 
 
 def test_uncertainty_stops_stale_compensation():
-    b = tracker(process_noise=(0.0008,) * 3)
+    b = tracker(process_noise=(0.0008,) * 3, strict=True)
     with pytest.raises(ValueError, match="uncertain"):
         for i in range(400):
             b.feed(row(i))

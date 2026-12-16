@@ -141,9 +141,9 @@ walk = fit_noise([p for p in points if 16 <= p.tau_s <= 128], kind="walk")
 
 白噪声在斜率 −1/2 区间按 σ(τ)√τ 估计，偏置随机游走在 +1/2 区间按 σ(τ)√(3/τ) 估计。整段与独立分段分别检查。无稳定斜率时不得用零值、曲线最低点或滤波器调参值代填。静置下的估计只适用于对应设备、量程、带宽和环境。
 
-## 只在外部确认静置时更新陀螺零偏
+## 动态零偏与静置证据
 
-可选的 Python 主机端算法，参考 [OpenVINS 静止约束](https://docs.openvins.com/update-zerovelocity.html)和 [VQF 的静置偏置估计及磁干扰拒绝](https://vqf.readthedocs.io/en/latest/ref_cpp_params.html)。算法按轴维护方差，未实现完整导航滤波器。低速匀转与偏置可能产生相同的读数，confirmed_stationary 默认关闭。仅凭加速度模长接近重力无法确认静止。
+可选的 Python 主机端算法，参考 [OpenVINS 静止约束](https://docs.openvins.com/update-zerovelocity.html)和 [VQF 的静置偏置估计及磁干扰拒绝](https://vqf.readthedocs.io/en/latest/ref_cpp_params.html)。算法按轴维护方差，未实现完整导航滤波器。低速匀转与偏置可能产生相同的读数，默认只用外部明确确认的静置段更新。仅凭加速度模长接近重力无法确认静止。
 
 ```python
 from xense.taccap.imu_bias import DynamicGyroBias
@@ -165,9 +165,65 @@ for row, verified_rest in subsequent_rows:
 ```
 
 - density 是三轴白噪声密度，单位 rad/s/√Hz。process_noise 为三轴偏置过程噪声假设，单位 rad/s²/√Hz。两个向量均需显式给出且每项大于零。记录模型来源与调参版本，估计标准差只在该模型下成立。
-- 每个时间步按 P ← P + q²Δt 预测。连续确认满一秒才处理一个不重叠窗口。检查加速度、角速度、温度及残差。观测方差取密度平方除以时长和样本均值经验方差中的较大者。三轴归一化创新平方和大于 11.345 时拒绝。更新仅影响后续样本，不回填、不锁零或重置角度。
-- 静置期间使用快速估计。退出静置或窗口被拒绝时，停止学习并使用最近连续 15 至 30 个合格窗口均值的平均值。窗口不足时保留之前的稳定估计，首次为 seed。切换不会降低方差。任一轴估计标准差超过 0.05 °/s、温度偏离初始值超过 1 °C、时间或配置异常都会使跟踪器失效。重新确认静止后重建。设备在运动中不能依赖此机制观测绝对航向。
-- 也可只调用 tracker.feed 获取校正角速度。同一条数据不能再送给使用该跟踪器的 Attitude。禁止叠加其他扣偏模型。未通过独立复测的 seed 只可用于六轴诊断，不能与磁场联合使用。实时静置辅助结果须与禁用学习的独立复测分别报告。
+- 每个时间步按 P ← P + q²Δt 预测。外部确认模式下连续确认满一秒才处理一个不重叠窗口。检查加速度、角速度、温度及残差。观测方差取密度平方除以时长和样本均值经验方差中的较大者。三轴归一化创新平方和大于 11.345 时拒绝。更新仅影响后续样本，不回填、不锁零或重置角度。
+- 外部确认时使用快速估计。退出静置或拒绝更新时使用最近连续 15 至 30 个合格秒块的均值。合格历史不足时保留之前的稳定估计，首次为 seed。切换不会降低方差。
+- 同一个样本只能送给 tracker.feed 或关联的 Attitude.feed 一次。未经独立复测的 seed 只用于六轴诊断。磁场联合使用必须另过静置复测和磁场准入。实时静置辅助与完全禁止学习的结果分开报告。
+
+### 自主静止检测与恢复
+
+先独立确认至少 15 秒静置，使用原生 V3 样本初始化。即使打开自主检测，启动时仍需确认静置。只在设备和应用允许静止假设时开启。
+
+```python
+tracker = DynamicGyroBias(
+    asset_id, trace, seed, density=noise_xyz, process_noise=prior_xyz,
+    auto_rest=True, calibration=validated_model,   # 无温补模型时传 None
+)
+pose = Attitude(asset_id, trace, dynamic_bias=tracker)
+for row, motion_known in stream:
+    rotation = pose.feed(row, confirmed_stationary=False if motion_known else None)
+    audit(row.seq, pose.corrected_gyro, tracker.status())
+```
+
+| confirmed_stationary | 默认 | auto_rest=True |
+| --- | --- | --- |
+| True | 外部确认并通过一秒窗口质量检查后更新 | 同左 |
+| False | 禁止更新并清空未完成窗口 | 同左，优先于任何自主判断 |
+| None 或省略 | 禁止更新 | 使用自主静止检测 |
+
+- 每块至少 200 ms，检查六轴方差、峰值、重力模长、温度和创新。紧接可信初始静置或至少 15 个连续合格秒块时，观察 3 块后可进入。中断后至少重新观察 6 块。重力方向变化、持续绕重力方向转动或相邻块温差过大会拒绝更新。静置时快速跟踪，稳定后备值按 20 秒时间常数更新。方差按实际增益传播。
+- 持续拒绝时，另查 50 块有效数据。仅当积分预期倾转与稳定重力明显矛盾、偏移集中在远离重力的单个传感器轴、两半区间均值一致且残差受限时，才按单轴偏移假设重建局部基准。总位移仍以原始种子为界，重建本身不降低不确定度。reanchors 记录次数。这是受约束的估计，无法识别任意运动或绕重力轴的纯零偏变化。
+- 低速匀转可能满足静止判据。应用若知道正在运动，包括极慢转动，应显式传 False。自动模式不用于验证禁学漂移。禁止将角度锁零或用修正值覆盖原始记录。
+
+### 不确定度与温补
+
+| quality | 含义及处理 |
+| --- | --- |
+| tracking / coasting | 使用静置更新值 / 保持稳定估计 |
+| warning | 任一轴模型标准差达到 0.04 °/s |
+| degraded | 超过 0.05 °/s 后停止快速估计和预测，保留温度有效的稳定后备值，暂停磁融合。重新获得连续至少 3 秒合格观测后恢复，中途拒绝或外部禁止会清空恢复进度 |
+| invalid | 时间断序、重启、身份或配置变化、真实输入无效等仍报错。需重新初始化 |
+
+以初始标准差 0.01 °/s、过程噪声 8e-5 rad/s²/√Hz 为例，仅预测约 114.23 秒即超过上限。该时长由方差传播决定。strict=True 保留不确定度越限即报错的行为。status() 中 applied_quality 和 applied_radps 对应本帧，quality、bias_radps、sigma_radps 对应更新后的状态，另含时间、原因和累计计数。降级帧不能作为合格航向使用。
+
+calibration 只接受与当前设备匹配的 GyroModel 或已核验的 imu_calibration.Model。后者由调用者保证来源和设备绑定，SDK 核对分频、量程与滤波。仅传入芯片修调后的原始 SI 样本。先在种子温度下转换种子，再对每帧按实际温度应用模型一次，动态滤波仅估计残差。Attitude 会同时使用校正后的加速度。不得叠加其他扣偏、预测器或 MCU 已补偿输出。模型拒绝温区外推。
+
+无陀螺温补时，默认外部确认模式仍在偏离种子温度超过 1 °C 时报错。非严格自主模式对温度使用 1 秒低通，滤后偏差超过 1 °C 或单帧偏差超过 1.5 °C 时降级并停用动态扣偏，回到允许范围后重新积累静止证据。
+
+### 现场诊断与原始采集隔离
+
+```python
+from xense.taccap.imu_live import RestTracking, monitor
+
+options = RestTracking(
+    noise_xyz, prior_xyz, confirmed_initial_rest=fixture_locked,
+    diagnostics=record_status, stationary=rest_decision,  # 回调返回 True、False 或 None
+)
+monitor(gripper, cancel, emit, tracking=options)
+```
+
+默认读取已保存的有效配置。旧版具备原生 V3、完整 trace 和配置开流接口，但缺少标定管理命令时，显式传入 legacy_v3=(asset_id, profile, divisor)。仅支持六轴诊断，不回退通信错误、不写 Flash、不接收磁航向。前 15 秒用于种子，随后按原有 emit 参数输出。跟踪模式与此旧版入口均禁止磁场融合。采集与标定写入仍走原有严格验证路径。
+
+需要独立落盘时，可在 NineAxisStream 原有 on_imu 或 on_mag 之外传入 on_fusion。它在独立线程按顺序收到同一批只读 V3 样本。处理器须有界返回。异常或队列满时停用该消费者，通过 fusion_error 报告，原始回调、传输错误和封口校验仍按原逻辑处理。fusion_capacity 默认为 4096 条。离开上下文后同时核查 finish 和 fusion_error。
 
 ## 磁场标定可信度与运行时隔离
 
@@ -200,7 +256,7 @@ for sample, rest_confirmed in stream:
 ```
 
 - 每轴用 1 到 240 秒的半均方增量拟合非负方差分量。第一项为秒均值的非相关方差，后四项为 2、15、120、900 秒相关时间的指数协方差。五项的单位均为 (rad/s)²。相关时间是模型基函数，不能将拟合结果直接填入 Kalibr 随机游走字段。
-- 训练段温差上限为 1 °C。初始化温度偏离训练均值超过 1 °C 时拒绝模型。运行中超过模型温区则撤回预测，超过会话初值温区、序列中断或不确定度过高时跟踪器失效，需重新初始化。
+- 训练段温差上限为 1 °C。初始化温度偏离训练均值超过 1 °C 时拒绝模型。运行中超过模型温区则撤回预测，超过会话初值温区或序列中断时需重新初始化。不确定度越限时按上节策略降级，严格模式报错。
 - 退出静置时需要至少 29 个连续合格秒块。取最近 29 块，只有首段紧接约 15 秒的未复测种子时才加入其均值。系数预先求解且和为 1。退出后不再用新角速度更新预测。预测逐秒变化，30 秒后保持最后一个估计。新静置观测仍需外部确认。学习不充分时保留原均值策略。
 - forecast_enabled 表示已配置预测器，predicting 表示处于预测时域。bias_radps 表示当前估计，motion_bias_radps 表示稳定后备值。sigma_radps 描述滤波器内部的零偏不确定度。forecast.sigma_angle_rad 和 sigma_without_seed_rad 分别为含种子和仅用最近秒块时的 30 秒各轴积分误差模型标准差，单位 rad。需用另一段数据复核覆盖率，不能当作精度保证。
 - 预测器只用于六轴分析。Attitude 禁止其与磁航向同时启用。每次对照都应保留原始 V3、默认算法、未参与训练的复测区间和所有拒绝原因，分别报告净漂移、峰值、失败窗口和真实慢转保留情况。

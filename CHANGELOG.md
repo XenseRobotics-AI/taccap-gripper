@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add opt-in host rest detection for raw V3, two-rate residual gyro bias
+  updates, temperature model composition and per-frame quality diagnostics.
+  Explicit motion vetoes learning. Magnetic fusion pauses during degradation.
+- Isolate optional fusion consumers from raw nine-axis callbacks and provide
+  an explicit six-axis diagnostic mode for V3 devices without calibration management.
+- Keep a stable fallback on covariance expiry and reacquire after continuous
+  rest evidence. Set `strict=True` on `DynamicGyroBias` for fail-fast expiry.
+  Discontinuous samples and incompatible calibration still invalidate the tracker.
+
 - Add experimental per-device gyro forecasts from verified rest blocks,
   with three-axis uncertainty and a separate time-aligned heading aid.
   Forecasts stay off by default and cannot drive magnetic fusion.
