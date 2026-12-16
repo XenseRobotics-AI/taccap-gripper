@@ -1,12 +1,13 @@
 """Exclusive, cancellable native V3 intervals. Never execute commands in the callback."""
 
+from collections import deque
 from contextlib import contextmanager
-from queue import Queue, Empty, Full
+from queue import Empty, Full, Queue
 from threading import Event
 from time import monotonic
-from collections import deque
+
 from .imu_calibration import Calibration
-from .imu_fusion import Attitude, binding, _require
+from .imu_fusion import Attitude, _require, binding
 from .imu_precision import observation
 
 

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Use Python `NineAxisStream` or C++ `NineAxisReader` on either gripper
+  for independent V3 and magnetic events. The reader checks device epochs,
+  continuity, stale pages and the sealed tail. Existing V3 APIs and packet
+  sizes are unchanged. Independent events require magnetic history (0x6A).
+- Opt in to `--export-mag` or `export_mag=True` for separate UTC magnetic
+  CSVs in µT, using the same per-wrist clock mapping as the original
+  seven-column IMU files. [Usage and limitations](docs/NATIVE_IMU.md).
+
 - Wrist exports accept either the original `world_anchor_mono_ns` or an
   explicit `world_anchor_utc_ns` on the recording's UTC timeline. Replay
   supports `--bindings` with one anchor option. Metadata records the input
@@ -38,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Restore Python 3.10 compatibility for IMU precision calculations and
+  check the SDK protocol mirror against the paired calibration firmware.
 - Reject ambiguous or out-of-window world anchors and incomplete UTC
   coverage before publishing wrist files. Bound exports check calibration
   identities, archived input hashes when available, and retained JPEGs.

@@ -220,7 +220,7 @@ class MagPump:
         self.worker.join()
 
 
-def audit_mag(path, finish, stats, *, ready_us=None, strict=False):
+def audit_mag(path, finish, stats, *, ready_us=None, strict=False, emit=None):
     """Check MCU observations. These cannot prove the ADC lost exactly zero conversions."""
     _check(
         stats["sealed"]
@@ -263,6 +263,8 @@ def audit_mag(path, finish, stats, *, ready_us=None, strict=False):
                 and all(-32768 <= a <= 32767 for a in (x, y, z)),
                 "Invalid magnetic observation",
             )
+            if emit is not None:
+                emit(us, x, y, z)
             if n:
                 max_gap = max(max_gap, us - last)
                 suspect += us - last > limit
@@ -1572,6 +1574,42 @@ def _match_original(q, original):
         )
 
 
+def _export_mag(source, target, info, clock, host, **checks):
+    """Stream independent observations through the same validated clock as A/G."""
+    first = last = max_gap = 0
+    with target.open("x", newline="") as f:
+        writer = csv.writer(f, lineterminator="\n")
+        writer.writerow(["time_ns", "mx", "my", "mz"])
+
+        def emit(us, x, y, z):
+            nonlocal first, last, max_gap
+            mono = clock(us)
+            ns = mono + host["offset_ns"]
+            _check(
+                host["first_mono_ns"] <= mono <= host["last_mono_ns"]
+                and last < ns < 2**63,
+                "Magnetic UTC outside host probes or non-increasing",
+            )
+            if last:
+                max_gap = max(max_gap, ns - last)
+            else:
+                first = ns
+            last = ns
+            writer.writerow([ns, *(f"{v * 0.15:.2f}" for v in (x, y, z))])
+
+        result = audit_mag(
+            source, info["finish"], info["magnetic"], emit=emit, **checks
+        )
+    result.update(
+        first_ns=first,
+        last_ns=last,
+        max_gap_ns=max_gap,
+        mapped_hz=(result["rows"] - 1) * 1e9 / (last - first),
+        csv_sha256=_sha(target),
+    )
+    return result
+
+
 def export_wrist(
     source,
     destination,
@@ -1580,18 +1618,26 @@ def export_wrist(
     bindings=None,
     world_anchor_mono_ns=None,
     world_anchor_utc_ns=None,
+    export_mag=False,
     verify_shared_rate=False,
 ):
     """Publish both wrists together after validation. Keep the raw directory.
     In side-bound mode require per-device measured extrinsics and a host-stamped anchor.
     Pass the event on the recording host's monotonic timeline OR its Unix UTC
     equivalent from the same epoch. Neither argument accepts device or RAW time.
+    Set export_mag=True for separate, pre-compensation magnetometer UTC CSVs.
     This never certifies the head camera/IMU or supplies invented calibration values.
     """
     source, dest = Path(source), Path(destination)
     if dest.exists():
         raise FileExistsError(dest)
     roles = ("master", "slave")
+    _check(type(export_mag) is bool, "Invalid export_mag switch")
+    if export_mag:
+        _check(
+            capture.get("require_mag_history") is True and not verify_shared_rate,
+            "Magnetic UTC export requires independent history and a verified clock",
+        )
     _check(not capture.get("user_stopped"), "Interrupted capture")
     _check(all(capture[r].get("finish") for r in roles), "Unsealed capture")
     host = _host_utc(capture["host_clock"])
@@ -1629,7 +1675,7 @@ def export_wrist(
     if verify_shared_rate:
         metadata["scope"] = "legacy_bench_diagnostic_only"
     original = None
-    if bindings is not None:
+    if bindings is not None or export_mag:
         original = _customer_evidence(source, capture)
         metadata["checked_against_bench"] = original is not None
         metadata["images_in_source"] = capture.get("images", False)
@@ -1644,7 +1690,7 @@ def export_wrist(
             clock.lo <= b["first_us"] < b["last_us"] <= clock.hi,
             f"{role}: Sample outside clock probes",
         )
-        if anchored:
+        if anchored or export_mag:
             # Both video intervals are checked against both IMUs below. Check
             # UTC coverage before reading potentially millions of raw rows.
             _check(
@@ -1715,15 +1761,41 @@ def export_wrist(
                     q["images_sha256"] = audit_images(source, role)
             q.update(raw_sha256=_sha(raw), frames_sha256=_sha(frames))
             if capture.get("require_mag_history"):
-                q["magnetic"] = audit_mag(
-                    source / f"mag_{role}.csv",
-                    info["finish"],
-                    info["magnetic"],
+                mag_source = source / f"mag_{role}.csv"
+                checks = dict(
                     strict=capture.get("strict_mag_gaps", False),
                     ready_us=info["mag_startup"]["ready_us"]
                     if capture.get("require_mag_startup")
                     else None,
                 )
+                if export_mag:
+                    target = stage / f"mag_{label}.csv"
+                    mag = q["magnetic"] = _export_mag(
+                        mag_source, target, info, clock, host, **checks
+                    )
+                    mag["time_source"] = (
+                        "fifo_slot"
+                        if info.get("guard_trace", {}).get("mag_fifo")
+                        else "mcu_observation"
+                    )
+                    item["magnetometer"] = dict(
+                        file=target.name,
+                        units="uT",
+                        scale_uT_per_count=0.15,
+                        axes="device",
+                        compensated=False,
+                        time_source=mag["time_source"],
+                        update_rate=mag["mapped_hz"],
+                        rows=mag["rows"],
+                        session=info["finish"]["session"],
+                        generation=info["finish"]["generation"],
+                        raw_file=mag_source.name,
+                        raw_sha256=mag["raw_sha256"],
+                    )
+                else:
+                    q["magnetic"] = audit_mag(
+                        mag_source, info["finish"], info["magnetic"], **checks
+                    )
             if original is not None:
                 _match_original(q, original[role])
             item["update_rate"] = q["mapped_hz"]
@@ -1779,6 +1851,7 @@ def reexport_wrist(
     bindings=None,
     world_anchor_mono_ns=None,
     world_anchor_utc_ns=None,
+    export_mag=False,
     verify_shared_rate=False,
 ):
     """Replay a sealed capture offline. Never overwrite a previous export."""
@@ -1791,5 +1864,6 @@ def reexport_wrist(
         bindings=bindings,
         world_anchor_mono_ns=world_anchor_mono_ns,
         world_anchor_utc_ns=world_anchor_utc_ns,
+        export_mag=export_mag,
         verify_shared_rate=verify_shared_rate,
     )

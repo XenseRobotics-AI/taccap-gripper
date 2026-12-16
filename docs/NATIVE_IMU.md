@@ -240,6 +240,73 @@ python scripts/imu_trace/capture.py --replay /data/soak --output /data/replayed
 
 first_error 的值 1 至 6 依次表示间隔过短或逆序、过长、边沿晚于 COUNT、边沿多、边沿少、持续无数据。现场包含前后候选边沿、COUNT 时间、DMA 消费位置和 CCR。late 与时钟模型的 drdy_late 分开解释。失败后可调用 `imu_recording.inspect_partial(path, divisor=1)` 逐行读取原始 CSV，报告时序异常及估计空缺时隙，仅用于诊断，不会生成验收数据或恢复缺失样本。
 
+## 九轴统一入口与磁场 UTC 导出
+
+一台已连接、空闲的主爪或从爪对应一个读取器。分频 1 下六轴标称 1125 Hz，磁力计标称 100 Hz。两路各自保留原生索引和 MCU 微秒时标。V3 的 `mag_uT` 仍表示兼容快照。独立磁场事件来自 `0x6A` 历史，每个索引只交付一次，即使相邻读数完全相同。没有历史能力的设备可继续使用原 V3 接口，申请九轴读取时会在开流前收到错误。
+
+### Python 回调
+
+```python
+import xense.taccap as t
+
+# g 是保持连接的 LeaderGripper 或 FollowerGripper。
+ag, fields = [], []
+with t.NineAxisStream(g, on_imu=ag.append, on_mag=fields.append,
+                      divisor=1, mag_period_ms=100) as stream:
+    stream.wait(5)
+assert len(ag) == stream.finish.published
+print(stream.start.session, ag[0].mcu_timestamp_us)
+print(fields[0].index, fields[0].time_us, fields[0].raw, fields[0].uT)
+```
+
+- 回调至少提供一个。`on_imu` 接收 `ImuSampleV3`，`on_mag` 接收 `MagSample`。两者都在同一 SDK 工作线程串行执行，分别按各自时标递增，不保证跨传感器的回调到达顺序。仅订阅磁场时仍使用六轴会话进行核对。
+- `mag_period_ms` 控制主机取页间隔（10–200 ms，默认 100 ms），单次可能连续收到多个观测。设置 `profile` 可使用已有的量程和滤波配置，`companion_hz` 控制伴随反馈。回调只做短时入队，长测应使用有界队列和独立写线程。不要在回调内等待、操作采集会话或关闭设备。
+- 每个上下文只用一次。`wait(seconds)` 或 `check()` 可提前发现异常。退出会尝试封口、读尾页并等待工作线程结束，回调异常也会传给调用者。只有成功退出才使用 `finish`。发生错误时丢弃本段的验收结果，保留原始记录用于诊断。
+
+### C++ 读取
+
+```cpp
+#include <taccap/components/nine_axis.hpp>
+#include <chrono>
+#include <thread>
+
+template<class Gripper>
+void read_for_five_seconds(Gripper& g) {
+    using namespace xense::taccap;
+    NineAxisReader reader(g);
+    auto on_imu = [](const ImuSampleV3& s) { /* copy s into a queue */ };
+    auto on_mag = [](const MagSample& m) { /* copy m into a queue */ };
+    // 在应用线程内重复 poll，结束时单独处理最后一批。
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < end) {
+        reader.poll().dispatch(on_imu, on_mag);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    reader.finish().dispatch(on_imu, on_mag);
+}
+```
+
+应用应频繁调用 `poll()`，例如每 2 ms 一次。每批含 `imu` 和 `magnetic` 两个数组。`dispatch` 在调用线程执行，回调参数的引用仅在批次存活期间有效。单线程独占读取器，设备须晚于读取器关闭。六轴待取队列上限为 4096 条，磁场历史由设备保留 256 条。溢出、时间倒退、错代、磁场停更或尾页不完整会报错。显式 `finish()` 接收尾部，`close()` 和析构仅做清理。
+
+### 导出两个独立的时间序列
+
+回调给出设备时间。需要 UTC 时，用双腕记录器保存校时探测、原始数据与封口证据。两种采集入口独占同一设备，不能并用。双腕配置启用 `"require_mag_history": true`，采集或复读时追加 `--export-mag`。已有完整记录可离线执行以下命令，输出目录须为新目录。
+
+```bash
+python scripts/imu_trace/capture.py --replay /path/to/recording --output /path/to/export --export-mag
+```
+
+Python 可调用 `imu_recording.reexport_wrist(source, destination, export_mag=True)`。台架导出与原始目录内的磁场文件同名，列定义不同，须分目录保留。
+
+| 导出文件（每爪各一份） | 表头 | 物理含义 |
+| --- | --- | --- |
+| `imu_master.csv`、`imu_slave.csv` | `time_ns,ax,ay,az,gx,gy,gz` | 原七列六轴，含重力，m/s²、rad/s |
+| `mag_master.csv`、`mag_slave.csv` | `time_ns,mx,my,mz` | 设备轴，补偿前磁场，每计数 0.15 µT |
+
+两路使用本爪同一组时钟探测和全段统一的 Unix UTC 偏移。核对时钟覆盖、严格递增、观测数、发布数和原始哈希后一起发布。磁场不插值、不向前填充。`metadata.json` 的 `imu.<标签>.magnetometer` 写入单位、时标来源、会话、代次和原始文件来源。`quality.json` 保存输出频率、最大间隔和校验值。MCU 观测时刻不具备磁转换时刻或相机曝光时刻的硬同步精度。
+
+绑定真实腕侧、外参和世界锚点后，额外文件名为 `mag_umi_left.csv`、`mag_umi_right.csv`。磁场 CSV 是 SDK 扩展，默认关闭。缺少独立历史、超出时钟覆盖、旧记录诊断模式 `--verify-shared-rate` 或原始数据与已存验收记录不一致时拒绝该导出。原始六轴与旧导出格式仍可单独使用。
+
 ## 独立磁场观测与验收
 
 严格模式下再显式设置 `"require_mag_history": true` 可同时验收磁场历史。mag_ambiguous 非零会导致磁场验收失败。封口边界按已确认的观测定义，未完成的请求记入 excluded_pending，不追加样本。默认的 time_source 为 mcu_observation。实验固件 mag_fifo=1 时为 fifo_slot，指磁场数据所在的六轴 FIFO 槽。二者均无法直接给出磁转换时刻。实验布局需要逐板验证。单独检查六轴时仍保存巡检中的磁场诊断。

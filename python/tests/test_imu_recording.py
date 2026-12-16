@@ -1115,3 +1115,122 @@ def test_raw_retry_replay_keeps_strict_limits(tmp_path):
     b[2] = 100001
     with pytest.raises(ValueError, match="RAW"):
         rec.export_wrist(tmp_path, tmp_path / "invalid", cap)
+
+
+def _with_magnetic(root):
+    cap = make_run(root)
+    cap["require_mag_history"] = True
+    for role in ("master", "slave"):
+        info = cap[role]
+        info["post"] = probes(40000)
+        info["magnetic"] = dict(
+            sealed=True,
+            fault=False,
+            session=SID,
+            generation=4,
+            divisor=1,
+            mode=8,
+            slv0_ctrl=129,
+            delay_ctrl=128,
+            observations=3,
+            published=3,
+            dor=0,
+            hofl=0,
+            bus_errors=0,
+            incomplete=0,
+            status=0,
+            age_count=20,
+            polls=24,
+            age_over_20ms=0,
+            poll_us=22000,
+            latest_us=21000,
+            max_age_us=10000,
+        )
+        with (root / f"mag_{role}.csv").open("w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(rec.MAG_HEADER)
+            for i in range(3):
+                w.writerow([SID, 4, i, 1000 + i * 10000, -32768, 32767, 7, 1])
+    return cap
+
+
+def test_mag_utc_replay_is_opt_in_and_preserves_raw(tmp_path):
+    c = _with_magnetic(tmp_path)
+    raw = tmp_path / "mag_master.csv"
+    original = raw.read_bytes()
+    rec.export_wrist(tmp_path, tmp_path / "original", c)
+    assert not list((tmp_path / "original").glob("mag_*.csv"))
+    (tmp_path / "capture.json").write_text(json.dumps(c))
+    dst = tmp_path / "export"
+    q = rec.reexport_wrist(tmp_path, dst, export_mag=True)
+    for role in ("master", "slave"):
+        assert (dst / f"imu_{role}.csv").read_bytes() == (
+            tmp_path / "original" / f"imu_{role}.csv"
+        ).read_bytes()
+        f = dst / f"mag_{role}.csv"
+        rows = list(csv.reader(f.read_text().splitlines()))
+        assert rows[0] == ["time_ns", "mx", "my", "mz"]
+        assert [int(r[0]) for r in rows[1:]] == [
+            UTC + 1000010,
+            UTC + 11000110,
+            UTC + 21000210,
+        ]
+        assert all(
+            [float(s) for s in r[1:]] == [-4915.2, 4915.05, 1.05] for r in rows[1:]
+        )
+        m = json.loads((dst / "metadata.json").read_text())["imu"][role]["magnetometer"]
+        assert m["file"] == f.name and m["units"] == "uT" and m["compensated"] is False
+        assert q[role]["magnetic"]["first_ns"] == q[role]["first_ns"]
+        assert rec._sha(f) in (dst / "SHA256SUMS").read_text()
+    assert raw.read_bytes() == original
+
+
+def test_mag_utc_sides_and_anchor(tmp_path):
+    c = _with_magnetic(tmp_path)
+    dst = tmp_path / "bound"
+    rec.export_wrist(
+        tmp_path,
+        dst,
+        c,
+        bindings=bindings(),
+        world_anchor_utc_ns=UTC + 2000000,
+        export_mag=True,
+    )
+    for side in ("left", "right"):
+        assert (dst / f"mag_umi_{side}.csv").is_file()
+    assert not (dst / "mag_master.csv").exists()
+
+
+@pytest.mark.parametrize(
+    "bad", ["absent", "stale", "clock", "host", "corrupt", "wrong_format"]
+)
+def test_mag_utc_is_atomic(tmp_path, bad):
+    c = _with_magnetic(tmp_path)
+    if bad == "absent":
+        c["require_mag_history"] = False
+    if bad == "stale":
+        c["slave"]["magnetic"]["dor"] = 1
+    if bad == "clock":
+        c["slave"]["post"] = probes(5000)
+    if bad == "host":
+        c["host_clock"][-1] = [MONO + 5000000, UTC + 5000000, 30]
+    if bad == "corrupt":
+        path = tmp_path / "mag_slave.csv"
+        path.write_text(path.read_text().replace(",11000,", ",1000,"))
+    dst = tmp_path / "bad"
+    with pytest.raises(ValueError):
+        rec.export_wrist(
+            tmp_path, dst, c, export_mag=1 if bad == "wrong_format" else True
+        )
+    assert not dst.exists()
+
+
+def test_mag_utc_bench_replay_checks_original_counts(tmp_path):
+    c = _with_magnetic(tmp_path)
+    rec.export_wrist(tmp_path, tmp_path / "derived", c)
+    path = tmp_path / "mag_slave.csv"
+    path.write_text(path.read_text().replace(",32767,", ",32766,"))
+    dst = tmp_path / "changed"
+    with pytest.raises(ValueError, match="Original magnetic checksum mismatch"):
+        rec.export_wrist(tmp_path, dst, c, export_mag=True)
+    assert not dst.exists()

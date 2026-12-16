@@ -8,6 +8,7 @@
 #include <spdlog/sinks/ostream_sink.h>
 #include <taccap/error.hpp>
 #include <taccap/leader_gripper.hpp>
+#include <taccap/components/nine_axis.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -846,4 +847,106 @@ TEST(NativeImuV3, FullScaleCodesRailsAndInvalidLengths) {
     EXPECT_THROW(tx::IMU::decode_v3(bytes.data(), 44), tx::ProtocolError);
     bytes[56] = 4;
     EXPECT_THROW(tx::IMU::decode(bytes.data(), 58), tx::ProtocolError);
+}
+
+TEST(NineAxis, IndependentPagesNoCacheDuplicatesAndSealedTail) {
+    Pty pty; FakeLeader fw(pty);
+    fw.native.enabled = fw.native.v3 = fw.native.mag_enabled = true;
+    fw.native.mag_follow_imu = true;
+    fw.set_sample_period_ms(4);
+    auto g = leader(pty);
+    tx::NineAxisReader stream(*g);
+    unsigned ag = 0, mag = 0;
+    auto on_imu = [&](const tx::ImuSampleV3& s) {
+        EXPECT_EQ(s.boot_session_id, stream.start().session);
+        EXPECT_EQ(s.gyro_raw[0], -8192);
+        ++ag;
+    };
+    auto on_mag = [&](const tx::MagSample& m) {
+        EXPECT_EQ(m.index, mag++);
+        EXPECT_EQ(m.time_us, stream.start().first_us + m.index * 10000ULL);
+        EXPECT_FLOAT_EQ(m.uT[1], -4800.0f);
+    };
+    auto wait_for = [&](unsigned count) {
+        for (int i = 0; i < 1000 && fw.imu_seq_produced() < count; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        ASSERT_GE(fw.imu_seq_produced(), count);
+    };
+    wait_for(51);
+    stream.poll().dispatch(on_imu, on_mag);
+    EXPECT_GE(mag, 51u);
+    stream.poll().dispatch(on_imu, on_mag);
+    const auto before = mag;
+    wait_for(before + 32);
+    stream.finish().dispatch(on_imu, on_mag);
+    EXPECT_GE(mag, before + 32);
+    EXPECT_EQ(mag, ag);
+    EXPECT_EQ(ag, stream.status().published);
+    EXPECT_FALSE(g->is_exchanging());
+    EXPECT_THROW(stream.poll(), tx::ProtocolError);
+}
+
+TEST(NineAxis, RejectsMissingHistoryReaderOverrunAndDirtyPages) {
+    Pty pty; FakeLeader fw(pty);
+    fw.native.enabled = fw.native.v3 = true;
+    auto g = leader(pty);
+    EXPECT_THROW(tx::NineAxisReader{*g}, tx::ProtocolError);
+    EXPECT_FALSE(g->is_exchanging());
+    fw.native.mag_enabled = true;
+    for (int fault : {0, 1, 4, 5, 7, 8, 9}) {
+        fw.native.magnetic_count = fault ? 20 : 300;
+        fw.native.corrupt_mag = fault;
+        tx::NineAxisReader stream(*g);
+        EXPECT_THROW(stream.poll(), tx::ProtocolError);
+        EXPECT_FALSE(g->is_exchanging());
+    }
+    fw.native.corrupt_mag = 0;
+    g->start_native_imu_v3();
+    EXPECT_THROW(tx::NineAxisReader{*g}, tx::ProtocolError);
+    EXPECT_GT(g->finish_native_imu().published, 0u);
+}
+
+TEST(NineAxis, FrozenMagneticClockAndBadTailFailForBothRoles) {
+    auto verify = [](auto& g, auto& fw) {
+        fw.native.mag_follow_imu = true;
+        fw.native.corrupt_mag = 10;
+        {
+            tx::NineAxisReader stream(g);
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            EXPECT_THROW(stream.finish(), tx::ProtocolError);
+        }
+        EXPECT_FALSE(g.is_exchanging());
+        fw.native.corrupt_mag = 11;
+        tx::NineAxisReader stream(g);
+        EXPECT_THROW(stream.finish(), tx::ProtocolError);
+        EXPECT_FALSE(g.is_exchanging());
+    };
+    {
+        Pty pty; FakeLeader fw(pty);
+        fw.native.enabled = fw.native.v3 = fw.native.mag_enabled = true;
+        auto g = leader(pty);
+        verify(*g, fw);
+    }
+    {
+        Pty pty; FakeFollower fw(pty);
+        fw.native.enabled = fw.native.v3 = fw.native.mag_enabled = true;
+        fw.set_imu_v2_supported(true); fw.exchange_v2 = true;
+        auto g = open_follower(pty);
+        verify(*g, fw);
+    }
+}
+
+TEST(NineAxis, FollowerAndAbandonedReaderReleaseOwnership) {
+    Pty pty; FakeFollower fw(pty);
+    fw.native.enabled = fw.native.v3 = fw.native.mag_enabled = true;
+    fw.set_imu_v2_supported(true); fw.exchange_v2 = true;
+    fw.native.mag_follow_imu = true;
+    auto g = open_follower(pty);
+    { tx::NineAxisReader abandoned(*g); }
+    EXPECT_FALSE(g->is_exchanging());
+    tx::NineAxisReader stream(*g);
+    auto rows = stream.finish();
+    EXPECT_EQ(rows.magnetic.size(), rows.imu.size());
+    EXPECT_GT(rows.imu.size(), 0u);
+    EXPECT_EQ(rows.imu.size(), stream.status().published);
 }

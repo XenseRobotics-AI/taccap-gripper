@@ -1,15 +1,15 @@
 import math
+from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace as Row
-from dataclasses import replace
 
 import numpy as np
 import pytest
 import xense.taccap as t
+from test_imu_fusion import mag, sample, trace
+from xense.taccap import imu_live
 from xense.taccap.imu_calibration import Model, Record, State
 from xense.taccap.imu_precision import G, correct, fit_precision, observation
-from xense.taccap import imu_live
-from test_imu_fusion import trace, sample, mag
 
 
 def indexed(matrix, bias, magnitude):

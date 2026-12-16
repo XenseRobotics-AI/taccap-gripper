@@ -4,8 +4,8 @@ Imported via ``import xense.taccap``. ``xense`` is a PEP 420 namespace
 package (no ``__init__.py``), so this subpackage can coexist with any other
 ``xense.*`` packages installed alongside it.
 
-Everything is re-exported from the compiled extension; this module adds no
-behaviour of its own. ``__all__`` at the bottom is the authoritative list.
+The compiled extension provides device access. NineAxisStream coordinates
+independent callbacks in Python. ``__all__`` at the bottom is the authoritative list.
 
 The surface, roughly bottom-up:
 
@@ -31,6 +31,7 @@ primitives at once: they write to the same bus and the last frame wins.
 """
 
 from . import _taccap_native
+from .nine_axis import NineAxisStream
 
 # ---- Versioning -------------------------------------------------------------
 # Derived, never written here. The one hand-written copy is [project].version in
@@ -295,6 +296,7 @@ __all__ = [
     # Components
     "ImuSample",
     "ImuSampleV3",
+    "NineAxisStream",
     "ImuProfile",
     "MagSample",
     "MagBatch",

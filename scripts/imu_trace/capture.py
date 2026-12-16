@@ -723,6 +723,7 @@ def audit(
     bindings=None,
     world_anchor_mono_ns=None,
     world_anchor_utc_ns=None,
+    export_mag=False,
 ):
     """Apply the same bench checks on capture and offline replay."""
     replay = destination is not None
@@ -776,6 +777,7 @@ def audit(
         bindings=bindings,
         world_anchor_mono_ns=world_anchor_mono_ns,
         world_anchor_utc_ns=world_anchor_utc_ns,
+        export_mag=export_mag,
     )
     for r, q in quality.items():
         if "magnetic" in q:
@@ -833,7 +835,14 @@ def main():
         type=int,
         help="Event ns already on the recording UTC timeline",
     )
+    parser.add_argument(
+        "--export-mag",
+        action="store_true",
+        help="Export independent raw-field observations as UTC CSV (requires require_mag_history)",
+    )
     args = parser.parse_args()
+    if args.export_mag and args.verify_shared_rate:
+        parser.error("--export-mag requires normal clock verification")
     has_anchor = (
         args.world_anchor_mono_ns is not None or args.world_anchor_utc_ns is not None
     )
@@ -872,12 +881,15 @@ def main():
             world_anchor_mono_ns=args.world_anchor_mono_ns,
             world_anchor_utc_ns=args.world_anchor_utc_ns,
             destination=args.output,
+            export_mag=args.export_mag,
             verify_shared_rate=args.verify_shared_rate,
         )
         return
     if args.config is None:
         parser.error("provide a device config or --replay")
     config = json.loads(args.config.read_text())
+    if args.export_mag and config.get("require_mag_history") is not True:
+        parser.error("--export-mag requires require_mag_history=true")
     if args.output is None:
         profile_config(config, 1 if args.divisor is None else args.divisor)
         with ExitStack() as stack:
@@ -892,7 +904,7 @@ def main():
         args.images,
         args.stationary,
     )
-    audit(args.output, cap)
+    audit(args.output, cap, export_mag=args.export_mag)
     print(
         "Complete wrist recording. Physical accuracy and calibration require separate tests."
     )

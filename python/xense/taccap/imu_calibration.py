@@ -8,11 +8,11 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import secrets
 import struct
 import tempfile
 from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 
 _KEY = struct.Struct("<4B12sQQI")
 _TRIM = struct.Struct("<6hB")

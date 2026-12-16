@@ -53,6 +53,7 @@ DEFAULT_FIRMWARE = REPO / "third_party" / "firmware" / "tc-gu-01"
 # Title-case conversion does not already produce the right name. Keep this as
 # short as possible: every entry is a place the two sides disagree on wording.
 NAME_ALIASES = {
+    "ImuTransaction": "ImuCalibration",
     "LenMismatch": "LengthMismatch",
 }
 

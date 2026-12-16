@@ -41,6 +41,9 @@ struct FakeNativeImu {
 
     std::atomic<bool> mag_enabled{false};
     std::atomic<int> corrupt_mag{0};
+    std::atomic<uint32_t> magnetic_count{300};
+    // The PTY produces one A/G row per 10 ms of simulated device time.
+    std::atomic<bool> mag_follow_imu{false};
 
     void magnetic(Pty& pty, const tb::Frame& f) {
         if (!mag_enabled) { pty.send_nack(f.seq, tp::ErrorCode::InvalidCmd); return; }
@@ -51,24 +54,40 @@ struct FakeNativeImu {
             pty.send_response(f.seq, f.cmd, {1,80,16,24});
             return;
         }
-        if (!q.session || s.session != q.session || s.generation != q.generation || q.cursor > 300) {
+        const bool aligned = mag_follow_imu.load();
+        const uint32_t count = aligned ? uint32_t(s.published) : magnetic_count.load();
+        const uint64_t origin = aligned ? s.first_us : 10000;
+        const auto stamp = [origin](uint32_t index) { return origin + index * 10000ULL; };
+        if (!q.session || s.session != q.session || s.generation != q.generation || q.cursor > count) {
             pty.send_nack(f.seq, tp::ErrorCode::InvalidParam);
             return;
         }
         tp::MagHeader h{};
         h.version = 1; h.flags = s.flags; h.divisor = s.divisor;
         h.generation = s.generation; h.session = s.session;
-        h.published = h.observations = 300; h.latest_us = 3000000; h.poll_us = 3000100;
-        h.first = q.cursor < 44 ? 44 : q.cursor;
-        h.count = std::min(24u, 300 - h.first);
+        h.published = h.observations = count;
+        h.latest_us = count ? stamp(count - 1) : 0;
+        h.poll_us = h.latest_us + 100;
+        h.first = std::max(q.cursor, count > tp::MAG_CAPACITY ? count - tp::MAG_CAPACITY : 0u);
+        h.count = std::min(24u, count - h.first);
         h.mode = 8; h.delay_ctrl = 0x80; h.slv0_ctrl = 0x81; h.polls = 3400; h.age_count = 3300; h.max_age_us = 9876;
+        if (corrupt_mag == 7) ++h.dor;
+        if (corrupt_mag == 9) h.max_age_us = 40000;
+        if (corrupt_mag == 10) {
+            // Stopped producer. Header freshness is still just 100 us.
+            h.published = h.observations = 1;
+            h.latest_us = origin; h.poll_us = origin + 100;
+            h.count = q.cursor ? 0 : 1;
+        }
+        if (corrupt_mag == 11) ++h.observations;
+        if (corrupt_mag == 8) h.mode = 4;
         if (corrupt_mag == 1) ++h.session;
         if (corrupt_mag == 2) ++h.first;
         if (corrupt_mag == 3) h.poll_us = h.latest_us - 1;
         std::vector<uint8_t> bytes(sizeof(h) + h.count * sizeof(tp::MagRecord));
         std::memcpy(bytes.data(), &h, sizeof(h));
         for (unsigned i=0; i<h.count; ++i) {
-            tp::MagRecord r{(h.first+i+1)*10000ULL, {32000,-32000,7}, 1, 0};
+            tp::MagRecord r{stamp(h.first + i), {32000,-32000,7}, 1, 0};
             if (corrupt_mag == 4) r.status = 2;
             if (corrupt_mag == 5 && i) r.time_us -= 10000;
             std::memcpy(bytes.data()+sizeof(h)+i*sizeof(r), &r, sizeof(r));

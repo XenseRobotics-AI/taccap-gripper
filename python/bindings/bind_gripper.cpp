@@ -6,6 +6,8 @@
 // bindings_common.hpp for why the call order in bind_components() matters.
 
 #include "bindings_common.hpp"
+#include <taccap/components/nine_axis.hpp>
+#include <type_traits>
 
 namespace xense::taccap::python {
 
@@ -961,6 +963,25 @@ void bind_gripper(py::module_& m) {
         }, "close() -- stop the stream, tear the link down and release the port,\n"
            "including on an exception.\n\n"
            "It does not disable the motor -- a controller's stop() does that.");
+
+    // Reader never invokes Python on the transport worker. The public context
+    // manager owns its single dispatch thread and joins before releasing g.
+    py::class_<NineAxisBatch>(m, "_NineAxisBatch")
+        .def_readonly("imu", &NineAxisBatch::imu)
+        .def_readonly("magnetic", &NineAxisBatch::magnetic);
+    auto reader = py::class_<NineAxisReader>(m, "_NineAxisReader");
+    auto bind_reader = [&](auto* type) {
+        using G = std::remove_pointer_t<decltype(type)>;
+        reader.def(py::init<G&, unsigned, std::optional<ImuProfile>, unsigned, unsigned>(),
+                   py::keep_alive<1, 2>(), py::call_guard<py::gil_scoped_release>());
+    };
+    bind_reader(static_cast<LeaderGripper*>(nullptr));
+    bind_reader(static_cast<FollowerGripper*>(nullptr));
+    reader.def_property_readonly("start", &NineAxisReader::start)
+        .def_property_readonly("status", &NineAxisReader::status)
+        .def("poll", &NineAxisReader::poll, py::call_guard<py::gil_scoped_release>())
+        .def("finish", &NineAxisReader::finish, py::call_guard<py::gil_scoped_release>())
+        .def("close", &NineAxisReader::close, py::call_guard<py::gil_scoped_release>());
 }
 
 }  // namespace xense::taccap::python

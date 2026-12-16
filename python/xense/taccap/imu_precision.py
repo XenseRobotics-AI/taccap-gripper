@@ -5,9 +5,11 @@ any residual correction. Fit once for the current UID, trim and profile.
 """
 
 from dataclasses import replace
+
 import numpy as np
-from .imu_calibration import Model, IDENTITY
-from .imu_fusion import _sample, _interval, _temp, _require
+
+from .imu_calibration import IDENTITY, Model
+from .imu_fusion import _interval, _require, _sample, _temp
 
 G = 9.80665
 
@@ -19,7 +21,9 @@ def observation(samples, trace, kind):
         kind in ("face", "turn", "thermal") and len(rows) >= 50,
         "insufficient samples or unknown operation",
     )
-    readings = np.array([np.r_[*_sample(r, trace), _temp(r)] for r in rows])
+    readings = np.array(
+        [np.concatenate((*_sample(r, trace), [_temp(r)])) for r in rows]
+    )
     dt = np.array(
         [_interval((p.mcu_timestamp_us, p.seq), r) for p, r in zip(rows, rows[1:])]
     )
