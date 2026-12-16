@@ -50,18 +50,7 @@ def _stream(g, state, profile, d):
                 and trace.accel_div == trace.gyro_div == d - 1,
                 "session or configuration changed",
             )
-            a = state.saved
-            trims = tuple((x * 2) & 65535 for x in a.accel_words) + tuple(
-                x & 65535 for x in a.gyro_words
-            )
-            _require(
-                tuple(
-                    int(x) & (65534 if i < 3 else 65535)
-                    for i, x in enumerate(trace.offset_words)
-                )
-                == trims,
-                "hardware trim changed",
-            )
+            state.check_trace(trace)
             yield trace, take
         finally:
             g.finish_native_imu()

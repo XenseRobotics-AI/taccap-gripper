@@ -18,15 +18,20 @@ api.static(ticket)
 candidate = api.verify(ticket)
 # On rejection or cancellation call api.abort(ticket) before committing.
 if operator_confirmed:
-    api.commit(ticket, confirmed=True)
-    after = api.read()
-    assert api.query_commit(ticket, after) == "committed"
-    assert after.saved == candidate.active == after.active
+    # Static AG calibration produces a valid, measured chip trim.
+    expected = candidate.active
+    after = api.commit_verified(ticket, candidate, expected, confirmed=True)
 else:
     api.abort(ticket)
 ```
 
-After a lost response, read status and call query_commit. A matching last transaction, UID, role and revision is evidence of commitment. Compare the saved record before accepting it. Pending candidates expire after 60 seconds. Unknown means stop and reconcile, including after reconnection. Do not repeat a write on timeout. After a cold power cycle read the device again, compare the saved record and live chip trim, then run independent holdout tests.
+Keep the ticket, verified candidate and intended full saved record **before** sending the commit. A candidate expires after 60 seconds. The checked API reads the candidate again, sends one commit, then independently reads and compares the resulting revision, transaction, storage flags, factory defaults, stored record and active values. Float comparisons use the device wire representation. A failure after sending can mean the write succeeded. Never retry a write on timeout.
+
+- After losing the commit response, use `api.verify_persistence(ticket, candidate, expected)` while still in the same boot. This performs one read. Pending, blocked, unknown or inconsistent states require manual reconciliation.
+- After restarting the device and reconnecting, use `api.verify_persistence(ticket, candidate, expected, require_restart=True)`. This requires a changed boot session on the same UID and role. A session change alone cannot distinguish a software reset from loss of power.
+- The original `query_commit` checks a transaction receipt only. The new methods leave the original low-level APIs and packet layout unchanged.
+
+For a full restore, pass the imported record as `expected`. For partial updates, retain all unselected groups. Changing chip trim without selecting the model group clears residuals and preserves the boot profile if present. With chip defaults the empty saved trim has six zero words and valid=0, while active contains the original register words and valid=1. Supply the intended saved representation. The field and model in the active snapshot mirror firmware state. Verify their effect separately with independent measurements.
 
 Use prepare(state, ALL) and stage(ticket, import_calibration(state, path)) for a full restore. File checksums detect damage and are not authentication. Only import a trusted file for the same assembled unit. The backup covers the current IMU record. The one-time factory baseline stays on the device. Provisioning with provision_factory(ticket, confirmed_uid=state.uid) is a manufacturing operation after independent acceptance. UID confirmation prevents mistakes but provides no access control. Never commission an unknown unit from a field tool. restore_factory stages that baseline. reset stages original chip trims, identity field and/or clears the profile according to selected groups. Both require verify and commit.
 
@@ -56,3 +61,13 @@ The development firmware migrates legacy storage on its first save. V1 firmware 
 - If a device rejects calibration management or corrected readback, keep the
   host-only path. An older device's save reply cannot replace verification of
   the persisted values. Do not infer capability from the marketing version.
+
+## Offline integration check
+
+Build the RAM-only simulator in the matching firmware checkout with
+`bash tools/slave_imu_test/build_rpc.sh "$host_dir"`, using an existing empty
+directory and an absolute path. In the SDK environment run
+`python scripts/check_imu_persistence.py "$host_dir"`. The script sends
+production transaction payloads to two local processes. It simulates expiry,
+a lost response, failed verification, flash corruption, restoring a backup
+and a manufacturing baseline. It opens no device ports.

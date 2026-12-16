@@ -79,7 +79,12 @@ class ImuAttitude {
     double field_, heading_ = 0, dip_ = 0;
     unsigned streak_ = 0;
     bool locked_ = false;
-    Vec trusted_field_{};
+    struct Field {
+        uint64_t time;
+        double heading, dip, strength;
+    };
+    std::deque<Field> field_history_;
+    double initial_strength_ = 0;
     Quat q_{1, 0, 0, 0};
     static double norm(Vec v) { return std::hypot(v[0], v[1], v[2]); }
     static Quat unit(Quat q) {
@@ -137,21 +142,30 @@ class ImuAttitude {
         if (!locked_ && !streak_) {
             heading_ = h;
             dip_ = d;
+            initial_strength_ = n;
         }
         constexpr double degree = 3.14159265358979323846 / 180;
         double err = std::remainder(heading_ - h, 360 * degree);
         if (std::abs(err) > (locked_ ? 20 : 3) * degree || std::abs(d - dip_) > .1)
             return reject();
-        // Use the gyro-propagated local frame at the measurement time. A rejected
-        // field cannot move the reference, including while requalifying.
-        if (locked_ && (std::abs(std::remainder(h - trusted_field_[0], 360 * degree)) > 5 * degree ||
-                        std::abs(d - trusted_field_[1]) > .06 ||
-                        std::abs(n - trusted_field_[2]) > .08 * field_))
+        // Freeze the trailing window until the original field requalifies.
+        // Sub-threshold increments can otherwise walk the reference away.
+        if (!locked_ && (std::abs(d - dip_) > .06 || std::abs(n - initial_strength_) > .08 * field_))
             return reject();
+        for (const auto ref : field_history_) {
+            if (std::abs(std::remainder(h - ref.heading, 360 * degree)) > 5 * degree ||
+                std::abs(d - ref.dip) > .06 || std::abs(n - ref.strength) > .08 * field_) {
+                // Later accepted points may already contain the ramp.
+                field_history_.assign(1, ref);
+                return reject();
+            }
+        }
         if (++streak_ < 5)
             return false;
         locked_ = true;
-        trusted_field_ = {h, d, n};
+        field_history_.push_back({mag_time_, h, d, n});
+        while (field_history_.size() > 32 || mag_time_ - field_history_.front().time > 100000)
+            field_history_.pop_front();
         q_ = unit(mul(step({0, 0, std::clamp(err * .8, -2 * degree, 2 * degree)}, elapsed * 1e-6), q_));
         return true;
     }

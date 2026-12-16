@@ -184,6 +184,26 @@ class State:
     def identity(self):
         return self.uid, self.role, self.session
 
+    def check_trace(self, trace):
+        """Compare V3 register words with the active device trim, including signed offsets."""
+        if (
+            self.session != trace.session
+            or self.role != trace.role
+            or not self.active.valid
+        ):
+            raise ValueError("trace identity or trim mismatch")
+        offsets = tuple((x * 2) & 65535 for x in self.active.accel_words) + tuple(
+            x & 65535 for x in self.active.gyro_words
+        )
+        if (
+            tuple(
+                int(x) & (65534 if i < 3 else 65535)
+                for i, x in enumerate(trace.offset_words)
+            )
+            != offsets
+        ):
+            raise ValueError("hardware trim changed")
+
     @classmethod
     def decode(cls, raw):
         if len(raw) != 455:
@@ -275,6 +295,68 @@ class Ticket:
     base: State
     groups: int
     transaction: int
+
+
+def _persistence_target(t, verified, expected):
+    """Match a full intended Flash record to a verified on-chip candidate."""
+    b = t.base
+    if (
+        b.candidate
+        or b.flags & 2
+        or b.revision == 0xFFFFFFFF
+        or not t.transaction
+        or t.transaction == b.last_commit
+        or t.groups not in range(1, 8)
+        or verified.identity != b.identity
+        or verified.candidate != t.transaction
+        or verified.groups != t.groups
+        or verified.phase != 2
+        or verified.revision != b.revision
+        or verified.last_commit != b.last_commit
+        or verified.saved != b.saved
+        or verified.chip_factory != b.chip_factory
+        or verified.flags != (b.flags | 4)
+        or len(b.chip_factory) != 7
+        or b.chip_factory[-1] != 1
+    ):
+        raise ValueError("invalid verified calibration candidate")
+    # Compare float32 wire values, including every group that must stay unchanged.
+    target = Record.decode(expected.encode(ALL))
+    old = b.saved
+    if not t.groups & AG and (target.gyro_words, target.accel_words, target.valid) != (
+        old.gyro_words,
+        old.accel_words,
+        old.valid,
+    ):
+        raise ValueError("unselected chip trim changed")
+    if not t.groups & MAG and (target.hard_iron_ut, target.soft_iron_row_major) != (
+        old.hard_iron_ut,
+        old.soft_iron_row_major,
+    ):
+        raise ValueError("unselected magnetic correction changed")
+    if not t.groups & MODEL:
+        model = old.model
+        if t.groups & AG:
+            # Firmware drops residuals when trims change, preserving only boot settings.
+            model = Model.profile(*model.settings()) if model.flags & 1 else Model()
+        if target.model != model:
+            raise ValueError("unexpected residual or boot profile change")
+    if target.model.flags & 6 and not target.valid:
+        raise ValueError("residuals require calibrated trims")
+    # An empty saved trim selects the chip defaults. Live registers still have valid=1.
+    live = (
+        target
+        if target.valid
+        else replace(
+            target,
+            gyro_words=b.chip_factory[:3],
+            accel_words=b.chip_factory[3:6],
+            valid=1,
+        )
+    )
+    if verified.active != live:
+        raise ValueError("verified candidate differs from requested record")
+    return target
 
 
 class Calibration:
@@ -370,6 +452,43 @@ class Calibration:
             raise ValueError("explicit confirmation required")
         return self._action(t, 4)
 
+    def commit_verified(self, t, verified, expected, *, confirmed=False):
+        """Commit once after a fresh candidate check, then independently read back.
+
+        expected is the full intended saved Record, including unchanged groups.
+        On any error after sending, reconcile with verify_persistence. Never retry.
+        """
+        if confirmed is not True:
+            raise ValueError("explicit confirmation required")
+        target = _persistence_target(t, verified, expected)
+        if self.read() != verified:
+            raise ValueError("verified candidate changed or expired")
+        self.commit(t, confirmed=True)
+        return self._check_persistence(t, verified, target, self.read(), False)
+
+    def verify_persistence(self, t, verified, expected, *, require_restart=False):
+        """One read only. Set require_restart=True after reconnecting to a new boot."""
+        target = _persistence_target(t, verified, expected)
+        return self._check_persistence(
+            t, verified, target, self.read(), require_restart
+        )
+
+    def _check_persistence(self, t, verified, target, current, require_restart):
+        if (current.session != t.base.session) != require_restart:
+            raise ValueError("unexpected calibration boot session")
+        if (
+            self.query_commit(t, current) != "committed"
+            or current.candidate
+            or current.phase
+            or current.groups
+            or current.flags != (verified.flags | 1)
+            or current.chip_factory != verified.chip_factory
+            or current.saved != target
+            or current.active != verified.active
+        ):
+            raise ValueError("calibration persistence not confirmed")
+        return current
+
     def abort(self, t):
         return self._action(t, 5)
 
@@ -378,6 +497,7 @@ class Calibration:
         return self._action(t, 6)
 
     def query_commit(self, t, state=None):
+        """Check the transaction receipt only. Use verify_persistence for record checks."""
         s = state or self.read()
         if (s.role, s.uid) != (t.base.role, t.base.uid):
             raise ValueError("different device")

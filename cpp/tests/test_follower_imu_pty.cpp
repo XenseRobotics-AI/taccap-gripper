@@ -159,3 +159,45 @@ TEST(ImuAttitude, RejectsPersistentEqualStrengthStepUntilOriginalFieldReturns) {
         EXPECT_NEAR(p.wxyz[3], 0, 1e-8) << i;
     }
 }
+
+TEST(ImuAttitude, RejectsCumulativeFieldRampAndRequiresStableRecovery) {
+    tx::ImuAttitude pose(7, 42, 50);
+    tx::ImuSampleV3 s{};
+    s.boot_session_id = 7;
+    s.valid_flag = 3;
+    s.timestamp_valid = s.timestamp_is_64bit = true;
+    s.accel_mps2[2] = 9.80665f;
+    tx::ImuReadback m{};
+    m.session = 7;
+    m.generation = 42;
+    for (int i = 0; i < 216; ++i) {
+        s.mcu_timestamp_us = m.mag_us = m.sample_us = 10000 * (i + 1);
+        s.seq = i;
+        double angle = i < 210 ? std::clamp((i - 10) * 1.25, 0., 10.) : 0.;
+        double h = angle * 3.141592653589793 / 180;
+        m.mag_uT = {float(40 * std::cos(h)), float(-40 * std::sin(h)), 30};
+        auto p = pose.feed(s, &m);
+        if (i >= 16)
+            EXPECT_EQ(p.magnetic, i >= 214) << i;
+        EXPECT_LT(std::abs(p.wxyz[3]), 0.001) << i;
+    }
+}
+
+TEST(ImuAttitude, RequiresStableStrengthBeforeFirstLock) {
+    tx::ImuAttitude pose(7, 42, 50);
+    tx::ImuSampleV3 s{};
+    s.boot_session_id = 7;
+    s.valid_flag = 3;
+    s.timestamp_valid = s.timestamp_is_64bit = true;
+    s.accel_mps2[2] = 9.80665f;
+    tx::ImuReadback m{};
+    m.session = 7;
+    m.generation = 42;
+    for (int i = 0; i < 26; ++i) {
+        s.mcu_timestamp_us = m.mag_us = m.sample_us = 10000 * (i + 1);
+        s.seq = i;
+        float scale = (i < 20 && i % 2) ? 1.1f : 1.f;
+        m.mag_uT = {40 * scale, 0, 30 * scale};
+        EXPECT_EQ(pose.feed(s, &m).magnetic, i >= 24) << i;
+    }
+}

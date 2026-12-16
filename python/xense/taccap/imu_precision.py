@@ -195,7 +195,21 @@ def fit_precision(
         slope=tuple(slope),
         matrix=tuple(matrices.flat),
     )
-    return Model.decode(model.encode()), report
+    model = Model.decode(model.encode())
+    if strict_holdout and thermal is not None:
+        # Thermal fitting replaces the face fit's bias. Recheck the final wire
+        # coefficients at the midpoint temperature used for the indexed faces.
+        for observations in faces:
+            x = _array(observations, 5, 6)
+            axes = x[:, 0].astype(int)
+            expected = np.eye(3)[abs(axes) - 1] * (np.sign(axes) * x[:, 1])[:, None]
+            corrected = (x[:, 2:] - model.bias[:3]) @ np.reshape(
+                model.matrix[:9], (3, 3)
+            ).T
+            peak = float(np.linalg.norm(corrected - expected, axis=1).max())
+            _require(peak <= 0.03 * G, "final thermal model inconsistent with faces")
+        report["accel_mps2"] = peak
+    return model, report
 
 
 def correct(model, a, w, temperature):

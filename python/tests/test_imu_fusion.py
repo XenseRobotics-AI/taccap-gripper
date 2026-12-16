@@ -391,3 +391,78 @@ def test_bias_holdout_quantifies_residual_without_retraining():
     rows[-1].temperature_c = 32
     with pytest.raises(ValueError):
         bias.validate("main", trace(), rows, confirmed_stationary=True)
+
+
+def test_qualified_bias_continues_only_after_holdout_with_no_refit():
+    estimate = stationary_fit()
+    rows = [sample(i, gyro=(0.11, -0.22, 0.3605)) for i in range(1501, 4502)]
+    checked, report = estimate.qualify(
+        "main",
+        trace(),
+        rows,
+        confirmed_stationary=True,
+        max_net_deg=0.03,
+        max_peak_deg=0.05,
+    )
+    assert checked.bias_radps == estimate.bias_radps
+    assert checked.last_us == estimate.last_us and checked.count == 1501
+    assert math.degrees(report["vertical_net_rad"]) == pytest.approx(0.015)
+    for wrong in (rows[0], rows[-1], sample(4503)):
+        with pytest.raises(ValueError):
+            Attitude("main", trace(), stationary_bias=checked).feed(wrong)
+    pose = Attitude("main", trace(), stationary_bias=checked)
+    pose.feed(sample(4502, gyro=(0.11, -0.22, 0.56)))
+    np.testing.assert_allclose(np.rad2deg(pose.corrected_gyro), (0, 0, 0.2), atol=1e-9)
+
+
+@pytest.mark.parametrize("issue", ["net", "peak", "duration", "invalid", "motion"])
+def test_qualify_requires_independent_net_and_peak(issue):
+    estimate = stationary_fit()
+
+    def drift(i):
+        if issue == "net":
+            return -0.002
+        if issue == "peak":
+            return 0.005 if i < 3001 else -0.005
+        if issue == "motion" and i == 2000:
+            return 2
+        return 0
+
+    rows = [
+        sample(i, gyro=(0.11, -0.22, 0.36 + drift(i)))
+        for i in range(1501, 4502 + (5 if issue == "duration" else 0))
+    ]
+    with pytest.raises(ValueError):
+        estimate.qualify(
+            "main",
+            trace(),
+            rows,
+            confirmed_stationary=True,
+            max_net_deg=0.03,
+            max_peak_deg=float("nan") if issue == "invalid" else 0.05,
+        )
+
+
+@pytest.mark.parametrize("change", ["angle", "strength", "dip"])
+def test_cumulative_disturbance_cannot_walk_the_field_reference(change):
+    pose = Attitude("main", trace(), field_ut=50)
+    for i in range(216):
+        ratio = np.clip((i - 10) / 8, 0, 1) if i < 210 else 0
+        dip = 0.6 + (0.09 * ratio if change == "dip" else 0)
+        strength = 50 + (6 * ratio if change == "strength" else 0)
+        m = (
+            mag(i, angle=10 * ratio)
+            if change == "angle"
+            else mag(i, mag_uT=[strength * math.sqrt(1 - dip**2), 0, strength * dip])
+        )
+        pose.feed(sample(i), m)
+        if i >= 18:
+            assert (pose.mode == "9axis") == (i >= 214)
+        assert abs(yaw(pose.rotation)) < 0.1
+
+
+def test_changing_field_strength_during_initial_lock_is_not_stable():
+    pose = Attitude("main", trace(), field_ut=50)
+    for i in range(20):
+        pose.feed(sample(i), mag(i, mag_uT=[44, 0, 33]) if i % 2 else mag(i))
+        assert pose.mode == "6axis"

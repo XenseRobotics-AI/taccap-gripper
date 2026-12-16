@@ -4,10 +4,11 @@ All rows in both intervals are checked. No trimming, device writes, or inference
 of the absolute field strength or sensor-to-IMU mounting rotation.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
+from .imu_calibration import ALL, Record
 from .imu_fusion import _require, _vec, binding
 
 
@@ -19,9 +20,16 @@ def _raw(counts):
     return a * 0.15
 
 
-def _measurements(rows, minimum):
+def _measurements(rows, minimum, trace):
     _require(len(rows) >= minimum, "insufficient independent magnetic observations")
     for i, row in enumerate(rows):
+        # Native MagSample inherits the interval from its stream. Archive rows
+        # may also carry explicit session/generation, which must agree.
+        _require(
+            getattr(row, "session", trace.session) == trace.session
+            and getattr(row, "generation", trace.generation) == trace.generation,
+            "wrong magnetic interval",
+        )
         _require(
             row.status == 1 and row.time_us > 0 and row.index >= 0,
             "bad magnetic status",
@@ -87,6 +95,8 @@ class MagneticCalibration:
     soft_iron_row_major: tuple
     validation_rms_ut: float
     validation_peak_ut: float
+    session: int = 0
+    generation: int = 0
 
     @classmethod
     def fit(cls, device_id, trace, training, validation, *, field_ut, confirmed_clean):
@@ -96,8 +106,8 @@ class MagneticCalibration:
         )
         key = binding(device_id, trace)
         training, validation = list(training), list(validation)
-        x = _measurements(training, 240)
-        hold = _measurements(validation, 120)
+        x = _measurements(training, 240, trace)
+        hold = _measurements(validation, 120, trace)
         _require(
             training[-1].time_us < validation[0].time_us
             and training[-1].index < validation[0].index,
@@ -118,7 +128,47 @@ class MagneticCalibration:
             tuple(map(float, soft.flat)),
             rms,
             peak,
+            trace.session,
+            trace.generation,
         )
+
+    def device_record(self, state, trace):
+        """Prepare only. The caller retains the source trace and controls all I/O."""
+        _require(
+            self.identity == binding(state.uid, trace)
+            and self.session == trace.session
+            and self.generation == trace.generation
+            and not state.candidate
+            and state.flags & 3 == 1
+            and state.saved == state.active,
+            "stale magnetic fit or inconsistent device state",
+        )
+        state.check_trace(trace)
+        _require(
+            20 <= self.field_ut <= 75
+            and 0
+            <= self.validation_rms_ut
+            <= self.validation_peak_ut
+            <= 0.1 * self.field_ut
+            and self.validation_rms_ut <= 0.03 * self.field_ut,
+            "invalid magnetic holdout",
+        )
+        target = replace(
+            state.saved,
+            hard_iron_ut=self.hard_iron_ut,
+            soft_iron_row_major=self.soft_iron_row_major,
+        )
+        target = Record.decode(target.encode(ALL))
+        soft = np.reshape(target.soft_iron_row_major, (3, 3))
+        gains = np.linalg.eigvalsh(soft)
+        _require(
+            np.allclose(soft, soft.T, atol=1e-6, rtol=0)
+            and gains[0] >= 0.5
+            and gains[-1] <= 2
+            and gains[-1] <= 3 * gains[0],
+            "unsafe device magnetic gain",
+        )
+        return target
 
     def correct_counts(self, counts):
         """Return device-axis microtesla from counts before iron correction."""

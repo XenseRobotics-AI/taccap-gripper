@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Check calibration candidates and read back saved and active records with
+  `Calibration.commit_verified`. Reconcile lost responses and check persistence
+  across restarts with the read-only `verify_persistence` method.
+- Gate a session bias on a separate 30-second drift check with `qualify`.
+  Check strict thermal models against all indexed faces and bind a magnetic
+  fit to its device and acquisition before preparing a saved record.
+- Python and C++ compare magnetic changes across a 100 ms window and require
+  stable observations before the first heading lock.
+
 - Estimate a fixed, session-bound gyro bias and check a separate stationary
   interval with `SessionGyroBias`. Python attitude output now includes a
   quaternion, Euler angles and gravity-removed acceleration. Raw V3 is unchanged.

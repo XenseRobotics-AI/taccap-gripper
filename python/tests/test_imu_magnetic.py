@@ -107,3 +107,48 @@ def test_refuse_incomplete_contaminated_or_unverified_data(issue):
             s.raw = p.raw
     with pytest.raises(ValueError):
         fit(training=t, validation=v, confirmed_clean=issue != "unconfirmed")
+
+
+def test_device_record_requires_current_uid_trim_session_and_holdout():
+    from dataclasses import replace
+
+    from xense.taccap.imu_calibration import IDENTITY, Record, State
+
+    record = Record((4, -5, 6), (0, 1, -2), 1, (0, 0, 0), IDENTITY)
+    before = State("11" * 12, 1, 123, 1, 0, 0, 0, 3, 5, record, record, ())
+    t = trace(offset_words=[1, 2, 65533, 4, 65531, 6])
+    model = fit(device_id=before.uid, trace=t)
+    target = model.device_record(before, t)
+    assert target.gyro_words == record.gyro_words and target.model == record.model
+    np.testing.assert_allclose(target.hard_iron_ut, HARD, atol=0.025)
+    for state in (
+        replace(before, uid="22" * 12),
+        replace(before, role=2),
+        replace(before, session=77),
+        replace(before, candidate=42),
+        replace(before, flags=7),
+        replace(before, saved=target),
+        replace(before, saved=target, active=replace(target, valid=0)),
+    ):
+        with pytest.raises(ValueError):
+            model.device_record(state, t)
+    wrong = replace(record, accel_words=(0, 1, 2))
+    with pytest.raises(ValueError):
+        model.device_record(replace(before, saved=wrong, active=wrong), t)
+    with pytest.raises(ValueError):
+        model.device_record(before, trace(offset_words=t.offset_words, generation=5))
+    for changes in (
+        dict(validation_peak_ut=10),
+        dict(validation_rms_ut=float("nan")),
+        dict(soft_iron_row_major=tuple(np.diag([0.1, 1, 1]).flat)),
+    ):
+        with pytest.raises(ValueError):
+            replace(model, **changes).device_record(before, t)
+
+
+@pytest.mark.parametrize("field", ["session", "generation"])
+def test_reject_cross_interval_magnetic_csv_rows(field):
+    rows = observations(400)
+    setattr(rows[66], field, 9999)
+    with pytest.raises(ValueError, match="magnetic interval"):
+        fit(training=rows)

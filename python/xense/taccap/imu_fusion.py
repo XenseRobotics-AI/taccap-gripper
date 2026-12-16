@@ -11,7 +11,7 @@ import math
 import os
 import tempfile
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -146,6 +146,7 @@ class SessionGyroBias:
     count: int
     temperature_c: float
     bias_radps: tuple
+    holdout_end: tuple | None = None
 
     @classmethod
     def fit(cls, device_id, trace, rows, *, confirmed_stationary):
@@ -180,6 +181,31 @@ class SessionGyroBias:
             and np.linalg.norm(_vec(self.bias_radps)) <= math.radians(3),
             "stationary identity or estimate mismatch",
         )
+
+    def qualify(
+        self, device_id, trace, rows, *, confirmed_stationary, max_net_deg, max_peak_deg
+    ):
+        """Gate the next live sample on a disjoint 30 s holdout, without refitting."""
+        _require(self.holdout_end is None, "holdout already used")
+        _require(
+            math.isfinite(max_peak_deg) and 0 < max_net_deg <= max_peak_deg,
+            "invalid drift limits",
+        )
+        rows = list(rows)
+        report = self.validate(
+            device_id, trace, rows, confirmed_stationary=confirmed_stationary
+        )
+        period = (trace.accel_div + 1) / 1125
+        _require(
+            report["duration_s"] <= 30 + 1.5 * period, "expected a 30 second holdout"
+        )
+        _require(
+            abs(report["vertical_net_rad"]) <= math.radians(max_net_deg)
+            and report["vertical_peak_rad"] <= math.radians(max_peak_deg),
+            "stationary holdout exceeds drift limits",
+        )
+        end = rows[-1]
+        return replace(self, holdout_end=(end.mcu_timestamp_us, end.seq)), report
 
     def validate(self, device_id, trace, rows, *, confirmed_stationary):
         """Measure a disjoint holdout. Return SI diagnostics without changing the fit."""
@@ -384,6 +410,7 @@ class Attitude:
         self.history = deque(maxlen=64)
         self.mag_us = self.streak = 0
         self.trusted_field = None
+        self._field_history = deque(maxlen=32)
         self.mode = "initializing"
         self.thermal = False
         self.reason = "no observation"
@@ -431,7 +458,9 @@ class Attitude:
             if self.stationary_bias is not None:
                 b = self.stationary_bias
                 elapsed = (
-                    dt if self.last else _interval((b.last_us, b.last_seq), sample)
+                    dt
+                    if self.last
+                    else _interval(b.holdout_end or (b.last_us, b.last_seq), sample)
                 )
                 period = (self.trace.accel_div + 1) / 1125
                 _require(abs(elapsed - period) < 0.5 * period, "V3 period mismatch")
@@ -535,6 +564,7 @@ class Attitude:
         if self.heading is None or (self.streak == 0 and self.dip is None):
             self.heading = heading
             self.candidate_dip = dip
+            self.candidate_strength = strength
         err = math.remainder(self.heading - heading, 2 * math.pi)
         if (
             abs(err) > math.radians(20 if self.dip is not None else 3)
@@ -543,15 +573,25 @@ class Attitude:
         ):
             self.streak = 0
             return "field direction"
-        # Compare in the gyro-propagated world frame. Do not let a persistent
-        # disturbance establish its own baseline during requalification.
-        if self.trusted_field is not None:
-            h, d, n = self.trusted_field
+        # Compare with the last 100 ms of accepted observations. Only advance
+        # the window on acceptance, so a sustained ramp cannot age out the
+        # pre-disturbance reference while the filter is requalifying.
+        if self.dip is None and (
+            abs(dip - self.candidate_dip) > 0.06
+            or abs(strength - self.candidate_strength) > 0.08 * self.field
+        ):
+            self.streak = 0
+            return "unstable initial field"
+        for stamp, (h, d, n) in self._field_history:
             if (
                 abs(math.remainder(heading - h, 2 * math.pi)) > math.radians(5)
                 or abs(dip - d) > 0.06
                 or abs(strength - n) > 0.08 * self.field
             ):
+                # Later accepted points can be the leading edge of this ramp.
+                self.trusted_field = (h, d, n)
+                self._field_history.clear()
+                self._field_history.append((stamp, self.trusted_field))
                 self.streak = 0
                 return "magnetic disturbance"
         self.streak += 1
@@ -560,6 +600,9 @@ class Attitude:
         if self.dip is None:
             self.dip = self.candidate_dip
         self.trusted_field = (heading, dip, strength)
+        self._field_history.append((self.mag_us, self.trusted_field))
+        while self.mag_us - self._field_history[0][0] > 100_000:
+            self._field_history.popleft()
         # Apply yaw only. Rate limit after disturbance, never replay stale values.
         correction = (
             np.clip(err * 0.8, -math.radians(2), math.radians(2)) * elapsed * 1e-6

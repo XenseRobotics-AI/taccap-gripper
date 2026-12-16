@@ -173,3 +173,21 @@ def test_observation_blocks_isolated_faults_despite_small_standard_deviation(fau
         rows[500].gyro_radps[0] = math.radians(2)
     with pytest.raises(ValueError):
         observation(rows, trace(), "face")
+
+
+def test_final_thermal_model_must_still_fit_faces():
+    faces = indexed(np.eye(3), np.zeros(3), G)
+    turns = indexed(np.eye(3), np.zeros(3), math.pi)
+
+    def heat(temp):
+        return (0.5, 0, G, 0, 0, 0, temp)
+
+    with pytest.raises(ValueError, match="final"):
+        fit_precision(
+            t.ImuProfile(),
+            5,
+            strict_holdout=True,
+            faces=(faces, indexed(np.eye(3), np.array([1e-5, 0, 0]), G)),
+            turns=(turns, indexed(np.eye(3), np.zeros(3), math.pi / 2)),
+            thermal=([heat(20), heat(30), heat(40)], [heat(22), heat(38)]),
+        )
