@@ -19,6 +19,11 @@ class NineAxisStream:
     Failure or queue overflow disables just that consumer. Inspect fusion_error
     after exit. Callbacks must return in bounded time and never mutate samples.
 
+    Instead of on_fusion, supply tracking=RestTracking(...) and
+    on_compensated(result) for a separate, full-rate, volatile bias estimate.
+    This path uses the V3 trace and device SN, without calibration management.
+    It never replaces on_imu, learns from magnetic data or writes device state.
+
     Enter before using start (NativeImuStatus). Check periodically or call
     wait(seconds) to surface errors early. Normal exit drains both tails and
     joins the worker. Only after successful exit is finish valid. Keep the
@@ -32,6 +37,8 @@ class NineAxisStream:
         on_imu=None,
         on_mag=None,
         on_fusion=None,
+        tracking=None,
+        on_compensated=None,
         fusion_capacity=4096,
         divisor=1,
         profile=None,
@@ -42,6 +49,19 @@ class NineAxisStream:
             raise ValueError("Supply on_imu or on_mag")
         if any(f is not None and not callable(f) for f in (on_imu, on_mag, on_fusion)):
             raise TypeError("Expected callable sensor handlers")
+        if tracking is not None or on_compensated is not None:
+            from .imu_live import RestTracking
+
+            if (
+                not isinstance(tracking, RestTracking)
+                or not callable(on_compensated)
+                or on_fusion is not None
+            ):
+                raise ValueError(
+                    "Expected tracking and on_compensated without on_fusion"
+                )
+        self._tracking = tracking
+        self._on_compensated = on_compensated
         for name, value, lo, hi in (
             ("fusion_capacity", fusion_capacity, 1, 65536),
             ("divisor", divisor, 1, 11),
@@ -54,7 +74,7 @@ class NineAxisStream:
         self._on_fusion = on_fusion
         self.fusion_error = None
         self._fusion = None
-        if on_fusion is not None:
+        if on_fusion is not None or tracking is not None:
             self._queue = Queue(fusion_capacity)
             self._fusion = threading.Thread(target=self._consume, name="taccap-fusion")
         self._on_imu = on_imu
@@ -71,6 +91,12 @@ class NineAxisStream:
         self._reader = _taccap_native._NineAxisReader(*self._args)
         try:
             self.start = self._reader.start
+            if self._tracking is not None:
+                # Bind before launching either worker, never issue I/O on a callback.
+                try:
+                    self._bind_compensation()
+                except Exception as exc:
+                    self.fusion_error = exc
             if self._fusion is not None:
                 self._fusion.start()
             self._worker.start()
@@ -81,6 +107,25 @@ class NineAxisStream:
             self._reader.close()
             raise
         return self
+
+    def _bind_compensation(self):
+        from .imu_live import _RestSession
+
+        gripper, divisor = self._args[:2]
+        trace = gripper.imu.native_trace(self.start.generation)
+        if (
+            trace.session != self.start.session
+            or trace.generation != self.start.generation
+            or trace.accel_div != divisor - 1
+        ):
+            raise ValueError("V3 session or divisor changed")
+        run = _RestSession(self._tracking, gripper.firmware_sn, trace)
+        callback = self._on_compensated
+
+        def consume(row):
+            callback(run.feed(row))
+
+        self._on_fusion = consume
 
     def _consume(self):
         while self.fusion_error is None:

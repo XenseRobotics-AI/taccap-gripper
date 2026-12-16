@@ -258,6 +258,63 @@ if state["recovery_start_us"] is not None:
 
 该判据仅适用于降级后的恢复。正常停转后的 coasting 表示尚未重新接受静置更新，应另查跟踪状态和观测时刻。会话内零偏及诊断字段仅保留在主机内存，无需标定写入或固件管理扩展。
 
+### 上电后的临时零偏和逐样本输出
+
+同一台 IMU 每次上电的剩余零偏可能不同。已有硬件标定继续生效。需要补偿时，在每次开流后新建一个 Python `GyroCompensator`，给它本次开流的设备标识、原生 trace 和按序收到的原始 V3 样本。两台设备分开建实例。它只在内存中工作，不访问 Flash。设备重启、重新开流、配置变更、序号缺口或无效样本后都要丢弃旧实例。16 位序号正常回绕允许通过。V3 行本身没有开流代号，调用者必须在流边界换实例。
+
+```python
+from xense.taccap.imu_compensation import GyroCompensator
+
+tracker = GyroCompensator(
+    asset_id, trace, density=noise_xyz, process_noise=prior_xyz, stable_only=True
+)
+for row in raw_v3_rows:
+    save_raw(row)
+    result = tracker.feed(row, confirmed_stationary=rest_decision(row))
+    if result.quality in ("tracking", "coasting"):
+        save_derived(row.mcu_timestamp_us, row.seq, result.gyro_radps, result.quality)
+    else:
+        record_quality(row.mcu_timestamp_us, result.quality, tracker.status())
+```
+
+`rest_decision` 依据夹具、动作计划等独立证据返回 Python 布尔值或 `None`，按样本时间判断。不能用刚测到的低角速度本身证明静止。
+
+| 输入 | 建立基准前 | 运行中 |
+| --- | --- | --- |
+| `True` | 累积连续 15 秒外部确认的静止样本 | 允许经质量检查的显式更新 |
+| `False` | 清空未完成的静止段 | 立即禁止学习，退出临时估计，保留可信的稳定补偿 |
+| `None` | 缺少证据，清空未完成段 | 启用自主检测。极低速匀速绕重力轴转动可能被吸收 |
+
+- 静止段必须通过加速度、角速度、温度和采样间隔检查。有效数据中的扰动使本段作废，后续重新确认静止才能重试。时间、数据、会话或配置错误直接使实例失效。
+- `result.raw` 保留原对象。建立基准的最后一行仍是 `initializing`，派生量为 `None`。下一行起返回 `accel_mps2`、`gyro_radps` 和本行实际减掉的残余零偏 `applied_radps`。若传入已核验的标定模型，先在模型修正后的坐标和单位下处理残差，不能再次扣除模型零偏。
+- `status()` 中 `session`、`generation`、`seed_start_us`、`seed_end_us` 和 `seed_radps` 用于追溯。用 `startup_interruptions` 区分授权中断，用 `startup_rejections` 区分静止质量拒绝。`ready` 只表示已建立基准，是否采信本行由 `result.quality` 决定。不要按更新后的估计回改历史行。
+- 未配陀螺温补时，超温进入 `degraded`，不减去已失效的残余零偏。在新温区连续取得 15 秒明确静止且质量合格的样本后，下一行才使用新基准。失去确认、质量不合格或温度回到原范围都会清空候选。保留原始种子，另记 `temperature_reference_c`、`temperature_rest_us`、`temperature_refits`。这条路径不外推已有温补模型，不改变直接构造 `DynamicGyroBias` 的默认行为。温区重建和常温下的 5 秒不确定度恢复应分开统计。
+- 对慢转敏感时使用 `stable_only=True`，并在已知运动开始前到停稳前始终传 `False`。该选项禁止使用临时估计，仍允许自主确认的更新。没有独立静止信息时，不能承诺任意微小的匀速转动都可辨认。
+
+### 保留九轴原始回调并独立输出补偿结果
+
+```python
+from xense.taccap import NineAxisStream
+from xense.taccap.imu_live import RestTracking
+
+config = RestTracking(
+    noise_xyz, prior_xyz, confirmed_initial_rest=False,
+    stationary=rest_decision, stable_only=True, startup_timeout_s=45,
+    startup_diagnostics=record_startup, diagnostics=record_status,
+)
+with NineAxisStream(
+    gripper, on_imu=save_raw, on_mag=save_mag,
+    tracking=config, on_compensated=save_result,
+) as stream:
+    stream.wait(60)
+if stream.fusion_error is not None:
+    raise stream.fusion_error
+```
+
+`tracking` 和 `on_compensated` 配套使用，与自定义 `on_fusion` 互斥。此入口使用设备 SN 和原生 trace，不读取管理模型，不依赖标定管理命令。需要指定额外标定模型时，使用前述逐样本接口。开启九轴采集仍需固件支持独立磁场历史。派生结果走独立工作线程，按序与 V3 一一对应。回调应尽快返回。发生异常、超时或积压溢出时，检查 `fusion_error`，不能把不完整的派生记录当成成功。原始回调和磁场回调继续按原方式工作。
+
+`RestTracking` 的 `confirmed_initial_rest=True` 仅授权第一个静止段。即使在启动期间，`stationary` 返回 `False` 也会撤销这次授权。受扰后必须由回调逐条返回 `True` 重新确认。未提供回调时首次静止质量失败会停止补偿。设置为 `False` 时必须提供回调。默认从第一行起按 MCU 时钟限时 45 秒，重新尝试不延长总期限。原有 `diagnostics` 仅接收运行状态，初始化进度由可选的 `startup_diagnostics` 单独报告。短流可能在超时前结束，必须确认收到实际可用的派生样本。
+
 ### 现场诊断与原始采集隔离
 
 ```python

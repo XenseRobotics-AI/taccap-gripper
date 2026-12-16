@@ -13,6 +13,7 @@ from .imu_fusion import (
     _require,
     _sample,
     _temp,
+    _UnstableRest,
     _vec,
     binding,
 )
@@ -97,6 +98,7 @@ class DynamicGyroBias:
         strict=False,
         calibration=None,
         stable_only=False,
+        allow_temperature_refit=False,
     ):
         _require(isinstance(seed, SessionGyroBias), "expected a session bias")
         seed._bind(binding(device_id, trace), trace)
@@ -107,6 +109,18 @@ class DynamicGyroBias:
             type(stable_only) is bool and (not stable_only or auto_rest),
             "stable_only requires automatic rest tracking",
         )
+        _require(
+            type(allow_temperature_refit) is bool
+            and (
+                not allow_temperature_refit
+                or (auto_rest and not strict and seed.holdout_end is None)
+            ),
+            "temperature refit requires an unqualified automatic tracker",
+        )
+        self._allow_temperature_refit = allow_temperature_refit
+        self._temperature_rows = []
+        self.temperature_refits = 0
+        self._temperature_reference = seed.temperature_c
         self._stable_only = stable_only
         self._auto = auto_rest
         self._strict = strict
@@ -239,6 +253,13 @@ class DynamicGyroBias:
             applied_radps=self.applied_radps,
             applied_quality=self.applied_quality,
             thermal=self.thermal,
+            temperature_reference_c=self._temperature_reference,
+            temperature_refits=self.temperature_refits,
+            temperature_rest_us=(
+                self._last[0] - self._temperature_rows[0].mcu_timestamp_us
+                if self._temperature_rows
+                else 0
+            ),
             updates=self.updates,
             rejections=self.rejections,
             degradations=self.degradations,
@@ -266,6 +287,7 @@ class DynamicGyroBias:
 
     def _invalidate(self):
         self._broken = True
+        self._temperature_rows.clear()
         self._rollback()
         self._trajectory = None
         self.reason = "invalidated"
@@ -777,6 +799,45 @@ class DynamicGyroBias:
         self._window.clear()
         self._recent.clear()
 
+    def _refit_temperature(self, sample):
+        """Out of seed range, never extrapolate or use auto-rest as authority."""
+        rows = self._temperature_rows
+        _require(not rows or rows[0] is not sample, "reused thermal sample")
+        rows.append(sample)
+        self.reason = "confirming rest at new temperature"
+        if self._last[0] - rows[0].mcu_timestamp_us < 15_000_000:
+            return
+        try:
+            fresh = SessionGyroBias.fit(
+                self._id, self._trace, rows, confirmed_stationary=True
+            )
+        except _UnstableRest:
+            self._reject("unstable thermal rest", disturbed=True)
+            return
+        finally:
+            rows.clear()
+        mean = _vec(fresh.bias_radps)
+        if self._calibration is not None:
+            from .imu_precision import correct
+
+            _, mean = correct(self._calibration, np.zeros(3), mean, fresh.temperature_c)
+        # Preserve the original seed for audit and all recovery deadlines.
+        # Use the same uncertainty floor as startup. Apply from the NEXT row.
+        self._filtered_temp = self._temperature_reference = fresh.temperature_c
+        self._reference = mean.copy()
+        self._anchor = mean.copy()
+        self._settled = mean.copy()
+        self._bias = mean.copy()
+        self._var = np.maximum(
+            self._n**2 / ((fresh.last_us - fresh.first_us) * 1e-6),
+            math.radians(0.01) ** 2,
+        )
+        self._degraded = False
+        self._recovery_end = self.last_observation_us = fresh.last_us
+        self.recoveries += 1
+        self.temperature_refits += 1
+        self.reason = "confirmed rest at new temperature"
+
     def feed(self, sample, *, confirmed_stationary=None):
         """Use only prior state. None permits opt-in detection, False vetoes it."""
         _require(not self._broken, "tracker invalidated")
@@ -817,11 +878,11 @@ class DynamicGyroBias:
             # Smooth only the unmodelled thermal guard. Calibrated values
             # always use the actual temperature, including range checks.
             self._filtered_temp += (-math.expm1(-dt)) * (temp - self._filtered_temp)
-            temp_bad = abs(temp - s.temperature_c) > 1
+            temp_bad = abs(temp - self._temperature_reference) > 1
             if self._auto and not self._strict:
                 temp_bad = (
-                    abs(temp - s.temperature_c) > 1.5
-                    or abs(self._filtered_temp - s.temperature_c) > 1
+                    abs(temp - self._temperature_reference) > 1.5
+                    or abs(self._filtered_temp - self._temperature_reference) > 1
                 )
             if (
                 not (self._gyro_model or (self.thermal and self._calibration.flags & 4))
@@ -830,11 +891,18 @@ class DynamicGyroBias:
                 _require(self._auto and not self._strict, "stale bias or interval")
                 self._degrade()
                 self._tilt.clear()
-                self._reject("temperature outside seed range")
                 self._window.clear()
                 self.applied_quality = "degraded"
                 self.applied_radps = (0.0, 0.0, 0.0)
+                if self._allow_temperature_refit and confirmed_stationary is True:
+                    if self._recovery_start is None:
+                        self._recovery_start = now
+                    self._refit_temperature(sample)
+                else:
+                    self._temperature_rows.clear()
+                    self._reject("temperature outside seed range")
                 return w.copy()
+            self._temperature_rows.clear()
             if (
                 self._trajectory is not None
                 and abs(temp - self._forecast.temperature_c) > 1
