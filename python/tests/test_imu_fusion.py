@@ -231,3 +231,121 @@ def test_delayed_magnetic_field_does_not_pull_back_a_real_turn():
         f.feed(sample(i, gyro=[0, 0, rate]), m if i >= 3 else None)
     assert f.mode == "9axis"
     assert abs(abs(yaw(f.rotation)) - 180) < 0.01
+
+
+def stationary_fit(**kw):
+    from xense.taccap.imu_fusion import SessionGyroBias
+
+    inputs = dict(
+        device_id="main",
+        trace=trace(),
+        rows=(sample(i, gyro=(0.11, -0.22, 0.36)) for i in range(1501)),
+        confirmed_stationary=True,
+    )
+    return SessionGyroBias.fit(**(inputs | kw))
+
+
+def test_session_bias_uses_only_stationary_past_and_preserves_slow_rotation():
+    bias = stationary_fit()
+    assert bias.count == 1501
+    pose = Attitude("main", trace(), stationary_bias=bias)
+    for i in range(1501, 1602):
+        row = sample(i, gyro=(0.11, -0.22, 0.37))
+        rotation = pose.feed(row)
+    assert not pose.thermal
+    assert yaw(rotation) == pytest.approx(0.01)
+    assert np.rad2deg(pose.corrected_gyro) == pytest.approx([0, 0, 0.01])
+    assert np.rad2deg(row.gyro_radps) == pytest.approx([0.11, -0.22, 0.37])
+    assert pose.linear_accel_world_mps2 == pytest.approx([0, 0, 0])
+    assert pose.rpy_deg == pytest.approx([0, 0, 0.01])
+    theta = math.radians(0.01) / 2
+    assert pose.quaternion_wxyz == pytest.approx(
+        [math.cos(theta), 0, 0, math.sin(theta)]
+    )
+
+
+def test_session_bias_rejects_training_motion_gap_temperatures_and_missing_confirmation():
+    with pytest.raises(ValueError):
+        stationary_fit(confirmed_stationary=False)
+    with pytest.raises(ValueError):
+        stationary_fit(rows=[sample(i) for i in range(1499)])
+    for bad in [
+        sample(155, gyro=(0, 5, 0)),
+        sample(155, temp=33),
+        sample(155, saturation_mask=1),
+        sample(155, timestamp_valid=False),
+        sample(155, seq=0),
+        sample(155, mcu_timestamp_us=1567000),
+        sample(155, accel_mps2=[0, 0, 13]),
+    ]:
+        with pytest.raises(ValueError):
+            stationary_fit(rows=(sample(i) if i != 155 else bad for i in range(1501)))
+
+
+def test_session_bias_fails_closed_on_epoch_change_reuse_or_double_correction():
+    bias = stationary_fit()
+    for sn, t in [
+        ("other", trace()),
+        ("main", trace(session=2)),
+        ("main", trace(generation=5)),
+        ("main", trace(accel_div=2)),
+    ]:
+        with pytest.raises(ValueError):
+            Attitude(sn, t, stationary_bias=bias)
+    for extra in (dict(model=fit()), dict(residual=object())):
+        with pytest.raises(ValueError):
+            Attitude("main", trace(), stationary_bias=bias, **extra)
+    pose = Attitude("main", trace(), stationary_bias=bias)
+    for bad in [sample(1499), sample(1500), sample(1501, temp=32)]:
+        with pytest.raises(ValueError):
+            pose.feed(bad)
+        with pytest.raises(ValueError):
+            _ = pose.quaternion_wxyz
+
+
+def test_pose_outputs_inverted_gravity_and_rotation_axes():
+    pose = Attitude("main", trace())
+    pose.feed(sample(0, accel_mps2=[0, 0, -9.80665]))
+    assert pose.quaternion_wxyz == pytest.approx([0, 1, 0, 0])
+    assert pose.linear_accel_world_mps2 == pytest.approx([0, 0, 0])
+    pose.feed(sample(1, accel_mps2=[0, 0, -12]))
+    assert pose.linear_accel_world_mps2 == pytest.approx([0, 0, 12 - 9.80665])
+    pose.reset()
+    pose.feed(sample(0, accel_mps2=[0, 9.80665, 0]))
+    assert pose.rpy_deg == pytest.approx([90, 0, 0])
+    pose.reset()
+    pose.feed(sample(0, accel_mps2=[-9.80665, 0, 0]))
+    assert pose.rpy_deg == pytest.approx([0, 90, 0])
+
+
+@pytest.mark.parametrize("axis", range(3))
+@pytest.mark.parametrize("degrees", [-179, -101, 50, 175])
+def test_attitude_quaternion_all_rotations(axis, degrees):
+    pose = Attitude("main", trace())
+    pose.feed(sample(0))
+    rate = np.zeros(3)
+    rate[axis] = degrees
+    for i in range(1, 101):
+        pose.feed(sample(i, gyro=rate, accel_mps2=[0, 0, 0]))
+    expected = np.zeros(4)
+    expected[0] = math.cos(math.radians(degrees) / 2)
+    expected[axis + 1] = math.sin(math.radians(degrees) / 2)
+    assert pose.quaternion_wxyz == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("position", [1501, 1502])
+def test_session_bias_rejects_a_time_gap_even_if_the_sequence_is_contiguous(position):
+    pose = Attitude("main", trace(), stationary_bias=stationary_fit())
+    if position == 1502:
+        pose.feed(sample(1501))
+    with pytest.raises(ValueError, match="period"):
+        pose.feed(sample(position, mcu_timestamp_us=(position + 2) * 10000))
+    with pytest.raises(ValueError):
+        _ = pose.linear_accel_world_mps2
+
+
+def test_session_bias_rejects_brief_rotation_inside_otherwise_stable_training():
+    with pytest.raises(ValueError):
+        stationary_fit(
+            rows=[sample(i, gyro=(0, 0, 1.9 if i == 320 else 0)) for i in range(1501)]
+        )

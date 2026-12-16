@@ -86,7 +86,7 @@ def _interval(prev, s):
     return dt
 
 
-def _window(rows, trace):
+def _window(rows, trace, *, session_fit=False):
     # The caller independently confirms physical stillness. Low constant
     # turn rate alone cannot be distinguished from gyroscope bias.
     a, w, temp = [], [], []
@@ -104,8 +104,26 @@ def _window(rows, trace):
     _require(len(a) >= 150 and last[0] - first >= 1500000, "short stationary window")
     a = np.array(a) / 9.80665
     w = np.rad2deg(w)
+    if session_fit:
+        _require(
+            trace.accel_div == trace.gyro_div and 0 <= trace.accel_div <= 10,
+            "invalid ODR",
+        )
+        period = (trace.accel_div + 1) * 1e6 / 1125
+        times = np.array([s.mcu_timestamp_us - first for s in rows])
+        # Instantaneous temperatures have quantization noise. Bound both
+        # the excursions and drift of one-second averages. Never smooth the gyro.
+        blocks = np.array_split(np.asarray(temp), max(1, int(times[-1] // 1_000_000)))
+        _require(
+            np.all(np.abs(np.diff(times) - period) < 0.5 * period)
+            and np.max(np.abs(temp - np.mean(temp))) <= 1
+            and np.ptp([x.mean() for x in blocks]) <= 0.5
+            and np.max(np.linalg.norm(a - a.mean(0), axis=1)) < 0.05
+            and np.max(np.linalg.norm(w - w.mean(0), axis=1)) < 1.5,
+            "unstable stationary interval",
+        )
     _require(
-        np.ptp(temp) <= 1
+        (session_fit or np.ptp(temp) <= 1)
         and abs(np.linalg.norm(a.mean(0)) - 1) <= 0.03
         and a.std(0).max() <= 0.008
         and w.std(0).max() <= 0.22
@@ -113,6 +131,55 @@ def _window(rows, trace):
         "unstable calibration window",
     )
     return first, last[0], float(np.mean(temp)), w.mean(0)
+
+
+@dataclass(frozen=True)
+class SessionGyroBias:
+    """Fixed, volatile zero-rate estimate from an externally verified stationary interval."""
+
+    identity: str
+    session: int
+    generation: int
+    first_us: int
+    last_us: int
+    last_seq: int
+    count: int
+    temperature_c: float
+    bias_radps: tuple
+
+    @classmethod
+    def fit(cls, device_id, trace, rows, *, confirmed_stationary):
+        """Use 15 s or more of contiguous, uncorrected V3 in this stream only."""
+        _require(
+            confirmed_stationary is True, "external stillness confirmation required"
+        )
+        identity = binding(device_id, trace)
+        rows = list(rows)
+        first, last, temp, mean = _window(rows, trace, session_fit=True)
+        _require(last - first >= 15_000_000, "need 15 seconds of stationary V3")
+        return cls(
+            identity,
+            trace.session,
+            trace.generation,
+            first,
+            last,
+            rows[-1].seq,
+            len(rows),
+            temp,
+            tuple(map(float, np.deg2rad(mean))),
+        )
+
+    def _bind(self, identity, trace):
+        _require(
+            self.identity == identity
+            and self.session == trace.session
+            and self.generation == trace.generation
+            and self.last_us - self.first_us >= 15_000_000
+            and trace.gyro_div == trace.accel_div
+            and 0 <= trace.accel_div <= 10
+            and np.linalg.norm(_vec(self.bias_radps)) <= math.radians(3),
+            "stationary identity or estimate mismatch",
+        )
 
 
 @dataclass(frozen=True)
@@ -232,10 +299,23 @@ class Attitude:
     checking magnetometer calibration and axis alignment. Otherwise six-axis.
     """
 
-    def __init__(self, device_id, trace, *, model=None, field_ut=None, residual=None):
+    def __init__(
+        self,
+        device_id,
+        trace,
+        *,
+        model=None,
+        field_ut=None,
+        residual=None,
+        stationary_bias=None,
+    ):
         key = binding(device_id, trace)
         _require(model is None or model.identity == key, "thermal identity mismatch")
         _require(field_ut is None or 20 <= field_ut <= 75, "invalid reference field")
+        self.stationary_bias = stationary_bias
+        if stationary_bias is not None:
+            _require(model is None and residual is None, "duplicate gyro compensation")
+            stationary_bias._bind(key, trace)
         self.residual = residual
         if residual is not None:
             residual.encode()
@@ -266,11 +346,61 @@ class Attitude:
         self.thermal = False
         self.reason = "no observation"
 
+    def _rotation(self):
+        _require(self.rotation is not None, "attitude unavailable")
+        return self.rotation
+
+    @property
+    def quaternion_wxyz(self):
+        """Unit body-to-world quaternion with nonnegative scalar component."""
+        r = self._rotation()
+        # Select the largest component before dividing, including near pi.
+        skew = [r[2, 1] - r[1, 2], r[0, 2] - r[2, 0], r[1, 0] - r[0, 1]]
+        diag = r.trace()
+        m = np.empty((4, 4))
+        m[0, 0] = 1 + diag
+        m[1:, 0] = m[0, 1:] = skew
+        m[1:, 1:] = r + r.T + (1 - diag) * np.eye(3)
+        q = m[m.diagonal().argmax()]
+        return q / math.copysign(np.linalg.norm(q), q[0])
+
+    @property
+    def rpy_deg(self):
+        """ZYX Euler angles as roll, pitch, yaw in degrees. At the poles roll is zero."""
+        r = self._rotation()
+        c = math.hypot(r[0, 0], r[1, 0])
+        if c < 1e-9:
+            roll, yaw = 0.0, math.atan2(-r[0, 1], r[1, 1])
+        else:
+            roll = math.atan2(r[2, 1], r[2, 2])
+            yaw = math.atan2(r[1, 0], r[0, 0])
+        return np.rad2deg([roll, math.atan2(-r[2, 0], c), yaw])
+
+    @property
+    def linear_accel_world_mps2(self):
+        """Relative world acceleration using standard gravity, for derived output only."""
+        return self._rotation() @ self.corrected_accel - [0, 0, 9.80665]
+
     def feed(self, sample, snapshot=None):
         try:
             a, w = _sample(sample, self.trace)
             dt = _interval(self.last, sample) if self.last else 0.0
             now = sample.mcu_timestamp_us
+            if self.stationary_bias is not None:
+                b = self.stationary_bias
+                elapsed = (
+                    dt if self.last else _interval((b.last_us, b.last_seq), sample)
+                )
+                period = (self.trace.accel_div + 1) / 1125
+                _require(abs(elapsed - period) < 0.5 * period, "V3 period mismatch")
+                _require(
+                    now > b.last_us
+                    and self.trace.generation == b.generation
+                    and self.trace.session == b.session
+                    and abs(_temp(sample) - b.temperature_c) <= 1,
+                    "stale stationary estimate",
+                )
+                w = w - b.bias_radps
             if self.model:
                 w = w - self.model.bias(_temp(sample))
             self.thermal = self.model is not None
