@@ -122,3 +122,233 @@ expected = cal.device_record(state, trace)
 ```
 
 归档行如带有会话或代次，也会逐条核对。原生 MagSample 没有这两个字段，采集方应确保两段输入来自同一次开流。设备记录要求 UID、角色、会话、开流代次、芯片偏移和配置匹配，并检查复测残差与浮点量化后的矩阵增益。获取独立的环境和姿态复测证据之后，再按[标定管理](IMU_MANAGEMENT.md)单独选择 MAG 组，使用同一份 `expected` 暂存、验证并显式提交。写入设备后只对原始计数应用一次校正。禁止对已经校正的快照重复补偿。
+
+## 单轴重叠 Allan 方差与随机误差
+
+使用 [AllanTools 的重叠定义](https://allantools.readthedocs.io/en/latest/functions.html)和 [Kalibr 的连续时间模型](https://github.com/ethz-asl/kalibr/wiki/IMU-Noise-Model)。传入等间隔近似成立的连续静置段，单位为 m/s² 或 rad/s。先核查序号回绕、时间间隔、原始计数饱和、配置和封口。按样本跨度计算实际频率，禁止把不同会话、跳号或剔除异常后的片段拼起来。
+
+```python
+import numpy as np
+from xense.taccap.imu_noise import overlapping_allan, fit_noise
+
+rate = (len(t_us) - 1) * 1e6 / (int(t_us[-1]) - int(t_us[0]))
+points = overlapping_allan(gx_radps, rate, np.geomspace(1 / rate, 128, 80))
+white = fit_noise([p for p in points if 0.02 <= p.tau_s <= 0.2], kind="white")
+walk = fit_noise([p for p in points if 16 <= p.tau_s <= 128], kind="walk")
+```
+
+示例时间带需要按滤波带宽和记录长度复核。每个平均时间取整到 m 个样本。方差为相邻两个 m 点均值之差的平方平均值除以二，滑步为一个样本。每点有 N−2m+1 个重叠对，不能据此计算独立置信区间。拟合至少要求 5 点、约四倍跨度、各点不少于 20 个不重叠块。双对数斜率偏离目标超过 0.1 或自然对数残差 RMS 超过 0.08 时，coefficient 为 None。输入支持不足会抛出 ValueError。
+
+白噪声在斜率 −1/2 区间按 σ(τ)√τ 估计，偏置随机游走在 +1/2 区间按 σ(τ)√(3/τ) 估计。整段与独立分段分别检查。无稳定斜率时不得用零值、曲线最低点或滤波器调参值代填。静置下的估计只适用于对应设备、量程、带宽和环境。
+
+## 动态零偏与静置证据
+
+可选的 Python 主机端算法，参考 [OpenVINS 静止约束](https://docs.openvins.com/update-zerovelocity.html)和 [VQF 的静置偏置估计及磁干扰拒绝](https://vqf.readthedocs.io/en/latest/ref_cpp_params.html)。算法按轴维护方差，未实现完整导航滤波器。低速匀转与偏置可能产生相同的读数，默认只用外部明确确认的静置段更新。仅凭加速度模长接近重力无法确认静止。
+
+```python
+from xense.taccap.imu_bias import DynamicGyroBias
+from xense.taccap.imu_fusion import Attitude, SessionGyroBias
+
+seed = SessionGyroBias.fit(asset_id, trace, first_15s, confirmed_stationary=fixture_locked)
+checked, audit = seed.qualify(
+    asset_id, trace, next_30s, confirmed_stationary=fixture_locked,
+    max_net_deg=0.03, max_peak_deg=0.05,
+)
+tracker = DynamicGyroBias(
+    asset_id, trace, checked, density=noise_xyz, process_noise=prior_xyz
+)
+pose = Attitude(asset_id, trace, dynamic_bias=tracker)
+for row, verified_rest in subsequent_rows:
+    rotation = pose.feed(row, confirmed_stationary=verified_rest)
+    log(row.seq, pose.corrected_gyro, tracker.bias_radps, tracker.sigma_radps,
+        tracker.reason, tracker.innovation_squared, tracker.updates, tracker.rejections)
+```
+
+- density 是三轴白噪声密度，单位 rad/s/√Hz。process_noise 为三轴偏置过程噪声假设，单位 rad/s²/√Hz。两个向量均需显式给出且每项大于零。记录模型来源与调参版本，估计标准差只在该模型下成立。
+- 每个时间步按 P ← P + q²Δt 预测。外部确认模式下连续确认满一秒才处理一个不重叠窗口。检查加速度、角速度、温度及残差。观测方差取密度平方除以时长和样本均值经验方差中的较大者。三轴归一化创新平方和大于 11.345 时拒绝。更新仅影响后续样本，不回填、不锁零或重置角度。
+- 外部确认时使用快速估计。退出静置或拒绝更新时使用最近连续 15 至 30 个合格秒块的均值。合格历史不足时保留之前的稳定估计，首次为 seed。切换不会降低方差。
+- 同一个样本只能送给 tracker.feed 或关联的 Attitude.feed 一次。未经独立复测的 seed 只用于六轴诊断。磁场联合使用必须另过静置复测和磁场准入。实时静置辅助与完全禁止学习的结果分开报告。
+
+### 自主静止检测与恢复
+
+先独立确认至少 15 秒静置，使用原生 V3 样本初始化。即使打开自主检测，启动时仍需确认静置。只在设备和应用允许静止假设时开启。
+
+```python
+tracker = DynamicGyroBias(
+    asset_id, trace, seed, density=noise_xyz, process_noise=prior_xyz,
+    auto_rest=True, calibration=validated_model,   # 无温补模型时传 None
+)
+pose = Attitude(asset_id, trace, dynamic_bias=tracker)
+for row, motion_known in stream:
+    rotation = pose.feed(row, confirmed_stationary=False if motion_known else None)
+    audit(row.seq, pose.corrected_gyro, tracker.status())
+```
+
+| confirmed_stationary | 默认 | auto_rest=True |
+| --- | --- | --- |
+| True | 外部确认并通过一秒窗口质量检查后更新 | 同左 |
+| False | 禁止更新并清空未完成窗口 | 同左，优先于任何自主判断 |
+| None 或省略 | 禁止更新 | 使用自主静止检测 |
+
+需要优先保留极慢转起步角速度时，在 `DynamicGyroBias(..., auto_rest=True, stable_only=True)` 或 `RestTracking(..., stable_only=True)` 开启仅确认模式。此选项阻止自主临时值进入输出，保留已确认的静止更新、降级和恢复机制。代价是静止时跟踪零偏更慢。外部明确传入 True 仍走人工确认路径。默认值 False 兼顾静置跟踪和运动响应。两种模式都不保证无参考条件下的航向精度。
+
+- 自主模式按至少 200 ms 的非重叠块检查六轴方差、峰值、重力模长和温度。紧接可信初始静置或至少 15 个连续合格秒块时先观察 3 块，中断后先观察 6 块。旋转判据以稳定后备值为基准，同时检查最近两块相对前段的突变、6 块方向变化和 15 块绕重力轴的趋势。持续旋转有独立的进入和退出门限。
+- 候选观测和确认分开核验。出现起转嫌疑时记录禁止确认的截止时刻，后续即使均值回到静止范围也不能采纳这些旧块。中断后前 5 块中投影残差超过 0.015 °/s 的观测及更早的候选均不得确认。恢复自主跟踪前，方向均值超过 0.022 °/s 时暂停补偿，低于 0.010 °/s 才解除这一限制。确认时还要单独检查候选自身的重力轴投影，超过 0.055 °/s 时拒绝。
+- 对两个相邻且不重叠的 15 块窗口比较有符号的投影均值。若当前残差超过 0.022 °/s，且相邻均值同向增加超过 0.030 °/s，冻结稳定值更新。前 3.2 秒内另有短窗起转证据时也撤销临时补偿。方向过零或两个窗口的同向均值均低于 0.010 °/s 才解除趋势保护。持续转动检测还有一条快速退出路径，若已有上述趋势，最近 6 块每块残差绝对值均低于 0.015 °/s 时还要求有符号均值的绝对值低于 0.005 °/s。所有这些门限属于 SDK 的判断策略。
+- 快速补偿取上一候选块，只影响后续输出。遇到运动拒绝、外部禁学或降级时撤销临时值，回到稳定后备值。已返回的角速度不会被追溯改写。正常噪声水平下，候选块须经过后续 14 个合格块的方向复核，约延迟 2.8 秒。极低噪声下使用 3 或 6 块并单独拦截一致旋转。稳定分量以 6 秒时间常数限制增益，按实际增益和观测延迟传播方差。降级后恢复使用单独的静置证据累计。6 块绕重力轴残差超过 0.025 °/s 时清零恢复时长与累积均值。若残差未超过 0.030 °/s，仅保留滑窗用于下一次运动否决判断。被拒绝的块不参与恢复估计，恢复成功即清空滑窗。
+- 陀螺任一轴标准差超过 0.22 °/s 的块一律不学习。自主模式根据设备各轴已确认的噪声估计允许有限暂停，逐轴上限为噪声估计的 1.6 倍，限定在 0.22～0.26 °/s。仅在均值、重力方向和旋转检查也通过时保留已有证据。每 10 块最多暂停 2 块且不能连续。暂停不计入静置时长，超限、冲击、明显转动或外部否决会清空候选与恢复证据。
+- 持续拒绝时，另查 50 块有效数据。仅当积分预期倾转与稳定重力明显矛盾、偏移集中在远离重力的单个传感器轴、两半区间均值一致且残差受限时，才按单轴偏移假设重建局部基准。总位移仍以原始种子为界，重建本身不降低不确定度。reanchors 记录次数。这是受约束的估计，无法识别任意运动或绕重力轴的纯零偏变化。
+- 低速匀转可能满足静止判据。应用若知道正在运动，包括极慢转动，应显式传 False。自动模式不用于验证禁学漂移。禁止将角度锁零或用修正值覆盖原始记录。
+
+### 不确定度与温补
+
+| quality | 含义及处理 |
+| --- | --- |
+| tracking / coasting | 使用静置更新值 / 保持稳定估计 |
+| warning | 任一轴模型标准差达到 0.04 °/s |
+| degraded | 超过 0.05 °/s 后停止快速估计和预测，保留温度有效的稳定后备值，暂停磁融合。通过静止检查后累计至少 3 秒合格观测才可恢复，中途拒绝或外部禁止会清空恢复进度 |
+| invalid | 时间断序、重启、身份或配置变化、真实输入无效等仍报错。需重新初始化 |
+
+以初始标准差 0.01 °/s、过程噪声 8e-5 rad/s²/√Hz 为例，仅预测约 114.23 秒即超过上限。该时长由方差传播决定。strict=True 保留不确定度越限即报错的行为。status() 中 applied_quality 和 applied_radps 对应本帧，quality、bias_radps、sigma_radps 对应更新后的状态，另含时间、原因和累计计数。降级帧不能作为合格航向使用。
+
+calibration 只接受与当前设备匹配的 GyroModel 或已核验的 imu_calibration.Model。后者由调用者保证来源和设备绑定，SDK 核对分频、量程与滤波。仅传入芯片修调后的原始 SI 样本。先在种子温度下转换种子，再对每帧按实际温度应用模型一次，动态滤波仅估计残差。Attitude 会同时使用校正后的加速度。不得叠加其他扣偏、预测器或 MCU 已补偿输出。模型拒绝温区外推。
+
+无陀螺温补时，默认外部确认模式仍在偏离种子温度超过 1 °C 时报错。非严格自主模式对温度使用 1 秒低通，滤后偏差超过 1 °C 或单帧偏差超过 1.5 °C 时降级并停用动态扣偏，回到允许范围后重新积累静止证据。
+
+### 区分观测、确认和实际补偿
+
+`status()` 增加以下只读诊断项，时间沿用当前会话的 MCU 微秒。原始 V3 字段、外部静止确认和显式禁学接口保持不变。
+
+| 字段 | 用途 |
+| --- | --- |
+| last_observation_us / updates | 最近一次已采纳观测的块末时刻和更新计数。初值来自种子。对照起转时间时以观测时刻为准，更新可能晚于采样 |
+| candidate_blocks / last_candidate_us | 当前候选块数和最近一次临时补偿引用的块末时刻。首次使用前时刻为空 |
+| stable_only | 是否禁止自主临时补偿 |
+| provisional / provisional_updates / rollbacks | 下一帧是否使用临时值、累计应用次数和撤销次数。结合 applied_radps 检查起转瞬态 |
+| noise_pauses / recovery_evidence_s | 累计暂停块数和降级期间已计入的合格秒数 |
+| recovery_start_us / recovery_end_us | 降级后允许学习的首个样本与重新获得跟踪的样本时刻。完成后保留本轮结果，下次降级时清空。降级期间切换学习模式会重新开始记录 |
+| recovery_interruptions / recovery_last_reject_us / recovery_last_reason | 本轮恢复期间拒绝次数、最后一次拒绝时刻及原因。仅暂停噪声块不计入拒绝 |
+| recovery_first_disturbance_us | 首次触发原始运动、温度或离散度硬门限的时间。方向不确定和统计创新拒绝不会据此豁免超时 |
+| gyro_scatter_radps / last_gain | 各轴噪声估计和上次已采纳更新的增益。sigma_radps 描述后备估计的不确定度，不包含临时补偿误差 |
+
+静止末段的候选值可能在转动开始后才确认。排查误学习时要同时记录块末时刻、更新时刻和 reanchors。即使后备值没有学到运动，临时补偿仍可能削弱最初几秒的转角。已知即将转动时，最迟从首个运动样本起传入 `confirmed_stationary=False`，直到确认停稳。六轴本身无法保证区分微小恒定航向角速度和同方向零偏。
+
+### 复核降级恢复时间
+
+在每次解除禁学后保存同一轮的状态快照，最迟在下次切换模式或再次降级之前保存。未恢复也要在试次结束时记录。若实验规定释放时刻，以同一会话的 MCU 微秒为准，避免首个回调的调度延迟被扣除。
+
+```python
+from xense.taccap.imu_bias import assess_recovery
+
+state = tracker.status()
+if state["recovery_start_us"] is not None:
+    result = assess_recovery(state, release_us=scheduled_release_us)
+    # elapsed_us includes all rejections. after_reject_us is diagnostic only.
+    passed = result["outcome"] == "recovered"
+```
+
+缺省从允许学习的首个样本起算，期限为 5,000,000 µs，可用 `timeout_us` 指定。无有效起点时不能判通过。达到不确定度上限而暂停学习是保护行为。降级的时刻随初始方差和过程噪声而变，114 秒只适用于特定配置。
+
+| outcome | 试次处理 |
+| --- | --- |
+| recovered | 在期限内恢复，仍须核验全段输入和静置质量 |
+| disturbed | 期限内观测到输入受扰，单列复测。总耗时越限时 timed_out 仍为真 |
+| pending | 试次尚未覆盖期限且未恢复 |
+| timeout / late | 越限未恢复或越限后恢复。期限后才出现的扰动不改变超时结论 |
+
+该判据仅适用于降级后的恢复。正常停转后的 coasting 表示尚未重新接受静置更新，应另查跟踪状态和观测时刻。会话内零偏及诊断字段仅保留在主机内存，无需标定写入或固件管理扩展。
+
+### 现场诊断与原始采集隔离
+
+```python
+from xense.taccap.imu_live import RestTracking, monitor
+
+options = RestTracking(
+    noise_xyz, prior_xyz, confirmed_initial_rest=fixture_locked,
+    diagnostics=record_status, stationary=rest_decision,  # 回调返回 True、False 或 None
+)
+monitor(gripper, cancel, emit, tracking=options)
+```
+
+默认读取已保存的有效配置。旧版具备原生 V3、完整 trace 和配置开流接口，但缺少标定管理命令时，显式传入 legacy_v3=(asset_id, profile, divisor)。仅支持六轴诊断，不回退通信错误、不写 Flash、不接收磁航向。前 15 秒用于种子，随后按原有 emit 参数输出。跟踪模式与此旧版入口均禁止磁场融合。采集与标定写入仍走原有严格验证路径。
+
+需要独立落盘时，可在 NineAxisStream 原有 on_imu 或 on_mag 之外传入 on_fusion。它在独立线程按顺序收到同一批只读 V3 样本。处理器须有界返回。异常或队列满时停用该消费者，通过 fusion_error 报告，原始回调、传输错误和封口校验仍按原逻辑处理。fusion_capacity 默认为 4096 条。离开上下文后同时核查 finish 和 fusion_error。
+
+## 磁场标定可信度与运行时隔离
+
+推荐向 Attitude 或 imu_live.monitor 传入 magnetic_calibration，使用同一设备、构建、量程和芯片偏移下通过两次独立扫姿的 MagneticCalibration.fit 原对象。训练与复测至少各含 120 和 60 个不同的三轴计数。复测中至少一半为训练未出现过的不同计数。覆盖、场强残差、状态、时序和身份检查均要通过。模型只用于未扣偏的 mag_raw。参数复制或修改后须重新验证，内存中的验证记录用于防误用，不提供数字签名。设备写入另有同一会话和代次要求。
+
+旧版 field_ut 入口保留给调用方已独立验证的设备补偿和本地场强。实时监控还会检查保存与运行参数一致、无候选事务、磁矩阵对称及增益范围。低层 Python 和 C++ 入口没有工装或设备存储信息，不能自行证明外部参考有效。没有证据时省略磁场参数，保留六轴输出。
+
+两种语言在 100 ms 检查之外，保留约 2 秒的观测历史，最多 512 个样本。从比较航向中扣除观测时刻已施加的磁航向修正，避免磁场缓慢旋转时自身反馈掩盖变化。相对历史起点超过 3°，或相对初始竖直占比变化超过 0.06、场强变化超过参考值的 8% 时停止磁修正。相同时间戳上的错误状态也中断连续合格计数，失效观测不得重复接纳。恢复仍需 5 个新观测。观测时刻取 MCU 读数时间。恒定错误场、足够慢的变化和独立方向参考缺失仍可能影响航向。
+
+## 停止静置学习后的短期预测（Python，实验功能）
+
+默认沿用 DynamicGyroBias 的稳定均值。停止静置学习时，真实绕重力方向的慢转和随时间变化的陀螺零偏都会出现在陀螺输出中。仅凭重力方向无法区分二者。不要将低角速度判据用作外部静置信号，也不要在运动时把航向强制归零。
+
+可以在采集线程外建模，按设备、固件、硬件修调值、分频和滤波配置隔离数据。先核对 V3 会话、采样连续性、量程、饱和及温度，再从经独立确认的静置区间生成至少 1800 个连续、不重叠的 1 秒均值。每行时间取块末 MCU 微秒，gyro_means 为 N×3 的 rad/s，temperature_means 为 N 个摄氏度值。禁止插补缺失段。标定数据必须早于应用区间，跨启动先后顺序由采集端核验。
+
+```python
+from xense.taccap.imu_prediction import GyroForecast
+from xense.taccap.imu_bias import DynamicGyroBias
+
+forecast = GyroForecast.fit(
+    asset_id, training_trace, time_us=block_end_us, gyro_radps=gyro_means,
+    temperature_c=temperature_means, confirmed_stationary=verified_training,
+)
+tracker = DynamicGyroBias(
+    asset_id, trace, seed, density=density_xyz, process_noise=process_xyz,
+    forecast=forecast,
+)
+for sample, rest_confirmed in stream:
+    corrected = tracker.feed(sample, confirmed_stationary=rest_confirmed)
+```
+
+- 每轴用 1 到 240 秒的半均方增量拟合非负方差分量。第一项为秒均值的非相关方差，后四项为 2、15、120、900 秒相关时间的指数协方差。五项的单位均为 (rad/s)²。相关时间是模型基函数，不能将拟合结果直接填入 Kalibr 随机游走字段。
+- 训练段温差上限为 1 °C。初始化温度偏离训练均值超过 1 °C 时拒绝模型。运行中超过模型温区则撤回预测，超过会话初值温区或序列中断时需重新初始化。不确定度越限时按上节策略降级，严格模式报错。
+- 退出静置时需要至少 29 个连续合格秒块。取最近 29 块，只有首段紧接约 15 秒的未复测种子时才加入其均值。系数预先求解且和为 1。退出后不再用新角速度更新预测。预测逐秒变化，30 秒后保持最后一个估计。新静置观测仍需外部确认。学习不充分时保留原均值策略。
+- forecast_enabled 表示已配置预测器，predicting 表示处于预测时域。bias_radps 表示当前估计，motion_bias_radps 表示稳定后备值。sigma_radps 描述滤波器内部的零偏不确定度。forecast.sigma_angle_rad 和 sigma_without_seed_rad 分别为含种子和仅用最近秒块时的 30 秒各轴积分误差模型标准差，单位 rad。需用另一段数据复核覆盖率，不能当作精度保证。
+- 预测器只用于六轴分析。Attitude 禁止其与磁航向同时启用。每次对照都应保留原始 V3、默认算法、未参与训练的复测区间和所有拒绝原因，分别报告净漂移、峰值、失败窗口和真实慢转保留情况。
+
+## 使用独立航向参考
+
+imu_heading.ReferencedHeading 单独输出局部航向。使用已对齐的外部转台编码器或独立视觉姿态，并把观测时间映射到同一 MCU 时钟。单独的时间锚点、同一 IMU 推出的 VIO 航向、未经验证的磁航向均不能提供独立真值。调用方负责外参、时钟映射、姿态质量和独立性。仅在连续、无欧拉角奇异点、初始对齐误差不超过 1° 的局部坐标系使用。
+
+```python
+from xense.taccap.imu_heading import ReferencedHeading, YawReference
+
+aid = ReferencedHeading(asset_id, trace, source_id=encoder_id)
+for t_us, yaw_rad, obs in aligned_stream:
+    ref = None
+    if obs is not None:
+        ref = YawReference(
+            asset_id, trace.session, trace.generation, encoder_id,
+            obs.mcu_us, obs.yaw_rad, obs.sigma_rad, obs.independent, obs.valid,
+        )
+    assisted_yaw = aid.update(trace, t_us, yaw_rad, reference=ref)
+    consume(assisted_yaw, aid.locked, aid.reason)
+```
+
+基准航向间隔上限 20 ms。仅接纳时延不超过 50 ms、时标递增、声明标准差在 (0, 0.1°] 的合格观测。在观测时刻用最短弧插值对齐。连续 3 个一致观测后，每次只施加差值的 25%，单次最多 0.05°。拒收或失联超过 200 ms 时解除锁定，保持已施加的角度偏置，后续角度仍随基准航向变化。重新锁定仍需连续验证。基准流或坐标系重置时必须重建实例。该输出不回写陀螺、姿态或传感器标定。
+
+## 双爪磁场专项复测
+
+每只爪单独完成 MagneticCalibration.fit 的训练与独立复测。另采三组扫姿，每组至少 120 条连续原始磁场记录并覆盖正负三轴。每条提供同一设备坐标系、同一时基的独立参考向量，单位 µT。参考由已知磁场与独立姿态计算。切换工况时保持量程、滤波、设备和外参可追溯。参考观测值不能由本次待测磁场生成。
+
+```python
+from xense.taccap.imu_magnetic import FieldSweep, MagneticSurvey
+
+stages = {
+    name: FieldSweep(asset_id, run.trace, run.rows, run.reference_us, run.reference_ut)
+    for name, run in recordings.items()
+}
+survey = MagneticSurvey.evaluate(
+    asset_id, trace, calibration, reference_id=fixture_id,
+    independent_reference=verified_reference, stages=stages,
+)
+pose = Attitude(asset_id, trace, magnetic_survey=survey)
+```
+
+三组分别为独立传感器环境 standalone、装配后 assembled、工作供电状态 powered。必须核对动作与实际电流状态，尤其是从爪的电机工况。每次更换安装或用电状态都需重新核验。检查时标差不超过 1 ms，防止重用标定或其他工况的记录。每组均要求模长误差 RMS ≤ 参考场强的 3%、峰值 ≤ 10%，方向误差 RMS ≤ 2°、峰值 ≤ 5°。这些是专项筛查阈值。survey.checks 记录每组时间范围、偏差向量和残差。任一工况不合格均不能通过 magnetic_survey 入口启用磁反馈。
+
+imu_live.monitor 也接受 magnetic_survey。它与 field_ut 或 magnetic_calibration 互斥。原有入口为兼容保留，未提供专项复测证据时不得将其输出标为通过专项验收。默认六轴可继续运行。专项复测不写硬件参数。

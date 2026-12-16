@@ -54,7 +54,7 @@ class ImuAttitude {
                     w[i] += 2 * (a[j] * g[k] - a[k] * g[j]) / n;
                 }
             }
-            history_.push_back({last_, now, q_, w});
+            history_.push_back({last_, now, q_, w, yaw_applied_});
             while (history_.size() > 64)
                 history_.pop_front();
             q_ = unit(mul(q_, step(w, (now - last_) * 1e-6)));
@@ -70,6 +70,7 @@ class ImuAttitude {
         uint64_t start, end;
         Quat q;
         Vec rate;
+        double applied;
     };
     std::deque<Segment> history_;
     uint64_t session_, last_ = 0, mag_time_ = 0;
@@ -84,7 +85,12 @@ class ImuAttitude {
         double heading, dip, strength;
     };
     std::deque<Field> field_history_;
-    double initial_strength_ = 0;
+    double initial_strength_ = 0, yaw_applied_ = 0;
+    struct Heading {
+        uint64_t time;
+        double angle;
+    };
+    std::deque<Heading> independent_;
     Quat q_{1, 0, 0, 0};
     static double norm(Vec v) { return std::hypot(v[0], v[1], v[2]); }
     static Quat unit(Quat q) {
@@ -112,26 +118,32 @@ class ImuAttitude {
         return false;
     }
     bool update_field(const ImuReadback *m, bool gravity) {
-        if (!field_ || !m || m->mag_us == mag_time_) {
-            if (last_ - mag_time_ > 30000)
+        if (!field_ || !m) {
+            if (!gravity || last_ - mag_time_ > 30000)
                 reject();
             return false;
         }
-        if (m->session != session_ || m->generation != generation_ || m->mag_us <= mag_time_ ||
+        if (m->session != session_ || m->generation != generation_ || !m->mag_us || m->mag_us < mag_time_ ||
             m->sample_us > last_ || m->mag_us > m->sample_us || last_ - m->mag_us > 30000)
             return reject();
+        if (!gravity || m->mag_status > 1) {
+            mag_time_ = m->mag_us;
+            return reject();
+        }
+        if (m->mag_us == mag_time_)
+            return false;
         auto elapsed = m->mag_us - mag_time_;
         mag_time_ = m->mag_us;
         if (elapsed > 30000)
             reject();
-        if (!gravity || m->mag_status > 1)
-            return reject();
+        double applied = yaw_applied_;
         Quat at = q_;
         if (mag_time_ != last_) {
             auto it = std::find_if(history_.rbegin(), history_.rend(),
                                    [&](const auto &e) { return e.start <= mag_time_ && mag_time_ <= e.end; });
             if (it == history_.rend())
                 return reject();
+            applied = it->applied;
             at = mul(it->q, step(it->rate, (mag_time_ - it->start) * 1e-6));
         }
         Vec v = rotate(at, {m->mag_uT[0], m->mag_uT[1], m->mag_uT[2]});
@@ -150,7 +162,12 @@ class ImuAttitude {
             return reject();
         // Freeze the trailing window until the original field requalifies.
         // Sub-threshold increments can otherwise walk the reference away.
-        if (!locked_ && (std::abs(d - dip_) > .06 || std::abs(n - initial_strength_) > .08 * field_))
+        if (std::abs(d - dip_) > .06 || std::abs(n - initial_strength_) > .08 * field_)
+            return reject();
+        // Remove yaw feedback at the observation time to expose slow field rotation.
+        double independent = h - applied;
+        if (!independent_.empty() &&
+            std::abs(std::remainder(independent - independent_.front().angle, 360 * degree)) > 3 * degree)
             return reject();
         for (const auto ref : field_history_) {
             if (std::abs(std::remainder(h - ref.heading, 360 * degree)) > 5 * degree ||
@@ -166,7 +183,12 @@ class ImuAttitude {
         field_history_.push_back({mag_time_, h, d, n});
         while (field_history_.size() > 32 || mag_time_ - field_history_.front().time > 100000)
             field_history_.pop_front();
-        q_ = unit(mul(step({0, 0, std::clamp(err * .8, -2 * degree, 2 * degree)}, elapsed * 1e-6), q_));
+        independent_.push_back({mag_time_, independent});
+        while (independent_.size() > 512 || mag_time_ - independent_.front().time > 2000000)
+            independent_.pop_front();
+        double rate = std::clamp(err * .8, -2 * degree, 2 * degree);
+        yaw_applied_ += rate * elapsed * 1e-6;
+        q_ = unit(mul(step({0, 0, rate}, elapsed * 1e-6), q_));
         return true;
     }
 };

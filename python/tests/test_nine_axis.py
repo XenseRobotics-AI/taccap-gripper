@@ -84,3 +84,37 @@ def test_early_stop_and_body_failure_cleanup(device):
         t.NineAxisStream(device, on_mag=True)
     with pytest.raises(ValueError):
         t.NineAxisStream(device)
+
+
+def test_optional_fusion_error_does_not_break_raw(device):
+    raw, fields, received = [], [], []
+
+    def fuse(row):
+        received.append(row)
+        raise ValueError("invalid estimate")
+
+    with t.NineAxisStream(
+        device, on_imu=raw.append, on_mag=fields.append, on_fusion=fuse
+    ) as stream:
+        stream.wait(0.02)
+    assert raw == [1, 2, 3, 4] and len(fields) == 3 and received == [1]
+    assert stream.finish.published == 4 and isinstance(stream.fusion_error, ValueError)
+
+
+def test_slow_fusion_fails_only_side_channel(device):
+    raw = []
+    release = Event()
+    complete = Event()
+
+    def record(i):
+        raw.append(i)
+        if i == 3:
+            complete.set()
+
+    with t.NineAxisStream(
+        device, on_imu=record, on_fusion=lambda _: release.wait(1), fusion_capacity=1
+    ) as stream:
+        assert complete.wait(1)
+        release.set()
+    assert raw == [1, 2, 3, 4] and isinstance(stream.fusion_error, BufferError)
+    assert device.closed and stream.finish.published == 4

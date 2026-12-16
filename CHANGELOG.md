@@ -9,6 +9,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add opt-in host rest detection for raw V3, two-rate residual gyro bias
+  updates, temperature model composition and per-frame quality diagnostics.
+  Explicit motion vetoes learning. Magnetic fusion pauses during degradation.
+- Isolate optional fusion consumers from raw nine-axis callbacks and provide
+  an explicit six-axis diagnostic mode for V3 devices without calibration management.
+- Keep a stable fallback on covariance expiry and reacquire after continuous
+  rest evidence. Set `strict=True` on `DynamicGyroBias` for fail-fast expiry.
+  Discontinuous samples and incompatible calibration still invalidate the tracker.
+
+- Add experimental per-device gyro forecasts from verified rest blocks,
+  with three-axis uncertainty and a separate time-aligned heading aid.
+  Forecasts stay off by default and cannot drive magnetic fusion.
+- Check independent field magnitude and direction across standalone,
+  assembled and powered sweeps in Python. Accept qualified surveys in
+  Attitude and live monitoring without changing V3 or writing device settings.
+
+- Measure overlapping Allan variance per SI axis and reject unsupported
+  white noise and bias random walk fits in Python.
+- Add opt-in, session-bound gyro bias tracking with external rest confirmation,
+  innovation and uncertainty checks, and a separate estimate for motion.
+- Require original validation evidence for fitted magnetic corrections and
+  for session biases used with magnetic heading. Python and C++ now check
+  slower field rotation and reject faulty cached observations. See the
+  [fusion and validation guide](docs/IMU_FUSION.md).
+
 - Check calibration candidates and read back saved and active records with
   `Calibration.commit_verified`. Reconcile lost responses and check persistence
   across restarts with the read-only `verify_persistence` method.
