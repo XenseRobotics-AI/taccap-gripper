@@ -90,3 +90,30 @@ TEST(FollowerImu, CalibrationNackDoesNotSave) {
     EXPECT_THROW(imu.calibrate_accel_gyro(), tx::ProtocolError);
     device.join();
 }
+
+TEST(FollowerImu, SaveRefusedCancelsWithoutRetryingSave) {
+    Pty pty;
+    tx::bus::Transport transport(base_config(pty.slave_path()));
+    tx::IMU imu(transport);
+    std::thread device([&] {
+        for (uint8_t action : {1, 4, 2}) {
+            auto f = pty.expect_frame();
+            ASSERT_TRUE(f);
+            EXPECT_EQ(f->payload, std::vector<uint8_t>{action});
+            if (action == 4) pty.send_nack(f->seq, tp::ErrorCode::SysBusy);
+            else pty.send_ack_ok(f->seq, f->cmd);
+        }
+    });
+    EXPECT_THROW(imu.calibrate_accel_gyro(), tx::ProtocolError);
+    device.join();
+}
+
+TEST(FollowerImu, BadMagCalibrationNeverTouchesBus) {
+    Pty pty;
+    tx::bus::Transport transport(base_config(pty.slave_path()));
+    tx::IMU imu(transport);
+    EXPECT_THROW(imu.set_mag_calibration({}, {}), tx::ProtocolError);
+    EXPECT_THROW(imu.set_mag_calibration({}, {-1,0,0,0,1,0,0,0,1}), tx::ProtocolError);
+    EXPECT_THROW(imu.set_mag_calibration({NAN,0,0}, {1,0,0,0,1,0,0,0,1}), tx::ProtocolError);
+    EXPECT_FALSE(pty.expect_frame(50).has_value());
+}

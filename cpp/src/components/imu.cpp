@@ -751,14 +751,25 @@ void IMU::off(SubId id) {
     t_.unsubscribe(id);
 }
 
+void IMU::calibration_step(uint8_t action, std::chrono::milliseconds timeout) {
+    auto ack = t_.send_cmd(protocol::Cmd::SetImuCal, {action}, timeout,
+                           bus::RetryMode::SameSeq);
+    if (ack.is_nack) {
+        const char* step = action == 1 ? "start" : action == 2 ? "cancel" : "save";
+        throw NackError(std::string("IMU::calibrate_accel_gyro ") + step + " NACK: " +
+                            protocol::to_string(ack.error_code), static_cast<uint8_t>(ack.error_code));
+    }
+}
+
 void IMU::calibrate_accel_gyro(std::chrono::milliseconds timeout) {
-    for (uint8_t action : {0x01, 0x04}) {
-        auto ack = t_.send_cmd(protocol::Cmd::SetImuCal, {action}, timeout,
-                               bus::RetryMode::SameSeq);
-        if (ack.is_nack) {
-            throw ProtocolError(std::string("IMU::calibrate_accel_gyro NACK: ") +
-                                protocol::to_string(ack.error_code));
-        }
+    begin_accel_gyro(timeout);
+    try {
+        save_accel_gyro(timeout);
+    } catch (const NackError&) {
+        // A definite refusal leaves the preview active. Preserve the original
+        // error even if the device also refuses rollback. Timeout is ambiguous.
+        try { cancel_accel_gyro(timeout); } catch (...) {}
+        throw;
     }
 }
 
@@ -781,6 +792,16 @@ void IMU::stop_mag_calibration(std::chrono::milliseconds timeout) {
 void IMU::set_mag_calibration(const std::array<float, 3>& hard_iron,
                               const std::array<float, 9>& soft_iron_row_major,
                               std::chrono::milliseconds timeout) {
+    for (float value : hard_iron)
+        if (!std::isfinite(value) || std::abs(value) > 4800.f)
+            throw ProtocolError("Invalid magnetometer hard iron");
+    const auto& m = soft_iron_row_major;
+    for (float value : m)
+        if (!std::isfinite(value) || std::abs(value) > 10.f)
+            throw ProtocolError("Invalid magnetometer soft iron");
+    const float det = m[0]*(m[4]*m[8]-m[5]*m[7]) - m[1]*(m[3]*m[8]-m[5]*m[6])
+                    + m[2]*(m[3]*m[7]-m[4]*m[6]);
+    if (!(det > 1e-6f)) throw ProtocolError("Degenerate or reflected magnetometer matrix");
     protocol::ImuMagCal cal{};
     cal.hard_iron[0] = hard_iron[0];
     cal.hard_iron[1] = hard_iron[1];

@@ -399,6 +399,10 @@ void bind_sensors(py::module_& m) {
         "Inertial unit: accelerometer, gyroscope, magnetometer and temperature.\n\n"
         "read_once() polls a single sample over the command channel; on_data()\n"
         "subscribes to the stream that start_streaming() drives.")
+        .def_static("decode_v3", [](py::bytes payload) {
+            const std::string bytes = payload;
+            return IMU::decode_v3(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+        }, py::arg("payload"), "Decode one recorded 58-byte V3 payload offline. Host time is decode time.")
         .def("ag_startup", &IMU::ag_startup, py::arg("generation"),
              py::call_guard<py::gil_scoped_release>(),
              "Read optional six-axis qualification and pre-publication recovery diagnostics.")
@@ -464,6 +468,18 @@ void bind_sensors(py::module_& m) {
         .def("off", &IMU::off, py::arg("subscription_id"),
              "Cancel a subscription taken out by on_data(). Takes effect even for\n"
              "frames already queued for dispatch.")
+        .def("begin_accel_gyro", [](IMU& self, unsigned timeout_ms) {
+            py::gil_scoped_release gil;
+            self.begin_accel_gyro(std::chrono::milliseconds(timeout_ms));
+        }, py::arg("timeout_ms") = 16000u, "Keep sensor +Z up, disable follower motor. Verify temporary offsets without saving.")
+        .def("cancel_accel_gyro", [](IMU& self, unsigned timeout_ms) {
+            py::gil_scoped_release gil;
+            self.cancel_accel_gyro(std::chrono::milliseconds(timeout_ms));
+        }, py::arg("timeout_ms") = 16000u, "Request rollback of pending offsets on supporting firmware.")
+        .def("save_accel_gyro", [](IMU& self, unsigned timeout_ms) {
+            py::gil_scoped_release gil;
+            self.save_accel_gyro(std::chrono::milliseconds(timeout_ms));
+        }, py::arg("timeout_ms") = 16000u, "Persist pending offsets only after independent verification.")
         .def("calibrate_accel_gyro", [](IMU& self, unsigned timeout_ms) {
             py::gil_scoped_release gil;
             self.calibrate_accel_gyro(std::chrono::milliseconds(timeout_ms));

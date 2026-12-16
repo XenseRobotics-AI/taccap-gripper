@@ -1,0 +1,353 @@
+"""Opt-in V3 attitude in device axes. No edits to raw samples or automatic bias learning.
+
+Use one instance per verified stream, from a consumer thread. Snapshots are
+already hard/soft iron corrected. A MagBatch or the cached prefix is not a
+snapshot. Heading is relative to the first accepted local field, not true north.
+"""
+
+import hashlib
+import json
+import math
+import os
+import tempfile
+from collections import deque
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import numpy as np
+
+
+def _require(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def _vec(value):
+    v = np.asarray(value, dtype=float)
+    _require(v.shape == (3,) and np.isfinite(v).all(), "invalid sensor vector")
+    return v
+
+
+def binding(device_id, trace):
+    """Stable identity and actual hardware trim/config, excluding the boot epoch."""
+    _require(
+        isinstance(device_id, str) and device_id.strip() and "Z0000" not in device_id,
+        "unique device or fixture asset ID required",
+    )
+    _require(
+        trace.config_valid
+        and trace.calibration_valid
+        and trace.session
+        and trace.generation
+        and trace.build_id
+        and len(trace.offset_words) == 6,
+        "unverified hardware trim",
+    )
+    return json.dumps(
+        [
+            device_id,
+            int(trace.role),
+            list(map(int, trace.offset_words)),
+            int(trace.accel_cfg),
+            int(trace.gyro_cfg),
+            int(trace.accel_div),
+            int(trace.gyro_div),
+            str(trace.build_id),
+        ],
+        separators=(",", ":"),
+    )
+
+
+def _sample(s, trace):
+    _require(
+        s.timestamp_is_64bit
+        and s.timestamp_valid
+        and not s.timestamp_discontinuity
+        and s.boot_session_id == trace.session
+        and s.mcu_timestamp_us > 0
+        and 0 <= s.seq <= 65535
+        and s.valid_flag & 3 == 3
+        and not s.saturation_mask
+        and s.accel_fs == (trace.accel_cfg >> 1) & 3
+        and s.gyro_fs == (trace.gyro_cfg >> 1) & 3,
+        "invalid V3 sample or session",
+    )
+    return _vec(s.accel_mps2), _vec(s.gyro_radps)
+
+
+def _temp(s):
+    _require(s.valid_flag & 8 and -40 <= s.temperature_c <= 85, "invalid temperature")
+    return float(s.temperature_c)
+
+
+def _interval(prev, s):
+    dt = (s.mcu_timestamp_us - prev[0]) * 1e-6
+    _require(0 < dt <= 0.03 and (s.seq - prev[1]) % 65536 == 1, "discontinuous V3")
+    return dt
+
+
+def _window(rows, trace):
+    # The caller independently confirms physical stillness. Low constant
+    # turn rate alone cannot be distinguished from gyroscope bias.
+    a, w, temp = [], [], []
+    last = None
+    for s in rows:
+        ai, wi = _sample(s, trace)
+        if last:
+            _interval(last, s)
+        else:
+            first = s.mcu_timestamp_us
+        last = s.mcu_timestamp_us, s.seq
+        a.append(ai)
+        w.append(wi)
+        temp.append(_temp(s))
+    _require(len(a) >= 150 and last[0] - first >= 1500000, "short stationary window")
+    a = np.array(a) / 9.80665
+    w = np.rad2deg(w)
+    _require(
+        np.ptp(temp) <= 1
+        and abs(np.linalg.norm(a.mean(0)) - 1) <= 0.03
+        and a.std(0).max() <= 0.008
+        and w.std(0).max() <= 0.22
+        and np.linalg.norm(w, axis=1).max() <= 3,
+        "unstable calibration window",
+    )
+    return first, last[0], float(np.mean(temp)), w.mean(0)
+
+
+@dataclass(frozen=True)
+class GyroModel:
+    """Residual dps after hardware trims. Never apply to hardware counts twice."""
+
+    identity: str
+    low_c: float
+    high_c: float
+    bias_dps: tuple
+    slope_dps_c: tuple
+
+    def __post_init__(self):
+        _require(
+            -40 <= self.low_c < self.high_c <= 85
+            and self.high_c - self.low_c >= 8
+            and np.linalg.norm(_vec(self.bias_dps)) <= 3
+            and max(abs(_vec(self.slope_dps_c))) <= 0.1,
+            "unsafe thermal model",
+        )
+        self.bias(self.low_c)
+        self.bias(self.high_c)
+
+    def bias(self, temperature):
+        _require(self.low_c <= temperature <= self.high_c, "temperature outside fit")
+        x = temperature - (self.low_c + self.high_c) / 2
+        value = _vec(self.bias_dps) + x * _vec(self.slope_dps_c)
+        _require(np.linalg.norm(value) <= 3, "unsafe bias")
+        return np.deg2rad(value)
+
+    @classmethod
+    def fit(cls, device_id, trace, training, validation, *, confirmed_stationary):
+        """Fit only independently stationary segments from one stream."""
+        _require(
+            confirmed_stationary is True, "external stillness confirmation required"
+        )
+        key = binding(device_id, trace)
+        train = [_window(rows, trace) for rows in training]
+        test = [_window(rows, trace) for rows in validation]
+        _require(len(train) >= 3 and len(test) >= 2, "missing training or validation")
+        spans = sorted((lo, hi) for lo, hi, _, _ in train + test)
+        _require(
+            all(a[1] < b[0] for a, b in zip(spans, spans[1:])), "overlapping windows"
+        )
+        t = np.array([x[2] for x in train])
+        low, high = float(t.min()), float(t.max())
+        _require(
+            high - low >= 8
+            and any(low + 2 <= v <= high - 2 for v in t)
+            and np.ptp([x[2] for x in test]) >= (high - low) * 0.5,
+            "temperature coverage",
+        )
+        z = np.column_stack([np.ones(len(t)), t - (high + low) / 2])
+        b, k = np.linalg.lstsq(z, [x[3] for x in train], rcond=None)[0]
+        model = cls(key, low, high, tuple(map(float, b)), tuple(map(float, k)))
+        for _, _, temp, measured in train + test:
+            _require(
+                max(abs(measured - np.rad2deg(model.bias(temp)))) <= 0.03,
+                "thermal residual exceeds 0.03 dps",
+            )
+        return model
+
+    def save(self, path):
+        path = Path(path)
+        payload = json.dumps(asdict(self), sort_keys=True, allow_nan=False)
+        doc = dict(
+            version=1, data=payload, sha256=hashlib.sha256(payload.encode()).hexdigest()
+        )
+        tmp = tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False)
+        try:
+            with tmp:
+                json.dump(doc, tmp)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+            fd = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+    @classmethod
+    def load(cls, path, device_id, trace):
+        d = json.loads(Path(path).read_text())
+        _require(
+            d["version"] == 1
+            and hashlib.sha256(d["data"].encode()).hexdigest() == d["sha256"],
+            "thermal model checksum",
+        )
+        model = cls(**json.loads(d["data"]))
+        _require(
+            model.identity == binding(device_id, trace), "thermal identity mismatch"
+        )
+        return model
+
+
+def _step(v):
+    """SO(3) exponential map for a rotation vector in radians."""
+    x, y, z = v
+    k = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+    theta = np.linalg.norm(v)
+    if theta < 1e-7:
+        return np.eye(3) + k + 0.5 * k @ k
+    return (
+        np.eye(3)
+        + math.sin(theta) / theta * k
+        + (1 - math.cos(theta)) / theta**2 * (k @ k)
+    )
+
+
+class Attitude:
+    """Body to Z-up world. Feed each V3 once with an optional calibrated ImuReadback.
+
+    Supply a validated local field magnitude in uT only after independently
+    checking magnetometer calibration and axis alignment. Otherwise six-axis.
+    """
+
+    def __init__(self, device_id, trace, *, model=None, field_ut=None):
+        key = binding(device_id, trace)
+        _require(model is None or model.identity == key, "thermal identity mismatch")
+        _require(field_ut is None or 20 <= field_ut <= 75, "invalid reference field")
+        self.trace, self.model, self.field = trace, model, field_ut
+        self.reset()
+
+    def reset(self):
+        self.last = self.rotation = self.heading = self.dip = None
+        self.history = deque(maxlen=64)
+        self.mag_us = self.streak = 0
+        self.mode = "initializing"
+        self.thermal = False
+        self.reason = "no observation"
+
+    def feed(self, sample, snapshot=None):
+        try:
+            a, w = _sample(sample, self.trace)
+            dt = _interval(self.last, sample) if self.last else 0.0
+            now = sample.mcu_timestamp_us
+            if self.model:
+                w = w - self.model.bias(_temp(sample))
+            self.thermal = self.model is not None
+            norm = np.linalg.norm(a)
+            use_accel = abs(norm / 9.80665 - 1) <= 0.05
+            if self.rotation is None:
+                _require(use_accel, "gravity unavailable")
+                g = a / norm
+                axis = np.array([g[1], -g[0], 0.0])
+                length = np.linalg.norm(axis)
+                self.rotation = (
+                    _step(axis / length * math.atan2(length, g[2]))
+                    if length > 1e-9
+                    else np.diag([1.0, np.sign(g[2]), np.sign(g[2])])
+                )
+            else:
+                if use_accel:
+                    w = w + 2 * np.cross(a / norm, self.rotation[2])
+                self.history.append((self.last[0], now, self.rotation, w))
+                self.rotation = self.rotation @ _step(w * dt)
+            self.last = now, sample.seq
+            self.mode = "6axis" if use_accel else "gyro"
+            self.reason = self._field(snapshot, now, use_accel)
+            return self.rotation.copy()
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            self.reset()
+            raise
+
+    def _field(self, mag, now, gravity_ok):
+        if self.field is None:
+            return "mag disabled"
+        if mag is None or mag.mag_us == self.mag_us:
+            if now - self.mag_us > 30000:
+                self.streak = 0
+            return "no new field"
+        if (
+            mag.session != self.trace.session
+            or mag.generation != self.trace.generation
+            or not 0 < mag.mag_us <= mag.sample_us <= now
+            or now - mag.mag_us > 30000
+            or mag.mag_us < self.mag_us
+        ):
+            self.streak = 0
+            return "mag time or session"
+        elapsed = mag.mag_us - self.mag_us
+        self.mag_us = mag.mag_us
+        if elapsed > 30000:
+            self.streak = 0
+        if mag.mag_status & 10 or not gravity_ok:
+            self.streak = 0
+            return "mag status or dynamics"
+        # Compare at the observation instant. Using the current rotation
+        # would create a spurious heading error proportional to angular speed.
+        aligned = self.rotation if mag.mag_us == now else None
+        if aligned is None:
+            for start, end, before, rate in reversed(self.history):
+                if start <= mag.mag_us <= end:
+                    aligned = before @ _step(rate * ((mag.mag_us - start) * 1e-6))
+                    break
+        if aligned is None:
+            self.streak = 0
+            return "mag outside pose history"
+        try:
+            world = aligned @ _vec(mag.mag_uT)
+        except ValueError:
+            self.streak = 0
+            return "invalid field"
+        strength = np.linalg.norm(world)
+        if (
+            abs(strength - self.field) > 0.15 * self.field
+            or np.linalg.norm(world[:2]) < 0.2 * strength
+        ):
+            self.streak = 0
+            return "field strength"
+        heading = math.atan2(world[1], world[0])
+        dip = world[2] / strength
+        if self.heading is None or (self.streak == 0 and self.dip is None):
+            self.heading = heading
+            self.candidate_dip = dip
+        err = math.remainder(self.heading - heading, 2 * math.pi)
+        if (
+            abs(err) > math.radians(20 if self.dip is not None else 3)
+            or abs(dip - (self.dip if self.dip is not None else self.candidate_dip))
+            > 0.1
+        ):
+            self.streak = 0
+            return "field direction"
+        self.streak += 1
+        if self.streak < 5:
+            return "qualifying field"
+        if self.dip is None:
+            self.dip = self.candidate_dip
+        # Apply yaw only. Rate limit after disturbance, never replay stale values.
+        correction = (
+            np.clip(err * 0.8, -math.radians(2), math.radians(2)) * elapsed * 1e-6
+        )
+        self.rotation = _step([0.0, 0.0, correction]) @ self.rotation
+        self.mode = "9axis"
+        return "accepted"

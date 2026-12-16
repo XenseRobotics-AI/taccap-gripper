@@ -1,0 +1,233 @@
+import math
+from types import SimpleNamespace as Row
+
+import numpy as np
+import pytest
+from xense.taccap.imu_fusion import Attitude, GyroModel
+
+
+def trace(**kw):
+    return Row(
+        **(
+            dict(
+                role=1,
+                session=123,
+                generation=4,
+                config_valid=True,
+                calibration_valid=True,
+                offset_words=[1, 2, 3, 4, 5, 6],
+                build_id="abc",
+                accel_cfg=4,
+                gyro_cfg=6,
+                accel_div=10,
+                gyro_div=10,
+            )
+            | kw
+        )
+    )
+
+
+def sample(i, temp=30, gyro=(0, 0, 0), **kw):
+    return Row(
+        **(
+            dict(
+                mcu_timestamp_us=(i + 1) * 10000,
+                seq=(65500 + i) % 65536,
+                valid_flag=15,
+                boot_session_id=123,
+                saturation_mask=0,
+                timestamp_valid=True,
+                timestamp_is_64bit=True,
+                timestamp_discontinuity=False,
+                accel_fs=2,
+                gyro_fs=3,
+                accel_mps2=[0, 0, 9.80665],
+                gyro_radps=np.deg2rad(gyro),
+                temperature_c=temp,
+            )
+            | kw
+        )
+    )
+
+
+def mag(i, angle=0, **kw):
+    a = math.radians(-angle)
+    return Row(
+        **(
+            dict(
+                session=123,
+                generation=4,
+                mag_us=(i + 1) * 10000,
+                mag_status=1,
+                sample_us=(i + 1) * 10000,
+                mag_uT=[40 * math.cos(a), 40 * math.sin(a), 30],
+            )
+            | kw
+        )
+    )
+
+
+def window(i, temp, off=0):
+    return [
+        sample(200 * i + j, temp, [0, 0, 0.1 + 0.01 * (temp - 30) + off])
+        for j in range(160)
+    ]
+
+
+def fit(**changes):
+    args = dict(
+        training=[window(0, 20), window(1, 30), window(2, 40)],
+        validation=[window(3, 38), window(4, 22)],
+        confirmed_stationary=True,
+    )
+    return GyroModel.fit("fixture-1", trace(), **(args | changes))
+
+
+def yaw(matrix):
+    return math.degrees(math.atan2(matrix[1, 0], matrix[0, 0]))
+
+
+def test_thermal_roundtrip(tmp_path):
+    p = tmp_path / "bias.json"
+    m = fit()
+    m.save(p)
+    m = GyroModel.load(p, "fixture-1", trace(session=456))
+    assert np.rad2deg(m.bias(35))[2] == pytest.approx(0.15)
+    for name, t in [
+        ("other", trace()),
+        ("fixture-1", trace(offset_words=[0] * 6)),
+        ("fixture-1", trace(gyro_cfg=2)),
+        ("fixture-1", trace(calibration_valid=False)),
+    ]:
+        with pytest.raises(ValueError):
+            GyroModel.load(p, name, t)
+    p.write_text(p.read_text().replace("fixture-1", "fixture-2"))
+    with pytest.raises(ValueError, match="checksum"):
+        GyroModel.load(p, "fixture-2", trace())
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        dict(confirmed_stationary=False),
+        dict(validation=[]),
+        dict(validation=[window(1, 30), window(3, 40)]),
+        dict(validation=[window(3, 38, 0.05), window(4, 22)]),
+        dict(training=[window(0, 28), window(1, 30), window(2, 31)]),
+        dict(training=[window(0, 20)[:120], window(1, 30), window(2, 40)]),
+        dict(training=[window(0, 20, 4), window(1, 30), window(2, 40)]),
+    ],
+)
+def test_reject_bad_fit(bad):
+    with pytest.raises(ValueError):
+        fit(**bad)
+
+
+def test_ramp_preserves_slow_rotation_and_raw_input():
+    f = Attitude("fixture-1", trace(), model=fit())
+    for i in range(2001):
+        t = 20 + i / 100
+        s = sample(i, t, [0, 0, 0.2 + 0.01 * (t - 20)])
+        original = s.gyro_radps.copy()
+        r = f.feed(s)
+        assert np.array_equal(s.gyro_radps, original)
+    assert yaw(r) == pytest.approx(4)
+    assert f.thermal
+    with pytest.raises(ValueError):
+        f.feed(sample(2001, 41))
+    assert f.rotation is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        dict(timestamp_discontinuity=True),
+        dict(timestamp_valid=False),
+        dict(seq=0),
+        dict(boot_session_id=1),
+        dict(saturation_mask=1),
+        dict(temperature_c=float("nan")),
+        dict(gyro_fs=2),
+        dict(valid_flag=3),
+        dict(valid_flag=0),
+        dict(accel_mps2=[np.nan] * 3),
+        dict(mcu_timestamp_us=10000),
+        dict(mcu_timestamp_us=50000),
+    ],
+)
+def test_bad_sample_breaks_integration(changes):
+    f = Attitude("fixture-1", trace(), model=fit())
+    f.feed(sample(0))
+    with pytest.raises(ValueError):
+        f.feed(sample(1, **changes))
+    assert f.rotation is None
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_fixture_axis_and_heading_bias(axis):
+    f = Attitude("a", trace(), field_ut=50)
+    six = Attitude("a", trace())
+    up = np.eye(3)[axis]
+    for i in range(3001):
+        angle = min(max(0, i - 10) * 0.1, 90)
+        s = sample(
+            i, gyro=up * (0.1 + (10 if 10 < i <= 910 else 0)), accel_mps2=up * 9.80665
+        )
+        six.feed(s)
+        if i == 0:
+            initial = six.rotation.copy()
+        m = mag(i, angle)
+        m.mag_uT = initial.T @ m.mag_uT
+        r = f.feed(s, m)
+    assert f.mode == "9axis"
+    assert yaw(six.rotation @ initial.T) == pytest.approx(93)
+    assert abs(yaw(r @ initial.T) - 90) < 0.14
+    assert np.allclose(r @ r.T, np.eye(3))
+    assert np.allclose(r @ up, [0, 0, 1])
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        dict(session=99),
+        dict(generation=55),
+        dict(mag_status=9),
+        dict(mag_status=3),
+        dict(mag_us=999999),
+        dict(mag_us=10000),
+        dict(mag_uT=[0, 0, 50]),
+        dict(mag_uT=[0, 40, 30]),
+        dict(mag_uT=[40, 0, -30]),
+        dict(mag_uT=[1000, 0, 0]),
+        dict(mag_uT=[math.inf, 0, 30]),
+    ],
+)
+def test_magnetic_fault_and_recovery(fault):
+    f = Attitude("a", trace(), field_ut=50)
+    for i in range(10):
+        f.feed(sample(i), mag(i))
+    assert f.mode == "9axis"
+    f.feed(sample(10), mag(10, **fault))
+    assert f.mode == "6axis" and abs(yaw(f.rotation)) < 1e-9
+    for i in range(11, 16):
+        f.feed(sample(i), mag(i))
+        assert f.mode == ("9axis" if i == 15 else "6axis")
+
+
+def test_cache_not_a_new_field():
+    f = Attitude("a", trace(), field_ut=50)
+    for i in range(60):
+        f.feed(sample(i, gyro=[0, 0, 10]), mag(0))
+        assert f.mode == "6axis"
+    assert yaw(f.rotation) == pytest.approx(5.9)
+
+
+def test_delayed_magnetic_field_does_not_pull_back_a_real_turn():
+    f = Attitude("a", trace(), field_ut=50)
+    for i in range(221):
+        rate = 90 if i > 20 else 0
+        # Magnetic observation arrived 25 ms after its actual observation time.
+        m = mag(i, max(i - 22.5, 0) * 0.9, mag_us=(i + 1) * 10000 - 25000)
+        f.feed(sample(i, gyro=[0, 0, rate]), m if i >= 3 else None)
+    assert f.mode == "9axis"
+    assert abs(abs(yaw(f.rotation)) - 180) < 0.01

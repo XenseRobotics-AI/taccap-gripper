@@ -168,6 +168,18 @@ public:
     // timeout applies to each command; timeout does NOT cancel device work.
     void calibrate_accel_gyro(std::chrono::milliseconds timeout = std::chrono::milliseconds{16000});
 
+    // Separate phases allow independent host verification before Flash save.
+    // Exclusive device ownership is required throughout the transaction.
+    void begin_accel_gyro(std::chrono::milliseconds timeout = std::chrono::milliseconds{16000}) {
+        calibration_step(1, timeout);
+    }
+    void cancel_accel_gyro(std::chrono::milliseconds timeout = std::chrono::milliseconds{16000}) {
+        calibration_step(2, timeout);
+    }
+    void save_accel_gyro(std::chrono::milliseconds timeout = std::chrono::milliseconds{16000}) {
+        calibration_step(4, timeout);
+    }
+
     // V1.4 — write magnetometer hard-iron offsets + soft-iron correction
     // matrix to firmware (Cmd::SetImuMagCal, 0x26). `hard_iron` is the
     // 3-axis bias in µT; `soft_iron` is the 3×3 correction matrix in
@@ -201,6 +213,7 @@ public:
     static ImuSample decode(const std::uint8_t* payload, std::size_t len);
 
 private:
+    void calibration_step(uint8_t action, std::chrono::milliseconds timeout);
     friend class LeaderGripper;
     friend class FollowerGripper;
     struct Capture;
