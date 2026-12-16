@@ -714,7 +714,16 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
     return cap
 
 
-def audit(root, cap, *, destination=None, verify_shared_rate=False):
+def audit(
+    root,
+    cap,
+    *,
+    destination=None,
+    verify_shared_rate=False,
+    bindings=None,
+    world_anchor_mono_ns=None,
+    world_anchor_utc_ns=None,
+):
     """Apply the same bench checks on capture and offline replay."""
     replay = destination is not None
     if not replay:
@@ -753,32 +762,20 @@ def audit(root, cap, *, destination=None, verify_shared_rate=False):
         with (root / f"frames_{r}.csv").open() as f:
             rows = list(csv.DictReader(f))
         require(len(rows) >= cap["seconds"] * 29, "Short camera interval")
-        if cap["images"]:
-            manifest = root / f"images_{r}.sha256"
-            # Replays may read a sealed, read-only directory. Never replace
-            # existing image evidence or silently certify changed JPEGs.
-            with manifest.open("r" if replay else "x") as sums:
-                for row in rows:
-                    seq = int(row["seq"])
-                    path = root / f"images_{r}" / f"{seq}.jpg"
-                    data = path.read_bytes()
-                    require(
-                        len(data) == int(row["bytes"]) and data[:2] == b"\xff\xd8",
-                        "Missing JPEG",
-                    )
-                    line = (
-                        f"{hashlib.sha256(data).hexdigest()}  {path.relative_to(root)}"
-                    )
-                    if replay:
-                        require(
-                            sums.readline().rstrip() == line, "Image checksum mismatch"
-                        )
-                    else:
-                        print(line, file=sums)
-                if replay:
-                    require(not sums.readline(), "Unexpected image checksum")
+        # A bound export verifies the JPEGs in the SDK, including direct API use.
+        if cap["images"] and (not replay or bindings is None):
+            try:
+                rec.audit_images(root, r, create=not replay)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
     quality = rec.export_wrist(
-        root, destination, cap, verify_shared_rate=verify_shared_rate
+        root,
+        destination,
+        cap,
+        verify_shared_rate=verify_shared_rate,
+        bindings=bindings,
+        world_anchor_mono_ns=world_anchor_mono_ns,
+        world_anchor_utc_ns=world_anchor_utc_ns,
     )
     for r, q in quality.items():
         if "magnetic" in q:
@@ -822,7 +819,34 @@ def main():
         action="store_true",
         help="Diagnostic replay of paired legacy captures only. Cannot certify synchronization.",
     )
+    parser.add_argument(
+        "--bindings",
+        type=Path,
+        help="Wrist serials, sides and measured T_cam_imu JSON for offline export",
+    )
+    anchor = parser.add_mutually_exclusive_group()
+    anchor.add_argument(
+        "--world-anchor-mono-ns", type=int, help="Recording host MONOTONIC event ns"
+    )
+    anchor.add_argument(
+        "--world-anchor-utc-ns",
+        type=int,
+        help="Event ns already on the recording UTC timeline",
+    )
     args = parser.parse_args()
+    has_anchor = (
+        args.world_anchor_mono_ns is not None or args.world_anchor_utc_ns is not None
+    )
+    if args.bindings is not None or has_anchor:
+        if (
+            args.replay is None
+            or args.verify_shared_rate
+            or args.bindings is None
+            or not has_anchor
+        ):
+            parser.error(
+                "Customer export requires --replay, --bindings and exactly one world anchor. Diagnostic mode is not supported."
+            )
     if args.verify_shared_rate and args.replay is None:
         parser.error("--verify-shared-rate requires --replay")
     if args.replay is not None:
@@ -836,9 +860,17 @@ def main():
         ):
             parser.error("--replay uses the recorded settings only")
         cap = json.loads((args.replay / "capture.json").read_text(encoding="utf8"))
+        bindings = None
+        if args.bindings is not None:
+            bindings = json.loads(args.bindings.read_text(encoding="utf8"))
+            if not isinstance(bindings, dict):
+                parser.error("--bindings requires a JSON object")
         audit(
             args.replay,
             cap,
+            bindings=bindings,
+            world_anchor_mono_ns=args.world_anchor_mono_ns,
+            world_anchor_utc_ns=args.world_anchor_utc_ns,
             destination=args.output,
             verify_shared_rate=args.verify_shared_rate,
         )

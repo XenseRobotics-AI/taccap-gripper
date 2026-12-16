@@ -150,10 +150,33 @@ Linux 采集入口为 `scripts/imu_trace/capture.py`。先编译同目录下的 
 1. `from xense.taccap import imu_recording as rec`。每爪使用一个 rec.ImuWriter，先订阅 on_data_v3，再调用 start_native_imu_v3。回调只入有界队列。先停相机，覆盖末帧后 finish_native_imu，再取消订阅并关闭 writer。写入失败拒收。捕获目录保留原始序号、展开的段内索引、设备轴计数、量程、温度最近值、有效标记、MCU 采样时间及主机到达时间。
 2. 每个设备用 rec.probe_clock 在采集前、中、后记录多组主机单调时间往返区间、MCU 微秒及会话。长测期间约每 10 秒采一组。每组取最低 RTT 的请求中点，按相邻对时点分段换算 MCU 时间。主、从爪独立换算，再与帧和世界锚点共用一个 UTC 偏移。详见下方的时钟质量检查。
 3. rec.export_wrist(source, destination, capture) 流式复核原始计数对应的 SI 值、采样率、队列、首尾、序号回绕及两爪对全部视频时标的覆盖，复读 CSV 后一次发布到新目录。质量文件单列 DRDY 迟到、漏边沿及时间模型修正，需结合动态参考复核。原始目录及其派生目录一并保留，失败段不可补行发布。
-4. 缺省按 master 和 slave 输出。需要左右格式时传 bindings，分别以 master 和 slave 为键，每项包含 serial、camera_serial、side（left 或 right）及实测 T_cam_imu（IMU 到相机，平移单位米，齐次 4×4 矩阵），另传同一主机单调时钟下的 world_anchor_mono_ns。检查两侧唯一性、设备序列号、时钟锁定、偏置匹配、右手旋转和齐次矩阵后输出 imu_umi_left.csv、imu_umi_right.csv 和 metadata.json。世界锚点和视频使用同一 UTC 偏移。只输出腕部范围，不生成头部数据或虚构外参。
+4. 缺省按 master 和 slave 输出。需要左右格式时传 bindings，分别以 master 和 slave 为键，每项包含 serial、camera_serial、side（left 或 right）及实测 T_cam_imu（IMU 到相机，平移单位米，齐次 4×4 矩阵），另传下节的一种世界锚点时间。检查两侧唯一性、设备序列号、时钟锁定、偏置匹配、右手旋转和齐次矩阵后输出 imu_umi_left.csv、imu_umi_right.csv 和 metadata.json。只输出腕部范围，不生成头部数据或虚构外参。
 5. 客户 CSV 固定 time_ns,ax,ay,az,gx,gy,gz。加速度含重力，角速度为 rad/s。使用真实时间戳积分。按设备和滤波配置实测噪声密度、偏置随机游走，按相机组合标定内外参与时间偏移。向 Kalibr、OpenVINS 或 VINS-Fusion 转换时检查轴定义、外参方向和时间偏移符号。不要把本表列顺序直接当成 EuRoC 的角速度在前格式。
 
 运行 scripts/imu_trace/check_offline.py 可验证合成双爪数据。该测试不连接设备，不能代替最高档并发长测及动态标定。
+
+### 世界锚点与左右腕导出
+
+`export_wrist` 和 `reexport_wrist` 在传入左右绑定时必须指定一个真实锚点事件。两种输入互斥，均为整数纳秒。SDK 只转换事件时间，不建立世界坐标系或估计位姿。
+
+| Python 参数 | 回放命令参数 | 数据来源与处理 |
+|---|---|---|
+| `world_anchor_mono_ns` | `--world-anchor-mono-ns` | 事件发生时采集主机同一次启动的 `time.monotonic_ns()`，与视频帧使用同一个 `host_offset_ns` 转成 UTC |
+| `world_anchor_utc_ns` | `--world-anchor-utc-ns` | 已在本段统一 UTC 时间轴上的事件，保留原值。减去本段偏移仅用于校验所属时间窗 |
+
+离线导出不访问设备。准备与本次采集对应的 `bindings.json`，将真实的单调时钟事件值填入环境变量 `ANCHOR_MONO_NS`。输出目录必须尚不存在。
+
+```bash
+python scripts/imu_trace/capture.py --replay "$RECORDING" --output "$NEW_OUTPUT" \
+  --bindings bindings.json --world-anchor-mono-ns "$ANCHOR_MONO_NS"
+```
+
+如果事件已经转换到本段 UTC 时间轴，改用 `--world-anchor-utc-ns "$ANCHOR_UTC_NS"`。Python 可用 `rec.reexport_wrist(source, destination, bindings=bindings, world_anchor_utc_ns=anchor_utc_ns)`。不要在导出时重新取当前时间，也不要默认用视频首帧代替锚点。诊断模式 `--verify-shared-rate` 禁止左右绑定和锚点。
+
+- 有效主机校时点至少两个，读窗与偏移跨度各不超过 1 ms。带锚点导出还要求这些点包围锚点和双腕完整 IMU 时间段，相邻有效点间隔沿用设备校时上限 15 秒。允许锚点早于视频第 0 帧。缺失证据时停止导出，不截断、不补点。
+- MCU 微秒、`CLOCK_MONOTONIC_RAW` 和其他机器的时钟要先转换到上述时间轴。时间窗能拒绝越界或明显错用的值。若两个时间域数值恰好重叠，仅凭整数无法证明事件来源，调用方仍需验证时钟与事件对应关系。
+- `metadata.json` 中 `world_anchor.time_ns` 是最终 UTC。用 `anchor_clock` 回查输入域、原值和单调时间，用 `host_clock` 回查偏移、有效区间、最大间隔及接受和剔除数量。每个 `imu` 条目同时记录设备角色、视频时标文件、IMU 和校时文件。
+- 严格模式的左右导出还要求传输、交换和从爪控制诊断。保留原始目录中的 `derived`，SDK 会核对初次采集记录与质量报告的校验值，再比对六轴、视频时标和已记录磁场的原始文件摘要。没有初次导出的记录标记为 `checked_against_bench=false`。已声明保存图像的记录逐帧核对原目录 JPEG 与清单，输出目录不复制图像。仅有帧时标时无法进行图像回放。
 
 ### 主机调频与时间映射
 

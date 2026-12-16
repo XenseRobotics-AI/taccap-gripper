@@ -2,6 +2,8 @@
 
 import csv
 import json
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -225,13 +227,18 @@ def test_reject(tmp_path, bad):
     assert not (tmp_path / "out").exists()
 
 
-def test_bound_wrist_export(tmp_path):
-    c = make_run(tmp_path)
+def bindings():
     transform = [[1, 0, 0, 0.02], [0, 1, 0, 0], [0, 0, 1, 0.1], [0, 0, 0, 1]]
-    binding = {
+    return {
         r: dict(side=s, serial=r, camera_serial="camera-" + r, T_cam_imu=transform)
         for r, s in (("master", "right"), ("slave", "left"))
     }
+
+
+def test_bound_wrist_export(tmp_path):
+    c = make_run(tmp_path)
+    binding = bindings()
+    transform = binding["master"]["T_cam_imu"]
     dst = tmp_path / "customer"
     with pytest.raises(ValueError):
         rec.export_wrist(tmp_path, dst, c, bindings=binding)
@@ -246,8 +253,219 @@ def test_bound_wrist_export(tmp_path):
     transform[0][0] = -1
     with pytest.raises(ValueError):
         rec.export_wrist(
-            tmp_path, tmp_path / "other", c, bindings=binding, world_anchor_mono_ns=MONO
+            tmp_path,
+            tmp_path / "other",
+            c,
+            bindings=binding,
+            world_anchor_mono_ns=MONO + 2_000_000,
         )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        dict(world_anchor_mono_ns=UTC + 2_000_000),
+        dict(world_anchor_mono_ns=-1),
+        dict(world_anchor_mono_ns=True),
+        dict(world_anchor_mono_ns=float(MONO)),
+        dict(world_anchor_mono_ns=MONO // 1000),
+        dict(world_anchor_mono_ns=MONO - 1),
+        dict(world_anchor_mono_ns=MONO + 100_000_001),
+        dict(world_anchor_utc_ns=MONO + 2_000_000),
+        dict(world_anchor_utc_ns=UTC // 1_000_000),
+        dict(world_anchor_utc_ns=2**63),
+        dict(world_anchor_utc_ns=UTC, world_anchor_mono_ns=MONO),
+    ],
+)
+def test_wrong_anchor_domain_or_recording_never_published(tmp_path, kwargs):
+    c = make_run(tmp_path)
+    dst = tmp_path / "invalid"
+    with pytest.raises(ValueError, match="anchor"):
+        rec.export_wrist(tmp_path, dst, c, bindings=bindings(), **kwargs)
+    assert not dst.exists()
+
+
+def test_same_event_two_domains_no_double_offset(tmp_path):
+    c = make_run(tmp_path)
+    c["host_raw_clock"] = [[MONO, 42, 100], [MONO + 100_000_000, 100_000_042, 100]]
+    (tmp_path / "capture.json").write_text(json.dumps(c))
+    # A real event can precede video frame 0. Preserve the exact integer ns.
+    delta = 1_050_003
+    for domain, base in (("mono", MONO), ("utc", UTC)):
+        dst = tmp_path / domain
+        rec.reexport_wrist(
+            tmp_path,
+            dst,
+            bindings=bindings(),
+            **{f"world_anchor_{domain}_ns": base + delta},
+        )
+        m = json.loads((dst / "metadata.json").read_text())
+        assert m["scope"] == "wrists_only"
+        assert m["world_anchor"] == {"time_ns": UTC + delta}
+        assert m["anchor_clock"]["input_ns"] == base + delta
+        assert m["anchor_clock"]["mono_ns"] == MONO + delta
+        assert m["host_clock"]["offset_ns"] == m["host_offset_ns"] == UTC - MONO
+        assert m["host_clock"]["accepted"] == 2
+        for label, role in (("umi_left", "slave"), ("umi_right", "master")):
+            item = m["imu"][label]
+            assert item["role"] == role
+            assert item["video_timestamps"] == f"video_{label}_timestamps.csv"
+            with (dst / item["video_timestamps"]).open() as frames:
+                assert int(next(csv.DictReader(frames))["time_ns"]) == UTC + 1_100_000
+            with (dst / item["file"]).open() as samples:
+                reader = csv.DictReader(samples)
+                assert reader.fieldnames == ["time_ns", *rec.AXES]
+                assert int(next(reader)["time_ns"]) == UTC + 1_000_010
+    for p in (tmp_path / "mono").glob("*.csv"):
+        assert p.read_bytes() == (tmp_path / "utc" / p.name).read_bytes()
+    with pytest.raises(ValueError, match="diagnosis only"):
+        rec.reexport_wrist(
+            tmp_path, tmp_path / "bad", verify_shared_rate=True, world_anchor_utc_ns=UTC
+        )
+
+
+@pytest.mark.parametrize("fault", ["late", "early", "gap", "wide", "wrong_epoch"])
+def test_bound_export_requires_trusted_host_coverage(tmp_path, fault):
+    c = make_run(tmp_path)
+    probes = c["host_clock"]
+    if fault == "late":
+        probes[0] = [MONO + 1_100_000, UTC + 1_100_000, 10]
+    if fault == "early":
+        probes[-1] = [MONO + 3_600_000, UTC + 3_600_000, 10]
+    if fault == "gap":
+        probes[-1] = [MONO + 16_000_000_000, UTC + 16_000_000_000, 10]
+    if fault == "wide":
+        probes.insert(1, [MONO + 2_500_000, UTC + 2_500_000, 10])
+        probes[-1][2] = 1_000_001
+    if fault == "wrong_epoch":
+        for p in probes:
+            p[0] += 10**9
+    with pytest.raises(ValueError, match="UTC|anchor"):
+        rec.export_wrist(
+            tmp_path,
+            tmp_path / "bad",
+            c,
+            bindings=bindings(),
+            world_anchor_mono_ns=MONO + 2_000_000,
+        )
+    assert not (tmp_path / "bad").exists()
+
+
+@pytest.mark.parametrize(
+    "fault", ["side", "serial", "camera_serial", "matrix", "missing"]
+)
+def test_bound_export_validates_both_bindings(tmp_path, fault):
+    c = make_run(tmp_path)
+    b = bindings()
+    if fault == "matrix":
+        b["slave"]["T_cam_imu"][1][1] = True
+    elif fault == "missing":
+        del b["slave"]["camera_serial"]
+    else:
+        b["master"][fault] = b["slave"][fault]
+    with pytest.raises(ValueError):
+        rec.export_wrist(
+            tmp_path,
+            tmp_path / "bad",
+            c,
+            bindings=b,
+            world_anchor_mono_ns=MONO + 2_000_000,
+        )
+    assert not (tmp_path / "bad").exists()
+
+
+def test_customer_replay_compares_archived_capture_and_raw_files(tmp_path):
+    cap = make_run(tmp_path)
+    rec.export_wrist(tmp_path, tmp_path / "derived", cap)
+    dst = tmp_path / "out"
+
+    def publish():
+        rec.export_wrist(
+            tmp_path, dst, cap, bindings=bindings(), world_anchor_utc_ns=UTC + 2_000_003
+        )
+
+    cap["host_clock"][1][1] += 1
+    with pytest.raises(ValueError, match="original bench"):
+        publish()
+    cap["host_clock"][1][1] -= 1
+    raw = tmp_path / "raw_slave.csv"
+    raw.write_bytes(raw.read_bytes().replace(b"26.5", b"26.6"))
+    with pytest.raises(ValueError, match="raw_sha256"):
+        publish()
+    assert not dst.exists() and not list(tmp_path.glob(".imu-*"))
+    (tmp_path / "derived/quality.json").write_text("{}")
+    with pytest.raises(ValueError, match="bench checksum"):
+        publish()
+
+
+def test_customer_checks_image_manifest_without_cli(tmp_path):
+    cap = make_run(tmp_path)
+    cap["images"] = True
+    for role in ("master", "slave"):
+        images = tmp_path / f"images_{role}"
+        images.mkdir()
+        for seq in (0, 1):
+            (images / f"{seq}.jpg").write_bytes(b"\xff\xd8" + bytes(98))
+        rec.audit_images(tmp_path, role, create=True)
+    kw = dict(bindings=bindings(), world_anchor_utc_ns=UTC + 2_000_000)
+    q = rec.export_wrist(tmp_path, tmp_path / "ok", cap, **kw)
+    assert q["slave"]["images_sha256"] == rec._sha(tmp_path / "images_slave.sha256")
+    (tmp_path / "images_slave/1.jpg").write_bytes(b"\xff\xd8" + bytes(97) + b"x")
+    with pytest.raises(ValueError, match="Image checksum"):
+        rec.export_wrist(tmp_path, tmp_path / "bad", cap, **kw)
+    assert not (tmp_path / "bad").exists()
+
+
+def test_customer_rejects_invalid_temperature_and_new_control_miss(tmp_path):
+    cap = make_run(tmp_path)
+    kw = dict(bindings=bindings(), world_anchor_mono_ns=MONO + 2_000_000)
+    cap["slave"]["control_before"] = {"deadline_miss_count": 3}
+    cap["slave"]["control_after"] = {"deadline_miss_count": 4}
+    with pytest.raises(ValueError, match="control"):
+        rec.export_wrist(tmp_path, tmp_path / "bad", cap, **kw)
+    cap["slave"]["control_after"]["deadline_miss_count"] = 3
+    raw = tmp_path / "raw_master.csv"
+    raw.write_bytes(raw.read_bytes().replace(b"26.5", b"nan"))
+    with pytest.raises(ValueError, match="temperature"):
+        rec.export_wrist(tmp_path, tmp_path / "bad", cap, **kw)
+    assert not (tmp_path / "bad").exists()
+
+
+def test_customer_cli_is_offline_and_requires_complete_inputs(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[2] / "scripts/imu_trace")
+    )
+    import capture
+
+    c = make_run(tmp_path)
+    c.update(images=False, seconds=0.002)
+    c["slave"]["control_before"] = c["slave"]["control_after"] = {
+        "deadline_miss_count": 0
+    }
+    (tmp_path / "capture.json").write_text(json.dumps(c))
+    path = tmp_path / "bindings.json"
+    path.write_text(json.dumps(bindings()))
+    dst = tmp_path / "cli"
+    base = ["capture.py", "--output", str(dst), "--bindings", str(path)]
+    replay = ["--replay", str(tmp_path)]
+    utc = ["--world-anchor-utc-ns", str(UTC + 2_000_001)]
+    mono = ["--world-anchor-mono-ns", str(MONO + 2_000_001)]
+    for args in (
+        utc,
+        replay,
+        replay + utc + mono,
+        replay + utc + ["--verify-shared-rate"],
+    ):
+        monkeypatch.setattr(sys, "argv", base + args)
+        with pytest.raises(SystemExit) as err:
+            capture.main()
+        assert err.value.code == 2 and not dst.exists()
+    monkeypatch.setattr(sys, "argv", base + replay + utc)
+    capture.main()
+    assert (
+        json.loads((dst / "metadata.json").read_text())["world_anchor"]["time_ns"]
+        == UTC + 2_000_001
+    )
 
 
 def test_writer_failure_visible(tmp_path):
@@ -688,6 +906,14 @@ def test_strict_dual_capture_and_guard(tmp_path):
     q = rec.export_wrist(tmp_path, tmp_path / "ok", c)
     assert q["slave"]["guard_trace"]["checks"] == 17
     assert q["slave"]["capture_trace"]["paired"] == 4
+    with pytest.raises(ValueError, match="transport_before"):
+        rec.export_wrist(
+            tmp_path,
+            tmp_path / "customer",
+            c,
+            bindings=bindings(),
+            world_anchor_mono_ns=MONO + 2_000_000,
+        )
     for role in ("master", "slave"):
         info = c[role]
         for key in ("guard_trace", "pair_trace", "capture_trace"):
