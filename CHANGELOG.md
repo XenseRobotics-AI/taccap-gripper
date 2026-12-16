@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Measure overlapping Allan variance per SI axis and reject unsupported
+  white noise and bias random walk fits in Python.
+- Add opt-in, session-bound gyro bias tracking with external rest confirmation,
+  innovation and uncertainty checks, and a separate estimate for motion.
+- Require original validation evidence for fitted magnetic corrections and
+  for session biases used with magnetic heading. Python and C++ now check
+  slower field rotation and reject faulty cached observations. See the
+  [fusion and validation guide](docs/IMU_FUSION.md).
+
 - Check calibration candidates and read back saved and active records with
   `Calibration.commit_verified`. Reconcile lost responses and check persistence
   across restarts with the read-only `verify_persistence` method.

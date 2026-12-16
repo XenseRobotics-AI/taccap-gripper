@@ -79,27 +79,33 @@ def capture(g, state, profile, d, kind, seconds, cancel):
     return result
 
 
-def monitor(g, cancel, emit, *, field_ut=None):
+def monitor(g, cancel, emit, *, field_ut=None, magnetic_calibration=None):
     """emit(sample, rotation, mode, reason, mask, corrected_a, corrected_w). Relative heading."""
     state = Calibration(g.imu).read()
     model = state.saved.model
     profile, d = model.settings()
-    _require(field_ut is None or state.flags & 4, "invalid magnetometer record")
+    if field_ut is not None:
+        from .imu_magnetic import check_device_field
+
+        _require(magnetic_calibration is None, "duplicate magnetic calibration")
+        check_device_field(state)
+    magnetic = field_ut is not None or magnetic_calibration is not None
     with _stream(g, state, profile, d) as (trace, take):
         pose = Attitude(
             state.uid,
             trace,
             field_ut=field_ut,
+            magnetic_calibration=magnetic_calibration,
             residual=model if model.flags & 6 else None,
         )
         poll = display = 0
         fields = deque(maxlen=32)
         accepted = 0
-        reason = "mag disabled" if not field_ut else "waiting for field"
+        reason = "mag disabled" if not magnetic else "waiting for field"
         while not cancel.is_set():
             row = take()
             now = row.mcu_timestamp_us
-            if field_ut and monotonic() >= poll:
+            if magnetic and monotonic() >= poll:
                 fields.append(g.imu.read_config(trace.generation))
                 poll = monotonic() + 0.009
             mag = None
@@ -107,7 +113,7 @@ def monitor(g, cancel, emit, *, field_ut=None):
                 mag = fields.popleft()
             rotation = pose.feed(row, mag)
             if pose.mode == "9axis":
-                accepted = now
+                accepted = pose.mag_us
             if pose.reason != "no new field":
                 reason = pose.reason
                 if pose.mode != "9axis":

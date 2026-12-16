@@ -122,3 +122,57 @@ expected = cal.device_record(state, trace)
 ```
 
 归档行如带有会话或代次，也会逐条核对。原生 MagSample 没有这两个字段，采集方应确保两段输入来自同一次开流。设备记录要求 UID、角色、会话、开流代次、芯片偏移和配置匹配，并检查复测残差与浮点量化后的矩阵增益。获取独立的环境和姿态复测证据之后，再按[标定管理](IMU_MANAGEMENT.md)单独选择 MAG 组，使用同一份 `expected` 暂存、验证并显式提交。写入设备后只对原始计数应用一次校正。禁止对已经校正的快照重复补偿。
+
+## 单轴重叠 Allan 方差与随机误差
+
+使用 [AllanTools 的重叠定义](https://allantools.readthedocs.io/en/latest/functions.html)和 [Kalibr 的连续时间模型](https://github.com/ethz-asl/kalibr/wiki/IMU-Noise-Model)。传入等间隔近似成立的连续静置段，单位为 m/s² 或 rad/s。先核查序号回绕、时间间隔、原始计数饱和、配置和封口。按样本跨度计算实际频率，禁止把不同会话、跳号或剔除异常后的片段拼起来。
+
+```python
+import numpy as np
+from xense.taccap.imu_noise import overlapping_allan, fit_noise
+
+rate = (len(t_us) - 1) * 1e6 / (int(t_us[-1]) - int(t_us[0]))
+points = overlapping_allan(gx_radps, rate, np.geomspace(1 / rate, 128, 80))
+white = fit_noise([p for p in points if 0.02 <= p.tau_s <= 0.2], kind="white")
+walk = fit_noise([p for p in points if 16 <= p.tau_s <= 128], kind="walk")
+```
+
+示例时间带需要按滤波带宽和记录长度复核。每个平均时间取整到 m 个样本。方差为相邻两个 m 点均值之差的平方平均值除以二，滑步为一个样本。每点有 N−2m+1 个重叠对，不能据此计算独立置信区间。拟合至少要求 5 点、约四倍跨度、各点不少于 20 个不重叠块。双对数斜率偏离目标超过 0.1 或自然对数残差 RMS 超过 0.08 时，coefficient 为 None。输入支持不足会抛出 ValueError。
+
+白噪声在斜率 −1/2 区间按 σ(τ)√τ 估计，偏置随机游走在 +1/2 区间按 σ(τ)√(3/τ) 估计。整段与独立分段分别检查。无稳定斜率时不得用零值、曲线最低点或滤波器调参值代填。静置下的估计只适用于对应设备、量程、带宽和环境。
+
+## 只在外部确认静置时更新陀螺零偏
+
+可选的 Python 主机端算法，参考 [OpenVINS 静止约束](https://docs.openvins.com/update-zerovelocity.html)和 [VQF 的静置偏置估计及磁干扰拒绝](https://vqf.readthedocs.io/en/latest/ref_cpp_params.html)。算法按轴维护方差，未实现完整导航滤波器。低速匀转与偏置可能产生相同的读数，confirmed_stationary 默认关闭。仅凭加速度模长接近重力无法确认静止。
+
+```python
+from xense.taccap.imu_bias import DynamicGyroBias
+from xense.taccap.imu_fusion import Attitude, SessionGyroBias
+
+seed = SessionGyroBias.fit(asset_id, trace, first_15s, confirmed_stationary=fixture_locked)
+checked, audit = seed.qualify(
+    asset_id, trace, next_30s, confirmed_stationary=fixture_locked,
+    max_net_deg=0.03, max_peak_deg=0.05,
+)
+tracker = DynamicGyroBias(
+    asset_id, trace, checked, density=noise_xyz, process_noise=prior_xyz
+)
+pose = Attitude(asset_id, trace, dynamic_bias=tracker)
+for row, verified_rest in subsequent_rows:
+    rotation = pose.feed(row, confirmed_stationary=verified_rest)
+    log(row.seq, pose.corrected_gyro, tracker.bias_radps, tracker.sigma_radps,
+        tracker.reason, tracker.innovation_squared, tracker.updates, tracker.rejections)
+```
+
+- density 是三轴白噪声密度，单位 rad/s/√Hz。process_noise 为三轴偏置过程噪声假设，单位 rad/s²/√Hz。两个向量均需显式给出且每项大于零。记录模型来源与调参版本，估计标准差只在该模型下成立。
+- 每个时间步按 P ← P + q²Δt 预测。连续确认满一秒才处理一个不重叠窗口。检查加速度、角速度、温度及残差。观测方差取密度平方除以时长和样本均值经验方差中的较大者。三轴归一化创新平方和大于 11.345 时拒绝。更新仅影响后续样本，不回填、不锁零或重置角度。
+- 静置期间使用快速估计。退出静置或窗口被拒绝时，停止学习并使用最近连续 15 至 30 个合格窗口均值的平均值。窗口不足时保留之前的稳定估计，首次为 seed。切换不会降低方差。任一轴估计标准差超过 0.05 °/s、温度偏离初始值超过 1 °C、时间或配置异常都会使跟踪器失效。重新确认静止后重建。设备在运动中不能依赖此机制观测绝对航向。
+- 也可只调用 tracker.feed 获取校正角速度。同一条数据不能再送给使用该跟踪器的 Attitude。禁止叠加其他扣偏模型。未通过独立复测的 seed 只可用于六轴诊断，不能与磁场联合使用。实时静置辅助结果须与禁用学习的独立复测分别报告。
+
+## 磁场标定可信度与运行时隔离
+
+推荐向 Attitude 或 imu_live.monitor 传入 magnetic_calibration，使用同一设备、构建、量程和芯片偏移下通过两次独立扫姿的 MagneticCalibration.fit 原对象。训练与复测至少各含 120 和 60 个不同的三轴计数。复测中至少一半为训练未出现过的不同计数。覆盖、场强残差、状态、时序和身份检查均要通过。模型只用于未扣偏的 mag_raw。参数复制或修改后须重新验证，内存中的验证记录用于防误用，不提供数字签名。设备写入另有同一会话和代次要求。
+
+旧版 field_ut 入口保留给调用方已独立验证的设备补偿和本地场强。实时监控还会检查保存与运行参数一致、无候选事务、磁矩阵对称及增益范围。低层 Python 和 C++ 入口没有工装或设备存储信息，不能自行证明外部参考有效。没有证据时省略磁场参数，保留六轴输出。
+
+两种语言在 100 ms 检查之外，保留约 2 秒的观测历史，最多 512 个样本。从比较航向中扣除观测时刻已施加的磁航向修正，避免磁场缓慢旋转时自身反馈掩盖变化。相对历史起点超过 3°，或相对初始竖直占比变化超过 0.06、场强变化超过参考值的 8% 时停止磁修正。相同时间戳上的错误状态也中断连续合格计数，失效观测不得重复接纳。恢复仍需 5 个新观测。观测时刻取 MCU 读数时间。恒定错误场、足够慢的变化和独立方向参考缺失仍可能影响航向。

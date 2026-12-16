@@ -201,3 +201,29 @@ TEST(ImuAttitude, RequiresStableStrengthBeforeFirstLock) {
         EXPECT_EQ(pose.feed(s, &m).magnetic, i >= 24) << i;
     }
 }
+
+TEST(ImuAttitude, RejectsSlowMagneticRotationAndFaultyCachedStatus) {
+    tx::ImuAttitude pose(7, 42, 50);
+    tx::ImuSampleV3 s{};
+    s.boot_session_id = 7;
+    s.valid_flag = 3;
+    s.timestamp_valid = s.timestamp_is_64bit = true;
+    s.accel_mps2[2] = 9.80665f;
+    tx::ImuReadback m{};
+    m.session = 7;
+    m.generation = 42;
+    for (int i = 0; i < 620; ++i) {
+        s.mcu_timestamp_us = m.sample_us = 10000 * (i + 1);
+        m.mag_us = i == 10 ? m.sample_us - 10000 : m.sample_us;
+        m.mag_status = i == 10 ? 3 : 1;
+        s.seq = i;
+        double angle = i < 610 ? std::clamp((i - 50) * 0.05, 0., 12.) : 0.;
+        double h = angle * 3.141592653589793 / 180;
+        m.mag_uT = {float(40 * std::cos(h)), float(-40 * std::sin(h)), 30};
+        auto p = pose.feed(s, &m);
+        if (i >= 10 && i <= 15)
+            EXPECT_EQ(p.magnetic, i == 15);
+        if (i >= 120)
+            EXPECT_EQ(p.magnetic, i >= 614) << i;
+    }
+}

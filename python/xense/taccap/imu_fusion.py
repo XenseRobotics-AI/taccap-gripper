@@ -1,4 +1,4 @@
-"""Opt-in V3 attitude in device axes. No edits to raw samples or automatic bias learning.
+"""Opt-in V3 attitude in device axes. No edits to raw samples or autonomous stationary detection.
 
 Use one instance per verified stream, from a consumer thread. Snapshots are
 already hard/soft iron corrected. A MagBatch or the cached prefix is not a
@@ -11,7 +11,7 @@ import math
 import os
 import tempfile
 from collections import deque
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -147,6 +147,25 @@ class SessionGyroBias:
     temperature_c: float
     bias_radps: tuple
     holdout_end: tuple | None = None
+    _accepted: tuple = field(default=(), init=False, repr=False, compare=False)
+
+    def _snapshot(self):
+        return (
+            self.identity,
+            self.session,
+            self.generation,
+            self.first_us,
+            self.last_us,
+            self.last_seq,
+            self.count,
+            self.temperature_c,
+            self.bias_radps,
+            self.holdout_end,
+        )
+
+    @property
+    def qualified(self):
+        return self.holdout_end is not None and self._accepted == self._snapshot()
 
     @classmethod
     def fit(cls, device_id, trace, rows, *, confirmed_stationary):
@@ -205,7 +224,9 @@ class SessionGyroBias:
             "stationary holdout exceeds drift limits",
         )
         end = rows[-1]
-        return replace(self, holdout_end=(end.mcu_timestamp_us, end.seq)), report
+        checked = replace(self, holdout_end=(end.mcu_timestamp_us, end.seq))
+        object.__setattr__(checked, "_accepted", checked._snapshot())
+        return checked, report
 
     def validate(self, device_id, trace, rows, *, confirmed_stationary):
         """Measure a disjoint holdout. Return SI diagnostics without changing the fit."""
@@ -367,18 +388,45 @@ class Attitude:
         field_ut=None,
         residual=None,
         stationary_bias=None,
+        dynamic_bias=None,
         magnetic_calibration=None,
     ):
         key = binding(device_id, trace)
         _require(model is None or model.identity == key, "thermal identity mismatch")
-        self.magnetic_calibration = magnetic_calibration
+        self._magnetic_calibration = magnetic_calibration
         if magnetic_calibration is not None:
             _require(
                 magnetic_calibration.identity == key and field_ut is None,
                 "magnetic identity or duplicate field reference",
             )
+            from .imu_magnetic import MagneticCalibration
+
+            _require(
+                type(magnetic_calibration) is MagneticCalibration,
+                "expected a validated magnetic sweep",
+            )
+            magnetic_calibration.check_quality(key)
             field_ut = magnetic_calibration.field_ut
         _require(field_ut is None or 20 <= field_ut <= 75, "invalid reference field")
+        self.dynamic_bias = dynamic_bias
+        if dynamic_bias is not None:
+            from .imu_bias import DynamicGyroBias
+
+            _require(
+                isinstance(dynamic_bias, DynamicGyroBias)
+                and model is None
+                and residual is None
+                and stationary_bias is None,
+                "duplicate or invalid gyro compensation",
+            )
+            dynamic_bias.seed._bind(key, trace)
+        seed = stationary_bias if dynamic_bias is None else dynamic_bias.seed
+        _require(
+            field_ut is None
+            or seed is None
+            or (type(seed) is SessionGyroBias and seed.qualified),
+            "unqualified session bias for magnetic fusion",
+        )
         self.stationary_bias = stationary_bias
         if stationary_bias is not None:
             _require(model is None and residual is None, "duplicate gyro compensation")
@@ -405,12 +453,18 @@ class Attitude:
         self.trace, self.model, self.field = trace, model, field_ut
         self.reset()
 
+    @property
+    def magnetic_calibration(self):
+        return self._magnetic_calibration
+
     def reset(self):
         self.last = self.rotation = self.heading = self.dip = None
         self.history = deque(maxlen=64)
         self.mag_us = self.streak = 0
         self.trusted_field = None
         self._field_history = deque(maxlen=32)
+        self._yaw_applied = 0.0
+        self._independent = deque(maxlen=512)
         self.mode = "initializing"
         self.thermal = False
         self.reason = "no observation"
@@ -450,11 +504,19 @@ class Attitude:
         """Relative world acceleration using standard gravity, for derived output only."""
         return self._rotation() @ self.corrected_accel - [0, 0, 9.80665]
 
-    def feed(self, sample, snapshot=None):
+    def feed(self, sample, snapshot=None, *, confirmed_stationary=False):
         try:
             a, w = _sample(sample, self.trace)
             dt = _interval(self.last, sample) if self.last else 0.0
             now = sample.mcu_timestamp_us
+            if self.dynamic_bias is not None:
+                _require(
+                    self.trace.generation == self.dynamic_bias.seed.generation,
+                    "stream changed",
+                )
+                w = self.dynamic_bias.feed(
+                    sample, confirmed_stationary=confirmed_stationary
+                )
             if self.stationary_bias is not None:
                 b = self.stationary_bias
                 elapsed = (
@@ -498,22 +560,30 @@ class Attitude:
             else:
                 if use_accel:
                     w = w + 2 * np.cross(a / norm, self.rotation[2])
-                self.history.append((self.last[0], now, self.rotation, w))
+                self.history.append(
+                    (self.last[0], now, self.rotation, w, self._yaw_applied)
+                )
                 self.rotation = self.rotation @ _step(w * dt)
             self.last = now, sample.seq
             self.mode = "6axis" if use_accel else "gyro"
             self.reason = self._field(snapshot, now, use_accel)
             return self.rotation.copy()
         except (ValueError, TypeError, AttributeError, OverflowError):
+            if self.dynamic_bias is not None:
+                self.dynamic_bias._invalidate()
             self.reset()
             raise
 
     def _field(self, mag, now, gravity_ok):
         if self.field is None:
             return "mag disabled"
-        if mag is None or mag.mag_us == self.mag_us:
-            if now - self.mag_us > 30000:
+        if mag is None:
+            if not gravity_ok:
                 self.streak = 0
+                return "mag status or dynamics"
+            if self.mag_us and now - self.mag_us > 30000:
+                self.streak = 0
+                return "mag stale"
             return "no new field"
         if (
             mag.session != self.trace.session
@@ -524,18 +594,22 @@ class Attitude:
         ):
             self.streak = 0
             return "mag time or session"
+        if not gravity_ok or mag.mag_status not in (0, 1):
+            self.mag_us = mag.mag_us
+            self.streak = 0
+            return "mag status or dynamics"
+        if mag.mag_us == self.mag_us:
+            return "no new field"
         elapsed = mag.mag_us - self.mag_us
         self.mag_us = mag.mag_us
         if elapsed > 30000:
             self.streak = 0
-        if mag.mag_status not in (0, 1) or not gravity_ok:
-            self.streak = 0
-            return "mag status or dynamics"
         # Compare at the observation instant. Using the current rotation
         # would create a spurious heading error proportional to angular speed.
+        applied = self._yaw_applied
         aligned = self.rotation if mag.mag_us == now else None
         if aligned is None:
-            for start, end, before, rate in reversed(self.history):
+            for start, end, before, rate, applied in reversed(self.history):
                 if start <= mag.mag_us <= end:
                     aligned = before @ _step(rate * ((mag.mag_us - start) * 1e-6))
                     break
@@ -576,12 +650,22 @@ class Attitude:
         # Compare with the last 100 ms of accepted observations. Only advance
         # the window on acceptance, so a sustained ramp cannot age out the
         # pre-disturbance reference while the filter is requalifying.
-        if self.dip is None and (
+        if (
             abs(dip - self.candidate_dip) > 0.06
             or abs(strength - self.candidate_strength) > 0.08 * self.field
         ):
             self.streak = 0
-            return "unstable initial field"
+            return (
+                "unstable initial field" if self.dip is None else "magnetic disturbance"
+            )
+        # Subtract yaw feedback at the observation instant. Otherwise a slow
+        # field rotation can look stationary after it has steered the pose.
+        independent = heading - applied
+        if self._independent and abs(
+            math.remainder(independent - self._independent[0][1], 2 * math.pi)
+        ) > math.radians(3):
+            self.streak = 0
+            return "magnetic disturbance"
         for stamp, (h, d, n) in self._field_history:
             if (
                 abs(math.remainder(heading - h, 2 * math.pi)) > math.radians(5)
@@ -603,10 +687,14 @@ class Attitude:
         self._field_history.append((self.mag_us, self.trusted_field))
         while self.mag_us - self._field_history[0][0] > 100_000:
             self._field_history.popleft()
+        self._independent.append((self.mag_us, independent))
+        while self.mag_us - self._independent[0][0] > 2_000_000:
+            self._independent.popleft()
         # Apply yaw only. Rate limit after disturbance, never replay stale values.
         correction = (
             np.clip(err * 0.8, -math.radians(2), math.radians(2)) * elapsed * 1e-6
         )
+        self._yaw_applied += correction
         self.rotation = _step([0.0, 0.0, correction]) @ self.rotation
         self.mode = "9axis"
         return "accepted"

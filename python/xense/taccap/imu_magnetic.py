@@ -4,7 +4,7 @@ All rows in both intervals are checked. No trimming, device writes, or inference
 of the absolute field strength or sensor-to-IMU mounting rotation.
 """
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -40,7 +40,12 @@ def _measurements(rows, minimum, trace):
                 and 0 < row.time_us - rows[i - 1].time_us <= 30000,
                 "discontinuous magnetic observations",
             )
-    return np.array([_raw(s.raw) for s in rows])
+    data = np.array([_raw(s.raw) for s in rows])
+    _require(
+        len(np.unique(data, axis=0)) >= minimum // 2,
+        "insufficient distinct magnetic observations",
+    )
+    return data
 
 
 def _fit(samples, field):
@@ -97,6 +102,35 @@ class MagneticCalibration:
     validation_peak_ut: float
     session: int = 0
     generation: int = 0
+    _evidence: tuple = field(default=(), init=False, repr=False, compare=False)
+
+    def _snapshot(self):
+        return (
+            self.identity,
+            self.session,
+            self.generation,
+            self.field_ut,
+            self.hard_iron_ut,
+            self.soft_iron_row_major,
+            self.validation_rms_ut,
+            self.validation_peak_ut,
+        )
+
+    def check_quality(self, identity):
+        """Only use the immutable result of two accepted sweeps, never reconstructed fields."""
+        _require(
+            self.identity == identity and self._evidence == self._snapshot(),
+            "missing or altered magnetic validation",
+        )
+        _require(
+            20 <= self.field_ut <= 75
+            and 0
+            <= self.validation_rms_ut
+            <= self.validation_peak_ut
+            <= 0.1 * self.field_ut
+            and self.validation_rms_ut <= 0.03 * self.field_ut,
+            "invalid magnetic holdout",
+        )
 
     @classmethod
     def fit(cls, device_id, trace, training, validation, *, field_ut, confirmed_clean):
@@ -115,13 +149,13 @@ class MagneticCalibration:
         )
         known = {tuple(s.raw) for s in training}
         _require(
-            sum(tuple(s.raw) not in known for s in validation) >= len(validation) / 2,
+            len({tuple(s.raw) for s in validation} - known) >= len(validation) / 2,
             "reused training observations",
         )
         hard, soft = _fit(x, field_ut)
         _validate(x, field_ut, hard, soft)
         rms, peak = _validate(hold, field_ut, hard, soft)
-        return cls(
+        model = cls(
             key,
             float(field_ut),
             tuple(map(float, hard)),
@@ -131,6 +165,10 @@ class MagneticCalibration:
             trace.session,
             trace.generation,
         )
+
+        # A dataclass copy with changed fields does not inherit this receipt.
+        object.__setattr__(model, "_evidence", model._snapshot())
+        return model
 
     def device_record(self, state, trace):
         """Prepare only. The caller retains the source trace and controls all I/O."""
@@ -144,30 +182,14 @@ class MagneticCalibration:
             "stale magnetic fit or inconsistent device state",
         )
         state.check_trace(trace)
-        _require(
-            20 <= self.field_ut <= 75
-            and 0
-            <= self.validation_rms_ut
-            <= self.validation_peak_ut
-            <= 0.1 * self.field_ut
-            and self.validation_rms_ut <= 0.03 * self.field_ut,
-            "invalid magnetic holdout",
-        )
+        self.check_quality(binding(state.uid, trace))
         target = replace(
             state.saved,
             hard_iron_ut=self.hard_iron_ut,
             soft_iron_row_major=self.soft_iron_row_major,
         )
         target = Record.decode(target.encode(ALL))
-        soft = np.reshape(target.soft_iron_row_major, (3, 3))
-        gains = np.linalg.eigvalsh(soft)
-        _require(
-            np.allclose(soft, soft.T, atol=1e-6, rtol=0)
-            and gains[0] >= 0.5
-            and gains[-1] <= 2
-            and gains[-1] <= 3 * gains[0],
-            "unsafe device magnetic gain",
-        )
+        _check_gain(target)
         return target
 
     def correct_counts(self, counts):
@@ -175,3 +197,29 @@ class MagneticCalibration:
         return np.reshape(self.soft_iron_row_major, (3, 3)) @ (
             _raw(counts) - self.hard_iron_ut
         )
+
+
+def _check_gain(record):
+    soft = np.reshape(record.soft_iron_row_major, (3, 3))
+    _require(
+        np.isfinite(soft).all() and np.allclose(soft, soft.T, atol=1e-6, rtol=0),
+        "unsafe device magnetic matrix",
+    )
+    gains = np.linalg.eigvalsh(soft)
+    _require(
+        gains[0] >= 0.5 and gains[-1] <= 2 and gains[-1] <= 3 * gains[0],
+        "unsafe device magnetic gain",
+    )
+
+
+def check_device_field(state):
+    """Structural check only. A legacy field reference still requires independent validation."""
+    _require(
+        state.flags & 7 == 5
+        and not state.candidate
+        and state.active == state.saved
+        and state.active.valid,
+        "invalid magnetometer record",
+    )
+    state.active.encode(ALL)
+    _check_gain(state.active)
