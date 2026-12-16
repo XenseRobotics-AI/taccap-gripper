@@ -104,6 +104,9 @@ class MagneticCalibration:
     generation: int = 0
     _evidence: tuple = field(default=(), init=False, repr=False, compare=False)
 
+    _fit_counts: tuple = field(default=(), init=False, repr=False, compare=False)
+    _last_observation: tuple = field(default=(), init=False, repr=False, compare=False)
+
     def _snapshot(self):
         return (
             self.identity,
@@ -114,6 +117,8 @@ class MagneticCalibration:
             self.soft_iron_row_major,
             self.validation_rms_ut,
             self.validation_peak_ut,
+            self._last_observation,
+            self._fit_counts,
         )
 
     def check_quality(self, identity):
@@ -166,7 +171,16 @@ class MagneticCalibration:
             trace.generation,
         )
 
+        # Retain distinct codes so a later evaluation cannot replay the
+        # training or holdout sweeps under fresh timestamps.
+        known.update(tuple(s.raw) for s in validation)
+        object.__setattr__(model, "_fit_counts", tuple(sorted(known)))
         # A dataclass copy with changed fields does not inherit this receipt.
+        object.__setattr__(
+            model,
+            "_last_observation",
+            (int(validation[-1].time_us), int(validation[-1].index)),
+        )
         object.__setattr__(model, "_evidence", model._snapshot())
         return model
 
@@ -223,3 +237,171 @@ def check_device_field(state):
     )
     state.active.encode(ALL)
     _check_gain(state.active)
+
+
+@dataclass(frozen=True)
+class FieldSweep:
+    """Trace and paired external vectors in device coordinates and the MCU clock."""
+
+    device_id: str
+    trace: object
+    rows: object
+    reference_us: object
+    reference_ut: object
+
+
+@dataclass(frozen=True)
+class FieldCheck:
+    condition: str
+    session: int
+    generation: int
+    max_skew_us: int
+    first_us: int
+    last_us: int
+    count: int
+    rms_ut: float
+    peak_ut: float
+    rms_deg: float
+    peak_deg: float
+    mean_error_ut: tuple
+    passed: bool
+
+
+@dataclass(frozen=True)
+class MagneticSurvey:
+    """Independent field-vector checks per gripper. Does not write or drive hardware."""
+
+    calibration: MagneticCalibration
+    reference_id: str
+    checks: tuple
+    _evidence: tuple = field(default=(), init=False, repr=False, compare=False)
+
+    def _data(self):
+        return self.calibration._snapshot(), self.reference_id, self.checks
+
+    @property
+    def passed(self):
+        return (
+            self._data() == self._evidence
+            and len(self.checks) == 3
+            and all(r.passed for r in self.checks)
+        )
+
+    def validated(self, identity):
+        _require(self.passed, "unqualified magnetic survey")
+        self.calibration.check_quality(identity)
+        return self.calibration
+
+    @classmethod
+    def evaluate(
+        cls,
+        device_id,
+        trace,
+        calibration,
+        *,
+        reference_id,
+        independent_reference,
+        stages,
+    ):
+        """Each stage pairs an independent sweep with synchronized reference
+        vectors in device axes (uT). Require an external pose/field reference,
+        not the magnetometer or the fusion under evaluation.
+        """
+        names = ("standalone", "assembled", "powered")
+        _require(
+            independent_reference is True
+            and isinstance(reference_id, str)
+            and reference_id.strip()
+            and reference_id.strip() != device_id.strip()
+            and set(stages) == set(names)
+            and type(calibration) is MagneticCalibration,
+            "missing magnetic conditions or independent reference",
+        )
+        calibration.check_quality(binding(device_id, trace))
+        last = {
+            (calibration.session, calibration.generation): calibration._last_observation
+        }
+        seen = set(calibration._fit_counts)
+        results = []
+        for name in names:
+            stage = stages[name]
+            _require(
+                isinstance(stage, FieldSweep)
+                and binding(stage.device_id, stage.trace) == calibration.identity,
+                "different magnetic survey device or profile",
+            )
+            source = stage.trace
+            interval = (source.session, source.generation)
+            end, idx = last.get(interval, (0, -1))
+            rows = list(stage.rows)
+            raw = _measurements(rows, 120, source)
+            ticks = np.asarray(stage.reference_us)
+            _require(
+                ticks.shape == (len(rows),)
+                and ticks.dtype.kind in "iu"
+                and np.all(ticks > 0)
+                and np.all(ticks < 2**63)
+                and np.all(np.diff(ticks.astype(np.int64)) > 0),
+                "invalid magnetic reference clock",
+            )
+            skew = max(abs(int(v) - int(r.time_us)) for v, r in zip(ticks, rows))
+            _require(skew <= 1000, "misaligned field reference")
+            distinct = {tuple(v.raw) for v in rows}
+            _require(
+                rows[0].time_us > end
+                and rows[0].index > idx
+                and len(distinct - seen) >= len(rows) / 2,
+                "overlapping or repeated magnetic conditions",
+            )
+            end, idx = int(rows[-1].time_us), int(rows[-1].index)
+            last[interval] = (end, idx)
+            seen.update(distinct)
+            ref = np.asarray(stage.reference_ut, dtype=float)
+            _require(
+                ref.shape == raw.shape and np.isfinite(ref).all(),
+                "invalid reference vectors",
+            )
+            # The fixture reference itself must be stable and span 3D space.
+            _validate(ref, calibration.field_ut, np.zeros(3), np.eye(3))
+            measured = (raw - calibration.hard_iron_ut) @ np.reshape(
+                calibration.soft_iron_row_major, (3, 3)
+            ).T
+            norms = np.linalg.norm(measured, axis=1)
+            _require(np.min(norms) > 0, "zero corrected magnetic vector")
+            error = measured - ref
+            magnitude = abs(norms - np.linalg.norm(ref, axis=1))
+            angle = np.rad2deg(
+                np.arctan2(
+                    np.linalg.norm(np.cross(measured, ref), axis=1),
+                    np.sum(measured * ref, axis=1),
+                )
+            )
+            rms = float(np.sqrt(np.mean(magnitude**2)))
+            peak = float(magnitude.max())
+            angular = float(np.sqrt(np.mean(angle**2)))
+            worst = float(angle.max())
+            passed = (
+                rms <= 0.03 * calibration.field_ut
+                and peak <= 0.1 * calibration.field_ut
+                and angular <= 2
+                and worst <= 5
+            )
+            results.append(
+                FieldCheck(
+                    name,
+                    *interval,
+                    int(skew),
+                    int(rows[0].time_us),
+                    end,
+                    len(rows),
+                    rms,
+                    peak,
+                    angular,
+                    worst,
+                    tuple(map(float, error.mean(0))),
+                    passed,
+                )
+            )
+        survey = cls(calibration, reference_id, tuple(results))
+        object.__setattr__(survey, "_evidence", survey._data())
+        return survey

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add experimental per-device gyro forecasts from verified rest blocks,
+  with three-axis uncertainty and a separate time-aligned heading aid.
+  Forecasts stay off by default and cannot drive magnetic fusion.
+- Check independent field magnitude and direction across standalone,
+  assembled and powered sweeps in Python. Accept qualified surveys in
+  Attitude and live monitoring without changing V3 or writing device settings.
+
 - Measure overlapping Allan variance per SI axis and reject unsupported
   white noise and bias random walk fits in Python.
 - Add opt-in, session-bound gyro bias tracking with external rest confirmation,

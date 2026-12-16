@@ -176,3 +176,74 @@ for row, verified_rest in subsequent_rows:
 旧版 field_ut 入口保留给调用方已独立验证的设备补偿和本地场强。实时监控还会检查保存与运行参数一致、无候选事务、磁矩阵对称及增益范围。低层 Python 和 C++ 入口没有工装或设备存储信息，不能自行证明外部参考有效。没有证据时省略磁场参数，保留六轴输出。
 
 两种语言在 100 ms 检查之外，保留约 2 秒的观测历史，最多 512 个样本。从比较航向中扣除观测时刻已施加的磁航向修正，避免磁场缓慢旋转时自身反馈掩盖变化。相对历史起点超过 3°，或相对初始竖直占比变化超过 0.06、场强变化超过参考值的 8% 时停止磁修正。相同时间戳上的错误状态也中断连续合格计数，失效观测不得重复接纳。恢复仍需 5 个新观测。观测时刻取 MCU 读数时间。恒定错误场、足够慢的变化和独立方向参考缺失仍可能影响航向。
+
+## 停止静置学习后的短期预测（Python，实验功能）
+
+默认沿用 DynamicGyroBias 的稳定均值。停止静置学习时，真实绕重力方向的慢转和随时间变化的陀螺零偏都会出现在陀螺输出中。仅凭重力方向无法区分二者。不要将低角速度判据用作外部静置信号，也不要在运动时把航向强制归零。
+
+可以在采集线程外建模，按设备、固件、硬件修调值、分频和滤波配置隔离数据。先核对 V3 会话、采样连续性、量程、饱和及温度，再从经独立确认的静置区间生成至少 1800 个连续、不重叠的 1 秒均值。每行时间取块末 MCU 微秒，gyro_means 为 N×3 的 rad/s，temperature_means 为 N 个摄氏度值。禁止插补缺失段。标定数据必须早于应用区间，跨启动先后顺序由采集端核验。
+
+```python
+from xense.taccap.imu_prediction import GyroForecast
+from xense.taccap.imu_bias import DynamicGyroBias
+
+forecast = GyroForecast.fit(
+    asset_id, training_trace, time_us=block_end_us, gyro_radps=gyro_means,
+    temperature_c=temperature_means, confirmed_stationary=verified_training,
+)
+tracker = DynamicGyroBias(
+    asset_id, trace, seed, density=density_xyz, process_noise=process_xyz,
+    forecast=forecast,
+)
+for sample, rest_confirmed in stream:
+    corrected = tracker.feed(sample, confirmed_stationary=rest_confirmed)
+```
+
+- 每轴用 1 到 240 秒的半均方增量拟合非负方差分量。第一项为秒均值的非相关方差，后四项为 2、15、120、900 秒相关时间的指数协方差。五项的单位均为 (rad/s)²。相关时间是模型基函数，不能将拟合结果直接填入 Kalibr 随机游走字段。
+- 训练段温差上限为 1 °C。初始化温度偏离训练均值超过 1 °C 时拒绝模型。运行中超过模型温区则撤回预测，超过会话初值温区、序列中断或不确定度过高时跟踪器失效，需重新初始化。
+- 退出静置时需要至少 29 个连续合格秒块。取最近 29 块，只有首段紧接约 15 秒的未复测种子时才加入其均值。系数预先求解且和为 1。退出后不再用新角速度更新预测。预测逐秒变化，30 秒后保持最后一个估计。新静置观测仍需外部确认。学习不充分时保留原均值策略。
+- forecast_enabled 表示已配置预测器，predicting 表示处于预测时域。bias_radps 表示当前估计，motion_bias_radps 表示稳定后备值。sigma_radps 描述滤波器内部的零偏不确定度。forecast.sigma_angle_rad 和 sigma_without_seed_rad 分别为含种子和仅用最近秒块时的 30 秒各轴积分误差模型标准差，单位 rad。需用另一段数据复核覆盖率，不能当作精度保证。
+- 预测器只用于六轴分析。Attitude 禁止其与磁航向同时启用。每次对照都应保留原始 V3、默认算法、未参与训练的复测区间和所有拒绝原因，分别报告净漂移、峰值、失败窗口和真实慢转保留情况。
+
+## 使用独立航向参考
+
+imu_heading.ReferencedHeading 单独输出局部航向。使用已对齐的外部转台编码器或独立视觉姿态，并把观测时间映射到同一 MCU 时钟。单独的时间锚点、同一 IMU 推出的 VIO 航向、未经验证的磁航向均不能提供独立真值。调用方负责外参、时钟映射、姿态质量和独立性。仅在连续、无欧拉角奇异点、初始对齐误差不超过 1° 的局部坐标系使用。
+
+```python
+from xense.taccap.imu_heading import ReferencedHeading, YawReference
+
+aid = ReferencedHeading(asset_id, trace, source_id=encoder_id)
+for t_us, yaw_rad, obs in aligned_stream:
+    ref = None
+    if obs is not None:
+        ref = YawReference(
+            asset_id, trace.session, trace.generation, encoder_id,
+            obs.mcu_us, obs.yaw_rad, obs.sigma_rad, obs.independent, obs.valid,
+        )
+    assisted_yaw = aid.update(trace, t_us, yaw_rad, reference=ref)
+    consume(assisted_yaw, aid.locked, aid.reason)
+```
+
+基准航向间隔上限 20 ms。仅接纳时延不超过 50 ms、时标递增、声明标准差在 (0, 0.1°] 的合格观测。在观测时刻用最短弧插值对齐。连续 3 个一致观测后，每次只施加差值的 25%，单次最多 0.05°。拒收或失联超过 200 ms 时解除锁定，保持已施加的角度偏置，后续角度仍随基准航向变化。重新锁定仍需连续验证。基准流或坐标系重置时必须重建实例。该输出不回写陀螺、姿态或传感器标定。
+
+## 双爪磁场专项复测
+
+每只爪单独完成 MagneticCalibration.fit 的训练与独立复测。另采三组扫姿，每组至少 120 条连续原始磁场记录并覆盖正负三轴。每条提供同一设备坐标系、同一时基的独立参考向量，单位 µT。参考由已知磁场与独立姿态计算。切换工况时保持量程、滤波、设备和外参可追溯。参考观测值不能由本次待测磁场生成。
+
+```python
+from xense.taccap.imu_magnetic import FieldSweep, MagneticSurvey
+
+stages = {
+    name: FieldSweep(asset_id, run.trace, run.rows, run.reference_us, run.reference_ut)
+    for name, run in recordings.items()
+}
+survey = MagneticSurvey.evaluate(
+    asset_id, trace, calibration, reference_id=fixture_id,
+    independent_reference=verified_reference, stages=stages,
+)
+pose = Attitude(asset_id, trace, magnetic_survey=survey)
+```
+
+三组分别为独立传感器环境 standalone、装配后 assembled、工作供电状态 powered。必须核对动作与实际电流状态，尤其是从爪的电机工况。每次更换安装或用电状态都需重新核验。检查时标差不超过 1 ms，防止重用标定或其他工况的记录。每组均要求模长误差 RMS ≤ 参考场强的 3%、峰值 ≤ 10%，方向误差 RMS ≤ 2°、峰值 ≤ 5°。这些是专项筛查阈值。survey.checks 记录每组时间范围、偏差向量和残差。任一工况不合格均不能通过 magnetic_survey 入口启用磁反馈。
+
+imu_live.monitor 也接受 magnetic_survey。它与 field_ut 或 magnetic_calibration 互斥。原有入口为兼容保留，未提供专项复测证据时不得将其输出标为通过专项验收。默认六轴可继续运行。专项复测不写硬件参数。

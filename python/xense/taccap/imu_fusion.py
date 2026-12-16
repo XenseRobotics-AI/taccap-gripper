@@ -390,9 +390,20 @@ class Attitude:
         stationary_bias=None,
         dynamic_bias=None,
         magnetic_calibration=None,
+        magnetic_survey=None,
     ):
         key = binding(device_id, trace)
         _require(model is None or model.identity == key, "thermal identity mismatch")
+        if magnetic_survey is not None:
+            from .imu_magnetic import MagneticSurvey
+
+            _require(
+                type(magnetic_survey) is MagneticSurvey
+                and magnetic_calibration is None
+                and field_ut is None,
+                "duplicate or invalid magnetic survey",
+            )
+            magnetic_calibration = magnetic_survey.validated(key)
         self._magnetic_calibration = magnetic_calibration
         if magnetic_calibration is not None:
             _require(
@@ -418,6 +429,10 @@ class Attitude:
                 and residual is None
                 and stationary_bias is None,
                 "duplicate or invalid gyro compensation",
+            )
+            _require(
+                field_ut is None or not dynamic_bias.forecast_enabled,
+                "diagnostic gyro forecast not qualified for magnetic fusion",
             )
             dynamic_bias.seed._bind(key, trace)
         seed = stationary_bias if dynamic_bias is None else dynamic_bias.seed

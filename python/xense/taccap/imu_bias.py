@@ -24,9 +24,23 @@ class DynamicGyroBias:
     Create a new tracker after an invalid interval. Use feed OR Attitude.feed.
     """
 
-    def __init__(self, device_id, trace, seed, *, density, process_noise):
+    def __init__(
+        self, device_id, trace, seed, *, density, process_noise, forecast=None
+    ):
         _require(isinstance(seed, SessionGyroBias), "expected a session bias")
         seed._bind(binding(device_id, trace), trace)
+        if forecast is not None:
+            from .imu_prediction import GyroForecast
+
+            _require(type(forecast) is GyroForecast, "invalid gyro forecast")
+            forecast.check_seed(seed)
+        self._forecast = forecast
+        self._can_use_seed = (
+            seed.holdout_end is None
+            and 14_980_000 <= seed.last_us - seed.first_us <= 15_020_000
+        )
+        self._trajectory = None
+        self._elapsed = 0.0
         self._trace = trace
         _require(seed.holdout_end is None or seed.qualified, "unverified qualification")
         self._seed = seed
@@ -63,6 +77,7 @@ class DynamicGyroBias:
 
     def _invalidate(self):
         self._broken = True
+        self._trajectory = None
         self.reason = "invalidated"
         self._window.clear()
         self._means.clear()
@@ -77,10 +92,39 @@ class DynamicGyroBias:
 
     @property
     def motion_bias_radps(self):
-        """Estimate held on release. Short bouts cannot replace the stable seed."""
+        """Stable fallback for motion. Use bias_radps for the actual applied forecast."""
         return tuple(map(float, self._settled))
 
-    def _release(self):
+    @property
+    def forecast_enabled(self):
+        """Diagnostic predictor configured. Not qualified for magnetic fusion."""
+        return self._forecast is not None
+
+    @property
+    def predicting(self):
+        """Inside the forecast horizon. The last rate is held after expiry."""
+        return self._trajectory is not None and self._elapsed < 30
+
+    def _release(self, *, allow_prediction=False):
+        if self._trajectory is not None and not allow_prediction:
+            self._bias = self._settled.copy()
+            self._trajectory = None
+        if self._tracking:
+            if (
+                allow_prediction
+                and self._forecast is not None
+                and len(self._means) >= 29
+            ):
+                seed = (
+                    self.seed.bias_radps
+                    if self._can_use_seed and len(self._means) == 29
+                    else None
+                )
+                self._trajectory = self._forecast.predict(
+                    list(self._means)[-29:], seed=seed
+                )
+                self._elapsed = 0.0
+        self._can_use_seed = False
         self._means.clear()
         if self._tracking:
             self._bias = self._settled.copy()
@@ -129,6 +173,7 @@ class DynamicGyroBias:
         gain = self._var / total
         self._bias += gain * delta
         self._var = (1 - gain) ** 2 * self._var + gain**2 * r
+        self._trajectory = None
         self._tracking = True
         self._means.append(mean)
         if len(self._means) >= 15:
@@ -156,7 +201,17 @@ class DynamicGyroBias:
             now = sample.mcu_timestamp_us
             self._last = (now, sample.seq)
             if confirmed_stationary is not True:
-                self._release()
+                self._release(allow_prediction=True)
+            if (
+                self._trajectory is not None
+                and abs(temp - self._forecast.temperature_c) > 1
+            ):
+                self._trajectory = None
+                self._bias = self._settled.copy()
+            if self._trajectory is not None:
+                # No gyro or acceleration measurement enters the open-loop forecast.
+                self._bias = self._trajectory[min(int(self._elapsed), 29)].copy()
+                self._elapsed += dt
             prior = w - self._bias
             self._predict(dt)
             if confirmed_stationary is not True:

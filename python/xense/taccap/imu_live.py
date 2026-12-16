@@ -79,7 +79,9 @@ def capture(g, state, profile, d, kind, seconds, cancel):
     return result
 
 
-def monitor(g, cancel, emit, *, field_ut=None, magnetic_calibration=None):
+def monitor(
+    g, cancel, emit, *, field_ut=None, magnetic_calibration=None, magnetic_survey=None
+):
     """emit(sample, rotation, mode, reason, mask, corrected_a, corrected_w). Relative heading."""
     state = Calibration(g.imu).read()
     model = state.saved.model
@@ -89,13 +91,18 @@ def monitor(g, cancel, emit, *, field_ut=None, magnetic_calibration=None):
 
         _require(magnetic_calibration is None, "duplicate magnetic calibration")
         check_device_field(state)
-    magnetic = field_ut is not None or magnetic_calibration is not None
+    magnetic = (
+        field_ut is not None
+        or magnetic_calibration is not None
+        or magnetic_survey is not None
+    )
     with _stream(g, state, profile, d) as (trace, take):
         pose = Attitude(
             state.uid,
             trace,
             field_ut=field_ut,
             magnetic_calibration=magnetic_calibration,
+            magnetic_survey=magnetic_survey,
             residual=model if model.flags & 6 else None,
         )
         poll = display = 0
