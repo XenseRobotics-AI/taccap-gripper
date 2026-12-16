@@ -365,3 +365,13 @@ cursor = page.next_cursor
 - 新接口 `imu.mag_trace(generation)` 对应 `0x1A` 操作 8。未指定 mag_path 的脚本不发送该查询，可复读旧记录。显式要求该证据时，老固件不支持、路径不符、换代或封口不一致都会拒收。
 - `initial_mag_trace` 和 `mag_trace` 保存启动与封口快照。启动状态并集可能包含已隔离的 DOR。运行期 DOR、HOFL、总线错误、读取歧义和启动隔离失败仍会使磁场验收失败。比较 `window_us - previous_us` 和 `window_us - request_us` 时需确认对应时刻非零。前者为观测窗口，后者为请求耗时。
 - 首次故障码依次为 1 DOR、2 HOFL、3 辅助总线、4 疑似重复、5 积压或跨窗、6 超时或未确认、7 启动隔离失败。首次窗口故障单独保留。磁场时间仍为 MCU 观测或 FIFO 槽时刻，无法从连续索引推断不可见的芯片内部转换。
+
+### Leader full-rate bench diagnostic
+
+For the IMU-only 1125 Hz V3 test, call `start_fast_poll_imu_v3(profile)` on the leader.
+This requests 500 host exchanges per second with no encoder. The sensor divisor is 1.
+Normal starts retain 200 exchanges per second. Always call `finish_native_imu()` and
+discard a failed interval. A shorter reply can reduce missed slots on EXTI hardware,
+but the poll rate cannot guarantee edge capture. A fault response now includes
+the matching native trace when available. Check both missed slots and the difference
+between DRDY events and valid records plus warmup. They can disagree.

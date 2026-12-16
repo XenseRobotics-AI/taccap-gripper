@@ -501,13 +501,35 @@ protocol::NativeImuStatus IMU::await_native_(bool seal, unsigned timeout_ms) {
         if (!s.generation || s.divisor != c->divisor || (s.flags & flag::Fault) ||
             bool(s.flags & flag::Sealed) != seal || s.queue_drops ||
             t_.stats().queue_dropped != c->dropped_at_start || s.read_errors || s.fifo_overflows)
+        {
+            // Zero transport losses do not rule out a lost data-ready edge.
+            // Capture evidence only for the failed sealed generation. Never
+            // replace the original rejection if an older device lacks trace.
+            std::string detail;
+            if (seal && c->v3 && s.generation && (s.flags & flag::Fault)) {
+                try {
+                    const auto diag = native_trace(s.generation);
+                    if (!s.session || diag.session != s.session)
+                        throw ProtocolError("Unrelated trace session");
+                    detail = " drdy_events=" + std::to_string(diag.drdy_events) +
+                        " drdy_missed=" + std::to_string(diag.drdy_missed) +
+                        " drdy_late=" + std::to_string(diag.drdy_late) +
+                        " model_records=" + std::to_string(diag.model_records) +
+                        " valid_records=" + std::to_string(s.valid_records) +
+                        " warmup=" + std::to_string(s.warmup) +
+                        " last_reason=" + std::to_string(diag.last_reason);
+                } catch (const std::exception&) {
+                    detail = " trace=unavailable";
+                }
+            }
             throw ProtocolError(std::string("Native IMU ") + (seal ? "seal" : "start") +
                 " rejected: generation=" + std::to_string(s.generation) +
                 " flags=" + std::to_string(s.flags) + " divisor=" + std::to_string(s.divisor) +
                 " read_errors=" + std::to_string(s.read_errors) +
                 " fifo_overflows=" + std::to_string(s.fifo_overflows) +
                 " device_drops=" + std::to_string(s.queue_drops) +
-                " host_drops=" + std::to_string(t_.stats().queue_dropped - c->dropped_at_start));
+                " host_drops=" + std::to_string(t_.stats().queue_dropped - c->dropped_at_start) + detail);
+        }
         c->generation = s.generation;
         // Never hold the dispatch mutex across a synchronous device request.
         if (c->profile && (s.flags & flag::Ready)) {

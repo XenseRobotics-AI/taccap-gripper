@@ -292,6 +292,9 @@ public:
     protocol::NativeImuStatus start_native_imu_v3(unsigned divisor = 1, unsigned encoder_hz = 100);
     protocol::NativeImuStatus start_configured_imu_v3(const ImuProfile& profile,
         unsigned divisor = 1, unsigned encoder_hz = 100);
+    // Diagnostic IMU-only capture. Full rate V3, no encoder, 500 Hz polling.
+    // Keep normal exchange defaults and all finish_native_imu checks intact.
+    protocol::NativeImuStatus start_fast_poll_imu_v3(const ImuProfile& profile);
     protocol::NativeImuStatus native_imu_status();
     protocol::NativeImuStatus finish_native_imu(unsigned timeout_ms = 2000);
     bool is_exchanging() const noexcept { return exchange_ != nullptr; }
@@ -335,7 +338,7 @@ private:
     std::unique_ptr<Camera>         wrist_;
     bool                            streaming_ = false;
     std::shared_ptr<detail::LeaderExchange> exchange_;
-    protocol::NativeImuStatus start_native_imu_(unsigned divisor, unsigned encoder_hz, bool require_v3, const ImuProfile* profile = nullptr);
+    protocol::NativeImuStatus start_native_imu_(unsigned divisor, unsigned encoder_hz, bool require_v3, const ImuProfile* profile = nullptr, unsigned poll_hz = 200);
     bool start_exchange_(unsigned imu_hz, unsigned encoder_hz, unsigned exchange_hz, bool fallback_to_streaming, unsigned divisor);
     void stop_exchange_() noexcept;
     GripperPosition                 pos_map_;             // raw<->position, cached

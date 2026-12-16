@@ -363,6 +363,9 @@ void bind_gripper(py::module_& m) {
              py::arg("profile"), py::arg("divisor") = 1u, py::arg("encoder_hz") = 100u,
              py::call_guard<py::gil_scoped_release>(),
              "Start one V3 interval with verified ranges and filters. No fallback.")
+        .def("start_fast_poll_imu_v3", &LeaderGripper::start_fast_poll_imu_v3,
+             py::arg("profile"), py::call_guard<py::gil_scoped_release>(),
+             "Diagnostic 1125 Hz V3 run without encoder, 500 Hz polling. Seal is mandatory.")
         .def("native_imu_status", &LeaderGripper::native_imu_status,
              py::call_guard<py::gil_scoped_release>(), "Query the current or last native interval.")
         .def("finish_native_imu", &LeaderGripper::finish_native_imu, py::arg("timeout_ms") = 2000u,

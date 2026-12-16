@@ -600,6 +600,30 @@ TEST(NativeImuV3, FollowerGuardAndTim1AreOptInAndGenerationBound) {
     EXPECT_THROW(imu.mag_trace(id), tx::ProtocolError);
 }
 
+TEST(NativeImuV3, FaultSealPreservesRejectionAndScopedTrace) {
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        Pty pty; FakeLeader fw(pty);
+        fw.native.enabled = true;
+        fw.native.v3 = true;
+        auto g = leader(pty);
+        auto start = g->start_native_imu_v3();
+        fw.native.trace_enabled = scenario != 0;
+        fw.native.bad_trace = scenario == 2;
+        fw.native.fault = true;
+        try {
+            g->finish_native_imu();
+            FAIL() << "Sealed a faulty capture";
+        } catch (const tx::ProtocolError& e) {
+            const std::string msg(e.what());
+            EXPECT_NE(msg.find("seal rejected: generation=" + std::to_string(start.generation)), std::string::npos);
+            EXPECT_NE(msg.find("device_drops=0"), std::string::npos);
+            EXPECT_NE(msg.find(scenario == 1 ? "drdy_events=80000 drdy_missed=0" : "trace=unavailable"),
+                      std::string::npos) << msg;
+        }
+        EXPECT_FALSE(g->is_exchanging());
+    }
+}
+
 TEST(NativeImuV3, PairTraceIsOptInAndBoundToCapture) {
     Pty pty; FakeLeader fw(pty); fw.native.enabled = true; fw.native.v3 = true;
     auto g = leader(pty);
@@ -761,6 +785,25 @@ TEST(NativeImuV3, FollowerMagneticHistoryWithExchange) {
     ASSERT_EQ(page.samples.size(), 1u);
     EXPECT_EQ(page.samples[0].raw[0], 32000);
     EXPECT_EQ(page.next_cursor(), page.published);
+    EXPECT_GT(g->finish_native_imu().published, 0u);
+}
+
+TEST(NativeImuV3, FastPollIsLeaderImuOnlyStrictAndDoesNotChangeNormalStart) {
+    Pty pty; FakeLeader fw(pty); fw.native.enabled = fw.native.v3 = true;
+    auto g = leader(pty);
+    const tx::ImuProfile p{2,250,6,6};
+    EXPECT_THROW(g->start_fast_poll_imu_v3(p), tx::ProtocolError);
+    fw.native.profiles = true;
+    const auto s = g->start_fast_poll_imu_v3(p);
+    EXPECT_EQ(s.divisor, 1);
+    EXPECT_EQ(fw.stream_source_mask(), tp::StreamSrc::ImuV3);
+    EXPECT_EQ(g->imu().read_config(s.generation).profile.gyro_dps, 250u);
+    fw.native.fault = true;
+    EXPECT_THROW(g->finish_native_imu(), tx::ProtocolError);
+    EXPECT_FALSE(g->is_exchanging());
+    fw.native.fault = false;
+    g->start_configured_imu_v3(p, 5);
+    EXPECT_EQ(fw.stream_source_mask(), tp::StreamSrc::ImuV3 | tp::StreamSrc::Encoder);
     EXPECT_GT(g->finish_native_imu().published, 0u);
 }
 
