@@ -422,7 +422,10 @@ class Attitude:
         dynamic_bias=None,
         magnetic_calibration=None,
         magnetic_survey=None,
+        reject_degraded_bias=False,
     ):
+        _require(type(reject_degraded_bias) is bool, "invalid degraded bias policy")
+        self.reject_degraded_bias = reject_degraded_bias
         key = binding(device_id, trace)
         _require(model is None or model.identity == key, "thermal identity mismatch")
         if magnetic_survey is not None:
@@ -548,6 +551,13 @@ class Attitude:
                 w = self.dynamic_bias.feed(
                     sample, confirmed_stationary=confirmed_stationary
                 )
+                # Check the quality applied to this row before updating any
+                # attitude state. A thermal refit may only help the next row.
+                if self.reject_degraded_bias:
+                    _require(
+                        self.dynamic_bias.applied_quality != "degraded",
+                        "degraded gyro bias: restart after confirmed rest",
+                    )
                 a = self.dynamic_bias.corrected_accel
             if self.stationary_bias is not None:
                 b = self.stationary_bias

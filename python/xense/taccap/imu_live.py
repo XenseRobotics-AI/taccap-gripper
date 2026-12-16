@@ -27,6 +27,7 @@ class RestTracking:
     stable_only: bool = False
     startup_timeout_s: float = 45.0
     startup_diagnostics: Callable | None = None
+    reject_degraded_bias: bool = False
 
     def __post_init__(self):
         _require(
@@ -34,6 +35,7 @@ class RestTracking:
             and (self.confirmed_initial_rest or self.stationary is not None),
             "initial rest must be confirmed",
         )
+        _require(type(self.reject_degraded_bias) is bool, "invalid degraded bias policy")
         _require(type(self.stable_only) is bool, "invalid stable_only")
         _require(
             math.isfinite(self.startup_timeout_s) and self.startup_timeout_s >= 15,
@@ -93,6 +95,8 @@ class _RestSession:
             _require(not self._expired, "rest initialization timed out")
             self._expired = now - self._start >= self.options.startup_timeout_s * 1e6
         result = self.compensator.feed(row, confirmed_stationary=decision)
+        if self.options.reject_degraded_bias and result.quality == "degraded":
+            raise ValueError("degraded gyro bias: restart after confirmed rest")
         if boot and self._first_fit and now - self._start >= 15_000_000:
             self._first_fit = False
             if not self.compensator.ready and self.options.stationary is None:
@@ -254,6 +258,7 @@ def monitor(
             magnetic_survey=magnetic_survey,
             residual=base if dynamic is None else None,
             dynamic_bias=dynamic,
+            reject_degraded_bias=tracking is not None and tracking.reject_degraded_bias,
         )
         poll = display = 0
         fields = deque(maxlen=32)

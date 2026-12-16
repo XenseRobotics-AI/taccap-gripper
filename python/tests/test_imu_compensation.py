@@ -290,3 +290,30 @@ def test_valid_thermal_model_is_applied_once_and_cannot_be_refit_beyond_its_rang
     with pytest.raises(ValueError, match="outside calibrated range"):
         b.feed(sample(1502, temp=41), confirmed_stationary=True)
     assert b.status()["quality"] == "invalid"
+
+
+def test_strict_pose_does_not_integrate_uncompensated_thermal_step():
+    from xense.taccap.imu_fusion import Attitude
+
+    b = ready()
+    pose = Attitude(
+        "fixture", trace(), dynamic_bias=b._tracker, reject_degraded_bias=True
+    )
+    pose.feed(sample(1501))
+    with pytest.raises(ValueError, match="degraded gyro bias"):
+        pose.feed(sample(1502, temp=32, gyro=(0, 0.27, 0)))
+    assert pose.rotation is None
+    assert b.status()["quality"] == "invalid"
+
+
+def test_strict_stream_stops_derived_output_at_first_degraded_row():
+    opts = RestTracking(**NOISE, confirmed_initial_rest=True, reject_degraded_bias=True)
+    run = _RestSession(opts, "fixture", trace())
+    for i in range(1502):
+        run.feed(sample(i))
+    raw = sample(1502, temp=32, gyro=(0, 0.27, 0))
+    with pytest.raises(ValueError, match="degraded gyro bias"):
+        run.feed(raw)
+    np.testing.assert_allclose(np.rad2deg(raw.gyro_radps), [0, 0.27, 0])
+    with pytest.raises(ValueError, match="invalid"):
+        RestTracking(**NOISE, confirmed_initial_rest=True, reject_degraded_bias=1)

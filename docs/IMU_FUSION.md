@@ -409,3 +409,14 @@ pose = Attitude(asset_id, trace, magnetic_survey=survey)
 三组分别为独立传感器环境 standalone、装配后 assembled、工作供电状态 powered。必须核对动作与实际电流状态，尤其是从爪的电机工况。每次更换安装或用电状态都需重新核验。检查时标差不超过 1 ms，防止重用标定或其他工况的记录。每组均要求模长误差 RMS ≤ 参考场强的 3%、峰值 ≤ 10%，方向误差 RMS ≤ 2°、峰值 ≤ 5°。这些是专项筛查阈值。survey.checks 记录每组时间范围、偏差向量和残差。任一工况不合格均不能通过 magnetic_survey 入口启用磁反馈。
 
 imu_live.monitor 也接受 magnetic_survey。它与 field_ut 或 magnetic_calibration 互斥。原有入口为兼容保留，未提供专项复测证据时不得将其输出标为通过专项验收。默认六轴可继续运行。专项复测不写硬件参数。
+
+
+### 精度验收时拒绝降级数据
+
+使用动态零偏时，可给 `RestTracking` 或直接构造的 `Attitude` 传入
+`reject_degraded_bias=True`。当本帧实际使用的零偏质量为 `degraded`，
+`Attitude` 在积分前中止并复位姿态，实时监测退出，需重新开流并确认静置。
+`NineAxisStream` 停止派生回调，错误见 `fusion_error`，原始采集独立继续。
+已丢失的姿态区间不可跨段拼接。默认关闭以保留原有的降级跟踪及温度恢复行为。
+直接调用 `GyroCompensator.feed` 时仍需逐帧检查返回值的 `quality`，
+不能用更新后的 `status()["quality"]` 代替本帧质量。
