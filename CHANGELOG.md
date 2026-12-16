@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Estimate a fixed, session-bound gyro bias and check a separate stationary
+  interval with `SessionGyroBias`. Python attitude output now includes a
+  quaternion, Euler angles and gravity-removed acceleration. Raw V3 is unchanged.
+- Fit device-frame magnetic calibration from two independent sweeps and
+  a measured reference field with `MagneticCalibration`. Calibration and
+  [attitude replay](docs/IMU_FUSION.md) perform no automatic device writes.
+- Python and C++ reject abrupt changes of magnetic direction and strength
+  until the original field requalifies. Calibration observations screen
+  isolated shocks and timing gaps. Use `fit_precision(strict_holdout=True)`
+  to reject duplicate training rows in validation.
+- The wrist recorder probes clocks more frequently and retries high-latency
+  probe groups at staggered offsets without loosening the 1 ms clock audit.
+
 - Use Python `NineAxisStream` or C++ `NineAxisReader` on either gripper
   for independent V3 and magnetic events. The reader checks device epochs,
   continuity, stale pages and the sealed tail. Existing V3 APIs and packet

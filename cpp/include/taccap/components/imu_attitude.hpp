@@ -79,6 +79,7 @@ class ImuAttitude {
     double field_, heading_ = 0, dip_ = 0;
     unsigned streak_ = 0;
     bool locked_ = false;
+    Vec trusted_field_{};
     Quat q_{1, 0, 0, 0};
     static double norm(Vec v) { return std::hypot(v[0], v[1], v[2]); }
     static Quat unit(Quat q) {
@@ -118,7 +119,7 @@ class ImuAttitude {
         mag_time_ = m->mag_us;
         if (elapsed > 30000)
             reject();
-        if (!gravity || (m->mag_status & 10))
+        if (!gravity || m->mag_status > 1)
             return reject();
         Quat at = q_;
         if (mag_time_ != last_) {
@@ -141,9 +142,16 @@ class ImuAttitude {
         double err = std::remainder(heading_ - h, 360 * degree);
         if (std::abs(err) > (locked_ ? 20 : 3) * degree || std::abs(d - dip_) > .1)
             return reject();
+        // Use the gyro-propagated local frame at the measurement time. A rejected
+        // field cannot move the reference, including while requalifying.
+        if (locked_ && (std::abs(std::remainder(h - trusted_field_[0], 360 * degree)) > 5 * degree ||
+                        std::abs(d - trusted_field_[1]) > .06 ||
+                        std::abs(n - trusted_field_[2]) > .08 * field_))
+            return reject();
         if (++streak_ < 5)
             return false;
         locked_ = true;
+        trusted_field_ = {h, d, n};
         q_ = unit(mul(step({0, 0, std::clamp(err * .8, -2 * degree, 2 * degree)}, elapsed * 1e-6), q_));
         return true;
     }

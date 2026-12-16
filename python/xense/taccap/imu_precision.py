@@ -32,10 +32,20 @@ def observation(samples, trace, kind):
         "short interval or changing temperature",
     )
 
+    _require(
+        trace.accel_div == trace.gyro_div and 0 <= trace.accel_div <= 10,
+        "inconsistent calibration ODR",
+    )
+    period = (trace.accel_div + 1) / 1125
+    _require(np.max(np.abs(dt - period)) < period * 0.5, "calibration sample period")
+
     def stable(x):
         _require(
             np.max(np.std(x[:, :3], axis=0)) < 0.08
             and np.max(np.std(x[:, 3:6], axis=0)) < np.deg2rad(0.25)
+            and np.linalg.norm(x[:, :3] - x[:, :3].mean(0), axis=1).max() < 0.07 * G
+            and np.linalg.norm(x[:, 3:6] - x[:, 3:6].mean(0), axis=1).max()
+            < np.deg2rad(1.5)
             and np.max(np.abs(np.mean(x[:, 3:6], axis=0))) < np.deg2rad(0.3)
             and abs(np.linalg.norm(x[:, :3].mean(0)) - G) < 0.15 * G,
             "unstable sample or missing hardware trim",
@@ -111,8 +121,26 @@ def _axis_fit(training, validation, face):
     return matrix, bias, peak(*unpack(validation))
 
 
-def fit_precision(profile, divisor, *, faces=None, turns=None, thermal=None, boot=True):
+def fit_precision(
+    profile,
+    divisor,
+    *,
+    faces=None,
+    turns=None,
+    thermal=None,
+    boot=True,
+    strict_holdout=False,
+):
     """Each nonempty argument is (training, holdout). Returns Model and peak validation errors."""
+    if strict_holdout:
+        for pair, width in ((faces, 5), (turns, 5), (thermal, 7)):
+            if pair is not None:
+                training, validation = pair
+                known = {tuple(x) for x in _array(training, width, 1)}
+                _require(
+                    not any(tuple(x) in known for x in _array(validation, width, 1)),
+                    "reused training observation in holdout",
+                )
     m = Model.profile(profile, divisor, boot)
     flags = m.flags
     matrices = np.array(IDENTITY * 2).reshape(2, 3, 3)

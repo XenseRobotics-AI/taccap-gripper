@@ -349,3 +349,45 @@ def test_session_bias_rejects_brief_rotation_inside_otherwise_stable_training():
         stationary_fit(
             rows=[sample(i, gyro=(0, 0, 1.9 if i == 320 else 0)) for i in range(1501)]
         )
+
+
+@pytest.mark.parametrize("variant", ["direction", "dip", "field", "unknown"])
+def test_hold_last_trusted_direction_during_disturbance(variant):
+    pose = Attitude("main", trace(), field_ut=50)
+    for i in range(10):
+        pose.feed(sample(i), mag(i))
+    for i in range(10, 110):
+        change = {
+            "direction": dict(angle=10),
+            "dip": dict(mag_uT=[37, 0, 33.630343]),
+            "field": dict(mag_uT=[44, 0, 33]),
+            "unknown": dict(mag_status=0x21),
+        }[variant]
+        pose.feed(sample(i), mag(i, **change))
+        assert pose.mode == "6axis"
+        assert abs(yaw(pose.rotation)) < 1e-8
+    for i in range(110, 115):
+        pose.feed(sample(i), mag(i))
+        assert pose.mode == ("9axis" if i == 114 else "6axis")
+
+
+def test_bias_holdout_quantifies_residual_without_retraining():
+    bias = stationary_fit()
+    rows = [sample(i, gyro=(0.11, -0.22, 0.361)) for i in range(1501, 4502)]
+    report = bias.validate("main", trace(), rows, confirmed_stationary=True)
+    assert report["duration_s"] == pytest.approx(30)
+    assert report["vertical_raw_rad"] == pytest.approx(math.radians(10.83))
+    assert report["vertical_net_rad"] == pytest.approx(math.radians(0.03))
+    assert report["vertical_peak_rad"] == pytest.approx(math.radians(0.03))
+    assert np.rad2deg(report["residual_radps"]) == pytest.approx([0, 0, 0.001])
+    assert np.rad2deg(bias.bias_radps) == pytest.approx([0.11, -0.22, 0.36])
+    for invalid in (rows[1:], rows[:-1], [sample(i) for i in range(3001)]):
+        with pytest.raises(ValueError):
+            bias.validate("main", trace(), invalid, confirmed_stationary=True)
+    with pytest.raises(ValueError):
+        bias.validate("main", trace(), rows, confirmed_stationary=False)
+    with pytest.raises(ValueError):
+        bias.validate("other", trace(), rows, confirmed_stationary=True)
+    rows[-1].temperature_c = 32
+    with pytest.raises(ValueError):
+        bias.validate("main", trace(), rows, confirmed_stationary=True)

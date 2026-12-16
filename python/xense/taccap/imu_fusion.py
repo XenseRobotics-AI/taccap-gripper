@@ -181,6 +181,39 @@ class SessionGyroBias:
             "stationary identity or estimate mismatch",
         )
 
+    def validate(self, device_id, trace, rows, *, confirmed_stationary):
+        """Measure a disjoint holdout. Return SI diagnostics without changing the fit."""
+        _require(
+            confirmed_stationary is True, "external stillness confirmation required"
+        )
+        self._bind(binding(device_id, trace), trace)
+        rows = list(rows)
+        start, end, temperature, _ = _window(rows, trace, session_fit=True)
+        _require(end - start >= 30_000_000, "need 30 seconds of validation")
+        gap = _interval((self.last_us, self.last_seq), rows[0])
+        period = (trace.accel_div + 1) / 1125
+        _require(
+            abs(gap - period) < 0.5 * period
+            and all(abs(_temp(s) - self.temperature_c) <= 1 for s in rows),
+            "validation outside fitted interval or temperature",
+        )
+        axis = np.mean([s.accel_mps2 for s in rows], axis=0)
+        axis /= np.linalg.norm(axis)
+        rates = np.asarray([s.gyro_radps for s in rows], dtype=float)
+        dt = np.diff([s.mcu_timestamp_us for s in rows]) * 1e-6
+        mid = (rates[1:] + rates[:-1]) * 0.5
+        rotation = np.cumsum((mid - self.bias_radps) * dt[:, None], axis=0)
+        projected = rotation @ axis
+        duration = (end - start) * 1e-6
+        return dict(
+            duration_s=duration,
+            temperature_c=temperature,
+            residual_radps=tuple(map(float, rotation[-1] / duration)),
+            vertical_raw_rad=float(dt @ (mid @ axis)),
+            vertical_net_rad=float(projected[-1]),
+            vertical_peak_rad=float(np.abs(projected).max()),
+        )
+
 
 @dataclass(frozen=True)
 class GyroModel:
@@ -308,9 +341,17 @@ class Attitude:
         field_ut=None,
         residual=None,
         stationary_bias=None,
+        magnetic_calibration=None,
     ):
         key = binding(device_id, trace)
         _require(model is None or model.identity == key, "thermal identity mismatch")
+        self.magnetic_calibration = magnetic_calibration
+        if magnetic_calibration is not None:
+            _require(
+                magnetic_calibration.identity == key and field_ut is None,
+                "magnetic identity or duplicate field reference",
+            )
+            field_ut = magnetic_calibration.field_ut
         _require(field_ut is None or 20 <= field_ut <= 75, "invalid reference field")
         self.stationary_bias = stationary_bias
         if stationary_bias is not None:
@@ -342,6 +383,7 @@ class Attitude:
         self.last = self.rotation = self.heading = self.dip = None
         self.history = deque(maxlen=64)
         self.mag_us = self.streak = 0
+        self.trusted_field = None
         self.mode = "initializing"
         self.thermal = False
         self.reason = "no observation"
@@ -457,7 +499,7 @@ class Attitude:
         self.mag_us = mag.mag_us
         if elapsed > 30000:
             self.streak = 0
-        if mag.mag_status & 10 or not gravity_ok:
+        if mag.mag_status not in (0, 1) or not gravity_ok:
             self.streak = 0
             return "mag status or dynamics"
         # Compare at the observation instant. Using the current rotation
@@ -472,8 +514,13 @@ class Attitude:
             self.streak = 0
             return "mag outside pose history"
         try:
-            world = aligned @ _vec(mag.mag_uT)
-        except ValueError:
+            value = (
+                mag.mag_uT
+                if self.magnetic_calibration is None
+                else self.magnetic_calibration.correct_counts(mag.mag_raw)
+            )
+            world = aligned @ _vec(value)
+        except (ValueError, AttributeError, TypeError, OverflowError):
             self.streak = 0
             return "invalid field"
         strength = np.linalg.norm(world)
@@ -496,11 +543,23 @@ class Attitude:
         ):
             self.streak = 0
             return "field direction"
+        # Compare in the gyro-propagated world frame. Do not let a persistent
+        # disturbance establish its own baseline during requalification.
+        if self.trusted_field is not None:
+            h, d, n = self.trusted_field
+            if (
+                abs(math.remainder(heading - h, 2 * math.pi)) > math.radians(5)
+                or abs(dip - d) > 0.06
+                or abs(strength - n) > 0.08 * self.field
+            ):
+                self.streak = 0
+                return "magnetic disturbance"
         self.streak += 1
         if self.streak < 5:
             return "qualifying field"
         if self.dip is None:
             self.dip = self.candidate_dip
+        self.trusted_field = (heading, dip, strength)
         # Apply yaw only. Rate limit after disturbance, never replay stale values.
         correction = (
             np.clip(err * 0.8, -math.radians(2), math.radians(2)) * elapsed * 1e-6

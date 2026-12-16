@@ -28,7 +28,7 @@ print(pose.mode, pose.reason, pose.thermal)
 
 ## 数据约定
 
-- 首帧静止建立重力参考。rotation 为设备坐标到 Z 向上参考系的旋转矩阵。航向相对首段合格磁场，未做真北校正。无温漂模型可传 model=None，此时不扣残余零偏。无可靠磁标定、轴向或本地磁场强度依据时应传 field_ut=None。
+- 首帧静止建立重力参考。rotation 为设备坐标到 Z 向上参考系的旋转矩阵。航向相对首段合格磁场，未做真北校正。未传 model、residual 或 stationary_bias 时不扣残余零偏。无可靠磁标定、轴向或本地磁场强度依据时应传 field_ut=None。
 - 在 SDK 分发回调之外读取 imu.read_config(generation)。把已补偿的 ImuReadback 暂存，交给 sample.mcu_timestamp_us 首次达到 snapshot.sample_us 的那一帧，其余帧传 None。不要把 read_mag_batch 的未补偿数据或 V3 缓存字段直接作为快照。仅用 MCU 观测时间，无法抵消传感器内部转换延迟。
 - 每条有效快照最多修正一次。五次连续合格且相邻不超过 30 ms 才使用磁观测。初始水平角稳定在 3° 内，之后创新上限 20°，场强容差 15%，水平分量不少于总场强 20%。水平磁场和倾角异常、DOR、溢出、时间异常会阻止本次修正。磁场只修正航向，最大 2 °/s。mode 表示当前帧实际参与更新的通道，只有接纳新磁观测的帧显示 9axis。持续干扰或缓慢变化的同强度磁场仍需独立验证。
 - 时钟异常、重启、丢帧、饱和、量程或温区不符时停止使用该段结果。重新确认会话、配置与静止姿态后另起一段。不要在采样回调里做文件写入、命令请求、拟合和绘图。
@@ -55,3 +55,43 @@ for row in subsequent_rows:  # 从训练段末样本的下一条开始
 bias 保留设备与配置标识、会话、代次、首末 MCU 时刻、末序号、样本数、温度和偏置。请一并记录这些信息。开流后保持固定偏置，不在运动中学习。禁止与 model 或 residual 叠加。检测到温差超过 1 °C、数据断续或开流代次变化时停止使用，需在新静置段重新估计。没有设备端写入。该估计仅用于短期相对运动，长期温漂、地球自转和安装误差需单独评估。
 
 以上三个姿态派生属性也适用于原有 Attitude 实例。四元数标量非负，跨越 180° 做插值时需自行保持符号连续。俯仰达到 ±90° 时取横滚为零。线加速度为姿态旋转后的比力减去世界系正 Z 方向的 9.80665 m/s²，受姿态和标定误差影响。原始 IMU CSV 仍按机体系保留重力，禁止用这些派生值覆盖原始数据。
+
+## 静置独立复测
+
+在独立确认夹具持续锁紧时，紧接训练段再采至少 30 秒，不丢帧、不重用训练样本。用复测段平均重力确定投影轴，按 MCU 时间对角速度做梯形积分。估计值保持不变。复测通过数据有效性检查仍需按实际应用要求评价误差。
+
+```python
+import math
+
+report = bias.validate(asset_id, trace, validation_rows,
+                       confirmed_stationary=fixture_locked)
+print(report["duration_s"], report["residual_radps"])
+print(math.degrees(report["vertical_raw_rad"]),
+      math.degrees(report["vertical_net_rad"]),
+      math.degrees(report["vertical_peak_rad"]))
+```
+
+两段均检查六轴有效位、序号、采样间隔、静置扰动和温度。训练或复测期间，加速度偏离本段均值达到 0.05 g，或角速度偏离达到 1.5 °/s 时整段拒用。使用固定零偏时不做在线归零。选用其他姿态算法时也要区分原始测量和派生估计。
+
+## 磁场标定与干扰
+
+使用 `NineAxisStream(on_mag=...)` 接收的独立 MagSample 序列。由调用者确认两次完整扫姿都来自同一台设备、同一次开流，训练后再采复测。固定安装、开度、电流工况与周围铁磁物体，远离变化磁场，先用独立参考获得当地场强。缓慢绕三个轴转动，覆盖各轴正负方向。不要把六轴回调中的缓存磁场、静置样本或设备已补偿的场值送入拟合。
+
+```python
+from xense.taccap.imu_magnetic import MagneticCalibration
+from xense.taccap.imu_fusion import Attitude
+
+cal = MagneticCalibration.fit(
+    asset_id, trace, training_mag, validation_mag,
+    field_ut=reference_ut, confirmed_clean=verified_environment
+)
+print(cal.validation_rms_ut, cal.validation_peak_ut)
+# 用原始计数做一次校正，保留原始事件
+corrected_ut = cal.correct_counts(mag_sample.raw)
+# 传入 ImuReadback 时仅使用其中的 mag_raw，不能再传 field_ut
+pose = Attitude(asset_id, trace, magnetic_calibration=cal)
+```
+
+Python 椭球拟合要求至少 240 个训练观测和 120 个后续复测观测。逐条检查状态、计数、时序、序号和角度覆盖，禁止截掉异常段后复用同一次扫姿。硬铁量为设备坐标的 µT，软铁为对称正定行优先矩阵。工程筛查要求训练、复测的场强残差 RMS 分别不超过参考场强 3%，峰值不超过 10%。未经独立姿态和环境验证，不能据此签发航向精度。拟合无法确定安装旋转，模型不会自动写入设备。
+
+Python 和 C++ 在观测时刻对齐姿态，在局部世界系比较上一条可信磁场。水平角跳变超过 5°、竖直分量占比变化超过 0.06 或场强跳变超过参考值的 8% 时拒绝磁修正。干扰不能重置可信参考，恢复需连续 5 次合格新观测。持续干扰时保持六轴或陀螺模式。长时间失去磁场后若漂移已经超过恢复门限，应在独立确认环境恢复后重新初始化。绝对方向未知、缓慢变化以及首次锁定前就存在的恒定干扰无法仅靠本判断排除。

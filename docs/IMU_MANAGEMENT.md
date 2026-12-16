@@ -39,3 +39,20 @@ Use imu_live.capture for one signed observation at a time. Provide independent t
 A saved boot setting takes effect on restart. Start a requested native interval explicitly. Use read_config(generation) for actual register values. V3 retains raw counts and timestamps. read_corrected() returns a separate latest sample with applied_mask. The monitor applies the equivalent correction once to V3, never to that snapshot. A stale or out-of-domain temperature invalidates full compensation. No correction is extrapolated. Magnetic yaw is relative to the initial accepted field. The C++ interface in taccap/components/imu_attitude.hpp takes SI V3 samples and optional timestamped ImuReadback observations. Supply corrected SI fields in a copy when using calibrated residuals.
 
 The development firmware migrates legacy storage on its first save. V1 firmware cannot reliably consume V2 storage. Check the physical partition layout and recovery process on a separate bench unit before rollout. Do not downgrade a commissioned device without an independent recovery plan.
+
+## Calibration checks before a write
+
+- Collect fresh V3 face, indexed-turn and thermal observations. Use
+  `fit_precision(..., strict_holdout=True)` to reject exact reuse of training
+  rows in each corresponding validation set. Keep independent source logs.
+  Row comparisons cannot establish physical independence.
+- For a temporary zero-rate estimate and independent magnetic sweeps see
+  [IMU fusion](IMU_FUSION.md). The temporary bias belongs to one interval.
+  Do not save it as hardware trim. After separate physical acceptance, the
+  magnetic candidate fields match the arguments to
+  `api.stage_mag(ticket, cal.hard_iron_ut, cal.soft_iron_row_major)`.
+  Use a MAG ticket on the same verified assembly, check identity, read back,
+  explicitly confirm, then recheck after power cycling.
+- If a device rejects calibration management or corrected readback, keep the
+  host-only path. An older device's save reply cannot replace verification of
+  the persisted values. Do not infer capability from the marketing version.

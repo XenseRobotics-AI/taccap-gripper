@@ -143,3 +143,33 @@ def test_fused_stream_and_capture(monkeypatch):
     with pytest.raises(ValueError):
         imu_live.monitor(g, cancel, emit)
     assert events == ["stop", "off"] * 3
+
+
+def test_precision_external_holdouts_cannot_reuse_training():
+    faces = indexed(np.eye(3), 0, G)
+    turns = indexed(np.eye(3), 0, math.pi)
+    other = indexed(np.eye(3), 0, math.pi / 2)
+    for kwargs in [
+        dict(faces=(faces, list(reversed(faces)))),
+        dict(turns=(turns, turns.copy())),
+        dict(turns=(turns, turns[:2] + other[2:])),
+    ]:
+        with pytest.raises(ValueError, match="reused"):
+            fit_precision(t.ImuProfile(), 1, strict_holdout=True, **kwargs)
+    model, report = fit_precision(
+        t.ImuProfile(), 1, turns=(turns, other), strict_holdout=True
+    )
+    assert model.flags & 4 and report["gyro_rad"] < 1e-6
+
+
+@pytest.mark.parametrize("fault", ["period", "shock", "spike"])
+def test_observation_blocks_isolated_faults_despite_small_standard_deviation(fault):
+    rows = [sample(i) for i in range(1100)]
+    if fault == "period":
+        rows[500].mcu_timestamp_us += 7000
+    if fault == "shock":
+        rows[500].accel_mps2[0] += 1.0
+    if fault == "spike":
+        rows[500].gyro_radps[0] = math.radians(2)
+    with pytest.raises(ValueError):
+        observation(rows, trace(), "face")
