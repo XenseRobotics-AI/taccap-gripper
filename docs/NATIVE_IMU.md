@@ -148,7 +148,7 @@ C++ 使用 `g.imu().native_trace(generation)`，Python 使用 `g.imu.native_trac
 Linux 采集入口为 `scripts/imu_trace/capture.py`。先编译同目录下的 frames.c 为 frames，使用本次构建的 Python 扩展。传入 JSON 配置，顶层包含完整的 firmware_commit 和 sdk_commit，master 与 slave 各含 sn、port、video、camera_serial，使用固定设备路径。省略 --output 只做设备预检。指定新目录 --output 后按 --divisor 和 --seconds 采集，默认最高档 30 秒。--stationary 启用静态初筛，要求重力模长均值偏差不超过 2%，角速度均值向量模长不超过 0.01 rad/s。--images 另存按 V4L2 序号命名的 MJPEG 图像及校验值，适用于短时联合标定输入。未加此参数只留帧时标，无法回放 VIO。相机数据须与对应夹爪刚性固定。
 
 1. `from xense.taccap import imu_recording as rec`。每爪使用一个 rec.ImuWriter，先订阅 on_data_v3，再调用 start_native_imu_v3。回调只入有界队列。先停相机，覆盖末帧后 finish_native_imu，再取消订阅并关闭 writer。写入失败拒收。捕获目录保留原始序号、展开的段内索引、设备轴计数、量程、温度最近值、有效标记、MCU 采样时间及主机到达时间。
-2. 每个设备用 rec.probe_clock 在采集前、中、后记录多组主机单调时间往返区间、MCU 微秒及会话。长测期间约每 10 秒采一组。每组取最低 RTT 的请求中点，按相邻对时点分段换算 MCU 时间。主、从爪独立换算，再与帧和世界锚点共用一个 UTC 偏移。详见下方的时钟质量检查。
+2. 每个设备用 rec.probe_clock 在采集前、中、后记录多组主机单调时间往返区间、MCU 微秒及会话。视频期间约每 3 秒采一组，最后一秒不另加组。流中每组先测 3 次，若最短 RTT 仍超过 400 µs，则错开时间追加最多 4 组各 3 次探测，启动追加探测的时间预算为 25 ms。保留全部请求和响应时刻，按同一组处理。命令错误直接报告，不放宽 1 ms 校时核验。每组取最低 RTT 的请求中点，按相邻对时点分段换算 MCU 时间。主、从爪独立换算，再与帧和世界锚点共用一个 UTC 偏移。详见下方的时钟质量检查。
 3. rec.export_wrist(source, destination, capture) 流式复核原始计数对应的 SI 值、采样率、队列、首尾、序号回绕及两爪对全部视频时标的覆盖，复读 CSV 后一次发布到新目录。质量文件单列 DRDY 迟到、漏边沿及时间模型修正，需结合动态参考复核。原始目录及其派生目录一并保留，失败段不可补行发布。
 4. 缺省按 master 和 slave 输出。需要左右格式时传 bindings，分别以 master 和 slave 为键，每项包含 serial、camera_serial、side（left 或 right）及实测 T_cam_imu（IMU 到相机，平移单位米，齐次 4×4 矩阵），另传下节的一种世界锚点时间。检查两侧唯一性、设备序列号、时钟锁定、偏置匹配、右手旋转和齐次矩阵后输出 imu_umi_left.csv、imu_umi_right.csv 和 metadata.json。只输出腕部范围，不生成头部数据或虚构外参。
 5. 客户 CSV 固定 time_ns,ax,ay,az,gx,gy,gz。加速度含重力，角速度为 rad/s。使用真实时间戳积分。按设备和滤波配置实测噪声密度、偏置随机游走，按相机组合标定内外参与时间偏移。向 Kalibr、OpenVINS 或 VINS-Fusion 转换时检查轴定义、外参方向和时间偏移符号。不要把本表列顺序直接当成 EuRoC 的角速度在前格式。

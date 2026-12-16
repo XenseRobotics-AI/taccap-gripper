@@ -444,7 +444,7 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                         rec.verify_live_imu(info["before_video"], info["start"])
                 for r, g in dev.items():
                     require(writers[r].count > 0, "No samples after READY")
-                    cap[r]["during"].append(rec.probe_clock(g))
+                    cap[r]["during"].append(rec.probe_stream_clock(g))
                     f = files.enter_context((root / f"frames_{r}.csv").open("x"))
                     args = [str(frames), config[r]["video"], str(seconds), "1080"]
                     if images:
@@ -465,7 +465,7 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     cap["frame_window"] = camera_gate(root, cams, seconds, service_for)
                     cap["host_clock"].append(rec.wall_probe())
                     for r, g in dev.items():
-                        cap[r]["during"].append(rec.probe_clock(g))
+                        cap[r]["during"].append(rec.probe_stream_clock(g))
                 start = time.monotonic()
                 tick = 0
                 ticks_per_second = 10 if magnetic else 4
@@ -533,6 +533,16 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                                     "IMU settings changed during capture",
                                 )
                                 snapshot[r]["imu_config"] = reading
+                        # Spread anchors across the video interval. A short
+                        # baseline next to a ten-second gap amplifies RTT
+                        # asymmetry in one-sided clock predictions. Keep the
+                        # final probe separate from the post-roll endpoint.
+                        if (
+                            tick % (3 * ticks_per_second) == 0
+                            and time.monotonic() - start < seconds - 1
+                        ):
+                            for r, g in dev.items():
+                                cap[r]["during"].append(rec.probe_stream_clock(g))
                         if tick % (10 * ticks_per_second) == 0:
                             for r, g in dev.items():
                                 status = g.native_imu_status()
@@ -568,7 +578,6 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                                     )
                                 if qualified:
                                     rec.verify_live_imu(snapshot[r], cap[r]["start"])
-                                cap[r]["during"].append(rec.probe_clock(g))
                                 require(
                                     not status.fault and not status.sealed,
                                     "IMU capture fault",

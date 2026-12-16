@@ -312,6 +312,27 @@ def probe_clock(gripper, count=3):
     return out
 
 
+def probe_stream_clock(gripper):
+    """Collect one bounded burst, retaining every TimeSession RTT bracket.
+
+    A serial stall can span three consecutive probes. Stagger extra requests
+    across exchange periods only when no short bracket was found. The 400 us
+    target controls acquisition effort, never the clock acceptance budget.
+    """
+    started = time.monotonic()
+    rows = probe_clock(gripper)
+    for delay in (0.0007, 0.0013, 0.0023, 0.0037):
+        if min(r[1] - r[0] for r in rows) <= 400_000:
+            break
+        # Do not schedule more bursts if the link is already blocked.
+        if time.monotonic() - started + delay >= 0.025:
+            break
+        time.sleep(delay)
+        rows.extend(probe_clock(gripper))
+    _check(all(p[3] == rows[0][3] for p in rows), "Clock session changed within burst")
+    return rows
+
+
 def record_raw_clock(cap):
     """Record the local slew reference without adding serial transactions."""
     if not hasattr(time, "CLOCK_MONOTONIC_RAW"):

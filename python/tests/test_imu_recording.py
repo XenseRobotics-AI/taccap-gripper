@@ -1234,3 +1234,48 @@ def test_mag_utc_bench_replay_checks_original_counts(tmp_path):
     with pytest.raises(ValueError, match="Original magnetic checksum mismatch"):
         rec.export_wrist(tmp_path, dst, c, export_mag=True)
     assert not dst.exists()
+
+
+@pytest.mark.parametrize(
+    "rtts, calls",
+    [
+        ([350, 390, 380], 1),
+        ([1019, 1798, 1614, 502, 337, 425], 2),
+        ([1682, 1150, 863, 900, 805, 635, 550, 380, 430], 3),
+        ([1050] * 15, 5),
+    ],
+)
+def test_stream_clock_keeps_all_attempts_and_bounds_retries(monkeypatch, rtts, calls):
+    rows = [
+        [i * 2_000_000, i * 2_000_000 + x * 1000, i * 2000, SID]
+        for i, x in enumerate(rtts)
+    ]
+    offset = 0
+
+    def read(g, count=3):
+        nonlocal offset
+        offset += count
+        return rows[offset - count : offset]
+
+    monkeypatch.setattr(rec, "probe_clock", read)
+    monkeypatch.setattr(rec.time, "sleep", lambda delay: None)
+    assert rec.probe_stream_clock(None) == rows
+    assert offset == calls * 3
+
+
+def test_stream_clock_never_masks_a_session_change(monkeypatch):
+    bursts = iter(
+        [[[10, 1_100_010, 12, SID]] * 3, [[2_000_000, 2_300_000, 2012, SID + 1]] * 3]
+    )
+    monkeypatch.setattr(rec, "probe_clock", lambda g: next(bursts))
+    with pytest.raises(ValueError, match="session"):
+        rec.probe_stream_clock(None)
+
+
+def test_stream_clock_never_retries_transport_fault(monkeypatch):
+    def fail(g):
+        raise TimeoutError("clock command")
+
+    monkeypatch.setattr(rec, "probe_clock", fail)
+    with pytest.raises(TimeoutError):
+        rec.probe_stream_clock(None)
