@@ -94,7 +94,8 @@ def test_matrix_temperature_and_runtime_residual_applied_once():
         build(replace(model, divisor=1))
 
 
-def test_opt_in_monitor_v3_without_management():
+@pytest.mark.parametrize("stable_only", [False, True])
+def test_opt_in_monitor_v3_without_management(stable_only):
     from threading import Event
     from types import SimpleNamespace
 
@@ -142,10 +143,12 @@ def test_opt_in_monitor_v3_without_management():
         [0.00008] * 3,
         confirmed_initial_rest=True,
         diagnostics=diag.append,
+        stable_only=stable_only,
     )
     monitor(board, cancel, output, legacy_v3=legacy, tracking=tracking)
     assert board.stopped and board.released == 25
     assert diag[-1]["quality"] == "tracking" and diag[-1]["updates"] > 0
+    assert diag[-1]["stable_only"] is stable_only
     assert results[-1][2] == "6axis" and results[-1][4] == 0
     np.testing.assert_allclose(results[-1][-1], 0, atol=1e-12)
     with pytest.raises(ValueError):
@@ -243,3 +246,141 @@ def test_post_step_motion_gate_uses_new_anchor_and_veto_prevents_reanchor():
     for i in range(2770, 2791):
         b.feed(sample(1501 + i, gyro=[0.11, -0.37 + (0.02 if i % 2 else -0.02), 0.36]))
     assert b.rejections == rejected
+
+
+def _block(b, i, *, spin=0.0, noise=0.0, decision=None):
+    # 21 samples spanning 200 ms at 100 Hz, zero mean alternating noise.
+    for k in range(21):
+        delta = noise * (-1) ** k if k < 20 else 0.0
+        b.feed(row(i + k, d=spin + delta), confirmed_stationary=decision)
+    return i + 21
+
+
+def test_isolated_noise_pauses_recovery_but_never_counts_as_rest():
+    b = tracker(auto_rest=True, process_noise=(0.0004,) * 3)
+    i = 0
+    for _ in range(30):
+        i = _block(b, i, noise=0.17)
+    for _ in range(30):
+        i = _block(b, i, decision=False)
+    assert b.quality == "degraded"
+    for k in range(23):
+        before = b.updates
+        i = _block(b, i, noise={4: 0.23, 8: 0.25}.get(k, 0.17))
+        if k in (4, 8):
+            assert b.updates == before
+        if k < 16:
+            assert b.quality == "degraded"
+    assert b.recoveries == 1 and b.quality == "tracking"
+    assert b.status()["noise_pauses"] == 2
+
+
+@pytest.mark.parametrize("spin", [0.04, -0.04, 0.1, -0.1])
+def test_onset_does_not_train_bias_on_moving_samples(spin):
+    b = tracker(auto_rest=True)
+    i = 0
+    for _ in range(26):
+        i = _block(b, i, noise=0.14)
+    assert b.quality == "tracking"
+    last_rest = b.status()["time_us"]
+    for _ in range(30):
+        i = _block(b, i, noise=0.14, spin=spin)
+        np.testing.assert_allclose(b.bias_radps, b.seed.bias_radps, atol=1e-12)
+        np.testing.assert_allclose(b.motion_bias_radps, b.seed.bias_radps, atol=1e-12)
+    assert b.status()["last_observation_us"] <= last_rest
+    assert b.quality == "coasting"
+    for _ in range(22):
+        i = _block(b, i, noise=0.14)
+    assert b.quality == "tracking"
+
+
+@pytest.mark.parametrize(
+    "pattern", [(0.23, 0.23), (0.23, 0.17, 0.23, 0.17, 0.23), (0.28,)]
+)
+def test_noise_budget_drops_candidates_on_burst_or_excess(pattern):
+    b = tracker(auto_rest=True)
+    i = 0
+    for _ in range(25):
+        i = _block(b, i, noise=0.17)
+    assert b.status()["provisional"]
+    for noise in pattern:
+        i = _block(b, i, noise=noise)
+    s = b.status()
+    assert s["reason"] == "excess gyro scatter"
+    assert s["candidate_blocks"] == 0 and not s["provisional"]
+    assert b.quality == "coasting" and b.bias_radps == b.motion_bias_radps
+
+
+def test_veto_rolls_back_provisional_before_applying_next_sample():
+    b = tracker(auto_rest=True)
+    i = 0
+    for _ in range(20):
+        i = _block(b, i, noise=0.14, spin=0.008)
+    s = b.status()
+    assert s["last_observation_us"] < s["last_candidate_us"] < s["time_us"]
+    assert s["provisional"] and b.bias_radps != b.motion_bias_radps
+    moving = row(i, d=0.04)
+    raw = np.array(moving.gyro_radps)
+    corrected = b.feed(moving, confirmed_stationary=False)
+    np.testing.assert_array_equal(moving.gyro_radps, raw)
+    np.testing.assert_allclose(corrected, raw - b.motion_bias_radps)
+    t = b.status()
+    assert t["rollbacks"] == s["rollbacks"] + 1
+    assert not t["provisional"] and t["candidate_blocks"] == 0
+    assert t["last_observation_us"] == s["last_observation_us"]
+    assert t["updates"] == s["updates"]
+
+
+def test_expired_estimate_never_recovers_on_sustained_slow_yaw():
+    b = tracker(auto_rest=True)
+    i = 0
+    for _ in range(550):
+        i = _block(b, i, decision=False)
+    for _ in range(40):
+        i = _block(b, i, spin=-0.04, noise=0.17)
+    assert b.quality == "degraded" and b.recoveries == b.updates == 0
+    for _ in range(35):
+        i = _block(b, i, noise=0.17)
+    assert b.quality == "tracking" and b.recoveries == 1
+
+
+def test_stable_only_uses_only_confirmed_blocks_even_before_turn_detection():
+    b = tracker(auto_rest=True, stable_only=True)
+    i = 0
+    for _ in range(10):
+        i = _block(b, i, noise=0.14, spin=0.008)
+    assert b.bias_radps == b.seed.bias_radps and b.updates == 0
+    for _ in range(15):
+        i = _block(b, i, noise=0.14, spin=0.008)
+    s = b.status()
+    assert s["stable_only"] and s["updates"] > 0 and b.bias_radps != b.seed.bias_radps
+    for _ in range(30):
+        i = _block(b, i, noise=0.14, spin=0.04)
+        assert b.bias_radps == b.motion_bias_radps
+    assert b.status()["provisional_updates"] == 0
+    assert b.status()["last_observation_us"] <= s["time_us"]
+
+
+def test_stable_only_requires_explicit_automatic_mode():
+    with pytest.raises(ValueError):
+        tracker(stable_only=True)
+    with pytest.raises(ValueError):
+        tracker(auto_rest=True, stable_only=1)
+
+
+def test_ambiguous_yaw_keeps_only_a_veto_window_when_reacquiring():
+    b = tracker(auto_rest=True)
+    i = 0
+    for _ in range(550):
+        i = _block(b, i, decision=False)
+    for _ in range(6):
+        i = _block(b, i, spin=0.027, noise=0.16)
+    assert b.quality == "degraded" and b.updates == 0
+    assert b.status()["recovery_evidence_s"] == 0
+    for _ in range(14):
+        i = _block(b, i, noise=0.16)
+    assert b.quality == "degraded" and b.updates == 0
+    _block(b, i, noise=0.16)
+    assert b.recoveries == 1 and b.quality == "tracking"
+    # No part of the earlier ambiguous observation trained the estimate.
+    np.testing.assert_allclose(b.motion_bias_radps, b.seed.bias_radps, atol=1e-12)

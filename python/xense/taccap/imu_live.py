@@ -23,9 +23,11 @@ class RestTracking:
     confirmed_initial_rest: bool
     diagnostics: Callable | None = None
     stationary: Callable | None = None
+    stable_only: bool = False
 
     def __post_init__(self):
         _require(self.confirmed_initial_rest is True, "initial rest must be confirmed")
+        _require(type(self.stable_only) is bool, "invalid stable_only")
         for fn in (self.diagnostics, self.stationary):
             _require(fn is None or callable(fn), "expected callback")
 
@@ -45,6 +47,7 @@ class RestTracking:
                     density=self.density,
                     process_noise=self.process_noise,
                     auto_rest=True,
+                    stable_only=self.stable_only,
                     calibration=calibration,
                 )
             _require(len(rows) < 20000, "invalid bootstrap interval")
