@@ -232,10 +232,29 @@ class Attitude:
     checking magnetometer calibration and axis alignment. Otherwise six-axis.
     """
 
-    def __init__(self, device_id, trace, *, model=None, field_ut=None):
+    def __init__(self, device_id, trace, *, model=None, field_ut=None, residual=None):
         key = binding(device_id, trace)
         _require(model is None or model.identity == key, "thermal identity mismatch")
         _require(field_ut is None or 20 <= field_ut <= 75, "invalid reference field")
+        self.residual = residual
+        if residual is not None:
+            residual.encode()
+            _require(
+                model is None
+                and residual.flags & 6
+                and residual.divisor == trace.accel_div + 1 == trace.gyro_div + 1,
+                "incompatible or duplicate compensation",
+            )
+            for cfg, fs, f in (
+                (trace.accel_cfg, residual.accel_fs, residual.accel_filter),
+                (trace.gyro_cfg, residual.gyro_fs, residual.gyro_filter),
+            ):
+                d = residual.divisor
+                auto = 0 if d == 1 else 2 if d <= 3 else 3 if d <= 8 else 4
+                _require(
+                    cfg == ((auto if f == 255 else f) << 3 | fs << 1 | 1),
+                    "residual profile mismatch",
+                )
         self.trace, self.model, self.field = trace, model, field_ut
         self.reset()
 
@@ -255,6 +274,14 @@ class Attitude:
             if self.model:
                 w = w - self.model.bias(_temp(sample))
             self.thermal = self.model is not None
+            if self.residual is not None:
+                from .imu_precision import correct
+
+                self.thermal = bool(self.residual.flags & 8)
+                a, w = correct(
+                    self.residual, a, w, _temp(sample) if self.thermal else None
+                )
+            self.corrected_accel, self.corrected_gyro = a.copy(), w.copy()
             norm = np.linalg.norm(a)
             use_accel = abs(norm / 9.80665 - 1) <= 0.05
             if self.rotation is None:

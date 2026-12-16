@@ -94,6 +94,8 @@ const char* to_string(Cmd c) noexcept {
         case Cmd::SetLogConfig:        return "SetLogConfig";
 
         case Cmd::SetImuConfig:        return "SetImuConfig";
+        case Cmd::ImuCorrected:       return "ImuCorrected";
+        case Cmd::ImuCalibration:     return "ImuCalibration";
         case Cmd::GetImuMagBatch:      return "GetImuMagBatch";
         case Cmd::GetImuConfig:        return "GetImuConfig";
         case Cmd::SetEncoderConfig:    return "SetEncoderConfig";

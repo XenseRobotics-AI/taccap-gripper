@@ -1,0 +1,151 @@
+// Copyright (c) 2026 XenseRobotics Co., Ltd. — Apache-2.0
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <deque>
+#include <stdexcept>
+#include <taccap/components/imu.hpp>
+
+namespace xense::taccap {
+// Device -> local Z-up, relative to the first stable horizontal magnetic field.
+// One instance per native interval. Inputs must be in device axes, SI.
+// An absent or rejected magnetic observation never modifies yaw.
+class ImuAttitude {
+  public:
+    using Vec = std::array<double, 3>;
+    using Quat = std::array<double, 4>;
+    struct Pose {
+        Quat wxyz;
+        bool gravity, magnetic;
+    };
+    ImuAttitude(uint64_t session, uint32_t generation, double field_ut = 0)
+        : session_(session), generation_(generation), field_(field_ut) {
+        if (!session || !generation || (field_ut != 0 && !(field_ut >= 20 && field_ut <= 75)))
+            throw std::invalid_argument("Invalid IMU identity or local field");
+    }
+    Pose feed(const ImuSampleV3 &s, const ImuReadback *mag = nullptr) {
+        Vec a{}, w{};
+        for (unsigned i = 0; i < 3; i++) {
+            a[i] = s.accel_mps2[i];
+            w[i] = s.gyro_radps[i];
+        }
+        const auto now = s.mcu_timestamp_us;
+        if (!now || s.boot_session_id != session_ || !s.timestamp_valid || !s.timestamp_is_64bit ||
+            s.timestamp_discontinuity || (s.valid_flag & 3) != 3 || s.saturation_mask ||
+            !std::isfinite(norm(a) + norm(w)) || s.accel_fs > 3 || s.gyro_fs > 3 ||
+            (last_ && (now <= last_ || now - last_ > 30000 || uint16_t(seq_ + 1) != s.seq ||
+                       accel_ != s.accel_fs || gyro_ != s.gyro_fs))) {
+            *this = ImuAttitude(session_, generation_, field_);
+            throw std::invalid_argument("IMU interval discontinuity");
+        }
+        double n = norm(a);
+        bool gravity = std::abs(n / 9.80665 - 1) <= .05;
+        if (!last_) {
+            if (!gravity)
+                throw std::invalid_argument("Static initialization required");
+            q_ = n + a[2] < 1e-10 ? Quat{0, 1, 0, 0} : unit({n + a[2], a[1], -a[0], 0});
+            accel_ = s.accel_fs;
+            gyro_ = s.gyro_fs;
+        } else {
+            if (gravity) {
+                auto g = rotate({q_[0], -q_[1], -q_[2], -q_[3]}, {0, 0, 1});
+                for (unsigned i = 0; i < 3; i++) {
+                    auto j = (i + 1) % 3, k = (i + 2) % 3;
+                    w[i] += 2 * (a[j] * g[k] - a[k] * g[j]) / n;
+                }
+            }
+            history_.push_back({last_, now, q_, w});
+            while (history_.size() > 64)
+                history_.pop_front();
+            q_ = unit(mul(q_, step(w, (now - last_) * 1e-6)));
+        }
+        last_ = now;
+        seq_ = s.seq;
+        bool accepted = update_field(mag, gravity);
+        return {q_, gravity, accepted};
+    }
+
+  private:
+    struct Segment {
+        uint64_t start, end;
+        Quat q;
+        Vec rate;
+    };
+    std::deque<Segment> history_;
+    uint64_t session_, last_ = 0, mag_time_ = 0;
+    uint32_t generation_;
+    uint16_t seq_ = 0;
+    uint8_t accel_ = 0, gyro_ = 0;
+    double field_, heading_ = 0, dip_ = 0;
+    unsigned streak_ = 0;
+    bool locked_ = false;
+    Quat q_{1, 0, 0, 0};
+    static double norm(Vec v) { return std::hypot(v[0], v[1], v[2]); }
+    static Quat unit(Quat q) {
+        auto n = std::hypot(std::hypot(q[0], q[1]), std::hypot(q[2], q[3]));
+        for (auto &x : q)
+            x /= n;
+        return q;
+    }
+    static Quat mul(Quat q, Quat r) {
+        auto [a, b, c, d] = q;
+        auto [e, f, g, h] = r;
+        return {a * e - b * f - c * g - d * h, a * f + b * e + c * h - d * g, a * g - b * h + c * e + d * f,
+                a * h + b * g - c * f + d * e};
+    }
+    static Quat step(Vec w, double dt) {
+        double n = norm(w), angle = n * dt * .5, k = n ? std::sin(angle) / n : 0;
+        return {std::cos(angle), w[0] * k, w[1] * k, w[2] * k};
+    }
+    static Vec rotate(Quat q, Vec v) {
+        auto r = mul(mul(q, {0, v[0], v[1], v[2]}), {q[0], -q[1], -q[2], -q[3]});
+        return {r[1], r[2], r[3]};
+    }
+    bool reject() {
+        streak_ = 0;
+        return false;
+    }
+    bool update_field(const ImuReadback *m, bool gravity) {
+        if (!field_ || !m || m->mag_us == mag_time_) {
+            if (last_ - mag_time_ > 30000)
+                reject();
+            return false;
+        }
+        if (m->session != session_ || m->generation != generation_ || m->mag_us <= mag_time_ ||
+            m->sample_us > last_ || m->mag_us > m->sample_us || last_ - m->mag_us > 30000)
+            return reject();
+        auto elapsed = m->mag_us - mag_time_;
+        mag_time_ = m->mag_us;
+        if (elapsed > 30000)
+            reject();
+        if (!gravity || (m->mag_status & 10))
+            return reject();
+        Quat at = q_;
+        if (mag_time_ != last_) {
+            auto it = std::find_if(history_.rbegin(), history_.rend(),
+                                   [&](const auto &e) { return e.start <= mag_time_ && mag_time_ <= e.end; });
+            if (it == history_.rend())
+                return reject();
+            at = mul(it->q, step(it->rate, (mag_time_ - it->start) * 1e-6));
+        }
+        Vec v = rotate(at, {m->mag_uT[0], m->mag_uT[1], m->mag_uT[2]});
+        double n = norm(v);
+        if (!std::isfinite(n) || std::abs(n - field_) > .15 * field_ || std::hypot(v[0], v[1]) < .2 * n)
+            return reject();
+        double h = std::atan2(v[1], v[0]), d = v[2] / n;
+        if (!locked_ && !streak_) {
+            heading_ = h;
+            dip_ = d;
+        }
+        constexpr double degree = 3.14159265358979323846 / 180;
+        double err = std::remainder(heading_ - h, 360 * degree);
+        if (std::abs(err) > (locked_ ? 20 : 3) * degree || std::abs(d - dip_) > .1)
+            return reject();
+        if (++streak_ < 5)
+            return false;
+        locked_ = true;
+        q_ = unit(mul(step({0, 0, std::clamp(err * .8, -2 * degree, 2 * degree)}, elapsed * 1e-6), q_));
+        return true;
+    }
+};
+} // namespace xense::taccap

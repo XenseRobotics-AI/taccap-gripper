@@ -751,9 +751,72 @@ void IMU::off(SubId id) {
     t_.unsubscribe(id);
 }
 
+ImuCorrected IMU::read_corrected() {
+    auto ack=t_.send_cmd(protocol::Cmd::ImuCorrected,{},std::chrono::milliseconds(250));
+    if(ack.is_nack || ack.data.size()!=sizeof(ImuCorrected)) throw ProtocolError("Corrected sample unavailable");
+    ImuCorrected result{};
+    std::memcpy(&result,ack.data.data(),sizeof(result));
+    if(!result.session || !result.timestamp || (result.applied&~14) || (result.valid&3)!=3 ||
+       (result.saturation&~63) || ((result.applied&8) && (!(result.applied&6) || !(result.valid&8) ||
+          !std::isfinite(result.temperature) || result.temperature < -40 || result.temperature > 85)))
+        throw ProtocolError("Invalid compensated IMU sample");
+    for(float v:result.si) if(!std::isfinite(v)) throw ProtocolError("Nonfinite compensated sample");
+    return result;
+}
+
+ImuCalibrationState IMU::get_calibration() {
+    if (negotiate_time() != protocol::StreamSrc::ImuV2)
+        throw ProtocolError("IMU transaction needs boot session");
+    return calibration_transaction(ImuAction::Read, {});
+}
+
+ImuCalibrationState IMU::calibration_transaction(ImuAction action, ImuCalibrationKey key,
+                                                  const ImuCalibrationRecord* record) {
+    std::vector<uint8_t> payload{1};
+    if (action != ImuAction::Read) {
+        if (action > ImuAction::Restore || key.version != 1 || !key.transaction || !key.session ||
+            !key.groups || key.groups > 7 || ((action == ImuAction::Stage) != (record != nullptr)))
+            throw ProtocolError("Invalid IMU calibration transaction");
+        key.action = static_cast<uint8_t>(action);
+        payload.resize(sizeof(key) + (record ? sizeof(*record) : 0));
+        std::memcpy(payload.data(), &key, sizeof(key));
+        if (record) std::memcpy(payload.data()+sizeof(key), record, sizeof(*record));
+    }
+    auto ack = t_.send_cmd(protocol::Cmd::ImuCalibration, payload,
+                           std::chrono::milliseconds(action==ImuAction::Read ? 1000 : 16000),
+                           bus::RetryMode::Once);
+    if (ack.is_nack)
+        throw NackError(std::string("IMU calibration refused: ")+protocol::to_string(ack.error_code),
+                        static_cast<uint8_t>(ack.error_code));
+    if (ack.data.size()!=sizeof(ImuCalibrationState))
+        throw ProtocolError("IMU calibration result unknown: invalid length");
+    ImuCalibrationState state{};
+    std::memcpy(&state,ack.data.data(),sizeof(state));
+    const auto& k=state.key;
+    if (k.version!=1 || k.action>2 || !k.role || k.role>2 || !k.session || k.groups>7 ||
+        (action!=ImuAction::Read && (k.role!=key.role || k.session!=key.session ||
+                                      std::memcmp(k.uid,key.uid,sizeof(k.uid)))))
+        throw ProtocolError("IMU calibration identity or version mismatch");
+    if ((state.flags & ~15u) || bool(k.transaction)!=bool(k.groups) || bool(k.action)!=bool(k.groups) ||
+        std::all_of(k.uid,k.uid+12,[](auto b){return !b;}) ||
+        std::all_of(k.uid,k.uid+12,[](auto b){return b==255;}))
+        throw ProtocolError("Invalid IMU calibration state or UID");
+    if (action==ImuAction::Commit || action==ImuAction::Provision) {
+        if (k.revision != key.revision+1 || state.last_commit!=key.transaction || !(state.flags&1) ||
+            (action==ImuAction::Provision && !(state.flags&8)))
+            throw ProtocolError("IMU save unconfirmed");
+    } else if (action!=ImuAction::Read) {
+        const auto phase=action==ImuAction::Abort ? 0 : action==ImuAction::Verify ? 2 : 1;
+        if(k.revision!=key.revision || k.action!=phase ||
+           (phase && (k.transaction!=key.transaction || k.groups!=key.groups)))
+            throw ProtocolError("IMU candidate mismatch");
+    }
+    return state;
+}
+
 void IMU::calibration_step(uint8_t action, std::chrono::milliseconds timeout) {
     auto ack = t_.send_cmd(protocol::Cmd::SetImuCal, {action}, timeout,
-                           bus::RetryMode::SameSeq);
+                           bus::RetryMode::Once);
     if (ack.is_nack) {
         const char* step = action == 1 ? "start" : action == 2 ? "cancel" : "save";
         throw NackError(std::string("IMU::calibrate_accel_gyro ") + step + " NACK: " +
@@ -774,7 +837,7 @@ void IMU::calibrate_accel_gyro(std::chrono::milliseconds timeout) {
 }
 
 void IMU::start_mag_calibration(std::chrono::milliseconds timeout) {
-    auto ack = t_.send_cmd(protocol::Cmd::SetImuMagCal, {0x01}, timeout);
+    auto ack = t_.send_cmd(protocol::Cmd::SetImuMagCal, {0x01}, timeout, bus::RetryMode::Once);
     if (ack.is_nack) {
         throw ProtocolError(std::string("IMU::start_mag_calibration NACK: ") +
                             protocol::to_string(ack.error_code));
@@ -782,7 +845,7 @@ void IMU::start_mag_calibration(std::chrono::milliseconds timeout) {
 }
 
 void IMU::stop_mag_calibration(std::chrono::milliseconds timeout) {
-    auto ack = t_.send_cmd(protocol::Cmd::SetImuMagCal, {0x02}, timeout);
+    auto ack = t_.send_cmd(protocol::Cmd::SetImuMagCal, {0x02}, timeout, bus::RetryMode::Once);
     if (ack.is_nack) {
         throw ProtocolError(std::string("IMU::stop_mag_calibration NACK: ") +
                             protocol::to_string(ack.error_code));
@@ -813,7 +876,7 @@ void IMU::set_mag_calibration(const std::array<float, 3>& hard_iron,
         }
     }
     auto ack = t_.send_cmd(protocol::Cmd::SetImuMagCal,
-                           protocol::encode(cal), timeout);
+                           protocol::encode(cal), timeout, bus::RetryMode::Once);
     if (ack.is_nack) {
         throw ProtocolError(std::string("IMU::set_mag_calibration NACK: ") +
                             protocol::to_string(ack.error_code));

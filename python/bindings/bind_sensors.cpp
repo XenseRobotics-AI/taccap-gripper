@@ -399,6 +399,39 @@ void bind_sensors(py::module_& m) {
         "Inertial unit: accelerometer, gyroscope, magnetometer and temperature.\n\n"
         "read_once() polls a single sample over the command channel; on_data()\n"
         "subscribes to the stream that start_streaming() drives.")
+        .def("read_corrected", [](IMU& self){
+            ImuCorrected v{};
+            { py::gil_scoped_release release; v=self.read_corrected(); }
+            py::dict d;
+            d["timestamp_us"]=uint64_t(v.timestamp); d["session"]=uint64_t(v.session);
+            d["seq"]=uint16_t(v.seq); d["valid_flag"]=uint16_t(v.valid);
+            d["applied_mask"]=v.applied; d["saturation_mask"]=v.saturation;
+            d["temperature_c"]=float(v.temperature);
+            d["accel_mps2"]=py::make_tuple(float(v.si[0]),float(v.si[1]),float(v.si[2]));
+            d["gyro_radps"]=py::make_tuple(float(v.si[3]),float(v.si[4]),float(v.si[5]));
+            return d;
+        })
+        .def("_calibration_rpc", [](IMU& self, py::bytes wire) {
+            const std::string bytes = wire;
+            ImuCalibrationState state{};
+            if (bytes == std::string(1,1)) {
+                py::gil_scoped_release release;
+                state = self.get_calibration();
+            } else {
+                ImuCalibrationKey key{};
+                ImuCalibrationRecord record{};
+                if (bytes.size()!=sizeof(key) && bytes.size()!=sizeof(key)+sizeof(record))
+                    throw py::value_error("Invalid IMU calibration length");
+                std::memcpy(&key,bytes.data(),sizeof(key));
+                if (bytes.size()>sizeof(key))
+                    std::memcpy(&record,bytes.data()+sizeof(key),sizeof(record));
+                if (!key.action) throw py::value_error("Invalid action");
+                py::gil_scoped_release release;
+                state = self.calibration_transaction(static_cast<ImuAction>(key.action),key,
+                            bytes.size()>sizeof(key) ? &record : nullptr);
+            }
+            return py::bytes(reinterpret_cast<const char*>(&state),sizeof(state));
+        })
         .def_static("decode_v3", [](py::bytes payload) {
             const std::string bytes = payload;
             return IMU::decode_v3(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());

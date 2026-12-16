@@ -100,6 +100,44 @@ struct MagBatch {
     }
 };
 
+// Little-endian MCU protocol. Raw offsets are chip-axis trims, not SI biases.
+#pragma pack(push, 1)
+struct ImuCompensation {
+    uint8_t flags, divisor, accel_fs, gyro_fs, accel_filter, gyro_filter, reserved[2];
+    float low, high, bias[6], slope[6], matrix[2][9];
+};
+struct ImuCorrected {
+    uint64_t timestamp, session;
+    float si[6], temperature;
+    uint16_t seq, valid;
+    uint8_t applied, saturation, reserved[6];
+};
+static_assert(sizeof(ImuCorrected)==56);
+struct ImuCalibrationRecord {
+    int16_t gyro[3], accel[3];
+    uint8_t valid;
+    float hard[3], soft[9];  // device axes, uT and row-major
+    ImuCompensation model;
+};
+struct ImuCalibrationKey {
+    uint8_t version, action, role, groups;
+    uint8_t uid[12];
+    uint64_t session, transaction;
+    uint32_t revision;
+};
+struct ImuCalibrationState {
+    ImuCalibrationKey key;
+    uint64_t last_commit;
+    uint32_t flags;
+    ImuCalibrationRecord saved, active;
+    int16_t factory_gyro[3], factory_accel[3];
+    uint8_t factory_valid;
+};
+#pragma pack(pop)
+static_assert(sizeof(ImuCalibrationState) == 455);
+static_assert(sizeof(ImuCalibrationKey) == 36);
+enum class ImuAction : uint8_t { Read=0, Stage=1, Static=2, Verify=3, Commit=4, Abort=5, Reset=6, Provision=7, Restore=8 };
+
 class IMU {
 public:
     using SubId    = bus::Transport::SubscriptionId;
@@ -110,6 +148,16 @@ public:
     // Generation zero identifies the build even before streaming. Older firmware
     // rejects this optional request and remains usable through the existing APIs.
     // Only request snapshots from the application thread, outside callbacks.
+    // 0x6c is a separate latest-value view. V3 always keeps its raw counts.
+    ImuCorrected read_corrected();
+    // Exclusive stopped stream. Use the returned key with a fresh nonzero
+    // transaction and group bits (1 trims, 2 field, 4 model). Stage/Static/
+    // Reset/Restore -> Verify -> Commit. Abort before Commit only. On lost
+    // ACK query last_commit and revision instead of replaying a Flash write.
+    // Provision permanently designates the current record as factory baseline.
+    ImuCalibrationState get_calibration();
+    ImuCalibrationState calibration_transaction(ImuAction action, ImuCalibrationKey key,
+                                                const ImuCalibrationRecord* record = nullptr);
     bool supports_profile();
     bool supports_mag_history();
     // Application thread only. Reads are idempotent within the retention

@@ -117,3 +117,24 @@ TEST(FollowerImu, BadMagCalibrationNeverTouchesBus) {
     EXPECT_THROW(imu.set_mag_calibration({NAN,0,0}, {1,0,0,0,1,0,0,0,1}), tx::ProtocolError);
     EXPECT_FALSE(pty.expect_frame(50).has_value());
 }
+
+#include <taccap/components/imu_attitude.hpp>
+TEST(ImuAttitude, TimedHeadingAndDisturbance) {
+    tx::ImuAttitude pose(7,42,50);
+    tx::ImuSampleV3 s{}; s.boot_session_id=7; s.valid_flag=3;
+    s.timestamp_is_64bit=true; s.accel_mps2[2]=9.80665f;
+    tx::ImuReadback m{}; m.session=7; m.generation=42;
+    constexpr double pi=3.141592653589793;
+    for(int i=0;i<=600;i++){
+        s.mcu_timestamp_us=100000+i*5000; s.seq=i;
+        s.gyro_radps[2]=i>200?float(pi/2):0;
+        m.sample_us=s.mcu_timestamp_us; m.mag_us=m.sample_us-25000;
+        double h=std::max(0,i-205)*pi/400;
+        m.mag_uT={float(50*std::cos(h)),float(-50*std::sin(h)),0};
+        if(i==150) m.mag_uT[0]=300;
+        auto p=pose.feed(s,&m);
+        if(i==150) EXPECT_FALSE(p.magnetic);
+        if(i==600) { EXPECT_TRUE(p.magnetic); EXPECT_NEAR(std::abs(p.wxyz[3]),1.,1e-7); }
+    }
+    EXPECT_THROW(pose.feed(s),std::invalid_argument);
+}
