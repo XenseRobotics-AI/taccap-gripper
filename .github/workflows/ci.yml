@@ -148,7 +148,7 @@ jobs:
         with:
           repository: XenseRobotics-AI/tc-gu-01
           ref: >-
-            ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 56 && 'd59b95aee9891f7ed1c6291175c87bfe692abba2' ||
+            ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 56 && '01c62f215e915b3195cd8b45cdda2155772dd7dd' ||
                 github.event_name == 'pull_request' && github.event.pull_request.number == 29 && 'refs/pull/23/head' ||
                 'hw_v1.1.0' }}
           path: third_party/firmware/tc-gu-01
