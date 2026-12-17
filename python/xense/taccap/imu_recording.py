@@ -109,7 +109,11 @@ class MagWriter:
                     "stream sealed unexpectedly" if page.sealed else "stream not sealed"
                 )
             elif page.fault:
-                reason = "device fault"
+                reason = {
+                    4: "native stream fault",
+                    8: "magnetic history fault",
+                    12: "native stream and magnetic history fault",
+                }.get(getattr(page, "fault_flags", 0), "device fault")
             elif page.dropped or page.first != self.cursor:
                 reason = "reader overrun or cursor mismatch"
             if reason:
@@ -534,6 +538,40 @@ def expected_firmware(config, role):
     if role == "slave" and "slave_commit" in config:
         return config["slave_commit"]
     return config["firmware_commit"]
+
+
+def verify_repeat_trace(info):
+    """Cross-check optional, sealed op 12. Equality by itself is not loss."""
+    b = info["finish"]
+    t = info.get("repeat_trace")
+    _check(
+        isinstance(t, dict)
+        and t["version"] == 1
+        and t["session"] == b["session"]
+        and t["generation"] == b["generation"]
+        and t["divisor"] == b["divisor"]
+        and t["flags"] == b["flags"] == 3
+        and not any(
+            t[k] for k in ("reason", "fault_us", "pending_edges", "fifo_records")
+        )
+        and t["records"] == b["published"] + b["warmup"]
+        and 0 <= t["duplicates"] < t["records"]
+        and 0 < t["max_run"] <= t["duplicates"] + 1
+        and t["window_records"] == (t["records"] - 1) % 1024 + 1
+        and 0 <= t["window_duplicates"] <= min(t["window_records"], t["duplicates"])
+        and 0 <= t["warnings"] <= (t["records"] + 1023) // 1024
+        and (
+            0 < t["warning_us"] <= b["last_us"]
+            and 8 <= t["warning_records"] <= min(1024, t["records"])
+            and t["warning_duplicates"] <= min(t["warning_records"], t["duplicates"])
+            and t["warning_duplicates"] * 5 > t["warning_records"]
+            if t["warnings"]
+            else not any(
+                t[k] for k in ("warning_us", "warning_records", "warning_duplicates")
+            )
+        ),
+        f"Invalid six-axis repeat evidence: {t}",
+    )
 
 
 def verify_ag_startup(info, sealed):
@@ -1117,6 +1155,8 @@ def _verify_segment(cap, role, *, verify_shared_rate=False):
     a, b, d = info["start"], info["finish"], info["trace"]
     _check(cap["imu_format"] == 3 and 1 <= cap["divisor"] <= 11, "Require native V3")
     _verify_profile(cap, info)
+    if cap.get("require_repeat_trace"):
+        verify_repeat_trace(info)
     if cap.get("require_ag_startup"):
         verify_ag_startup(info, False)
         verify_ag_startup(info, True)
@@ -1866,6 +1906,8 @@ def export_wrist(
                 )
                 q["frame_window"] = window
             _export_frames(frames, stage / item["video_timestamps"], offset, q, window)
+            if capture.get("require_repeat_trace"):
+                q["repeat_trace"] = info["repeat_trace"]
             if capture.get("require_ag_startup"):
                 q["ag_startup"] = info["ag_startup"]
             if capture.get("stationary"):

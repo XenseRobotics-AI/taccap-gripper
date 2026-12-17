@@ -1216,6 +1216,18 @@ struct NativeImuTrace {
 };
 static_assert(sizeof(NativeImuTrace) == 132);
 
+// Optional 0x1A op 12. 1=count excess, 2=paired pattern, 3=frozen.
+struct ImuRepeatTrace {
+    uint8_t version, reason;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session, fault_us, warning_us;
+    uint32_t records, duplicates, warnings, equal_mask;
+    uint16_t window_records, window_duplicates, max_run, fifo_records, pending_edges, divisor;
+    uint16_t warning_records, warning_duplicates;
+};
+static_assert(sizeof(ImuRepeatTrace) == 64);
+
 // Optional 0x1A op 10. State 1 settling, 2 ready, 3 failed.
 struct ImuAgStartup {
     uint8_t version, state;

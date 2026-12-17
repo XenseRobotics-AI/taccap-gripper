@@ -92,7 +92,8 @@ struct MagBatch {
     uint32_t age_count{}, age_over_20ms{}, max_age_us{};
     uint64_t session{}, poll_us{}, latest_us{};
     uint8_t divisor{}, mode{}, slv0_ctrl{}, delay_ctrl{}, status{};
-    bool sealed{}, fault{};
+    bool sealed{}, fault{};  // aggregate retained for existing consumers
+    uint8_t fault_flags{};   // 0x04 native stream, 0x08 magnetic history
     std::vector<MagSample> samples;
     uint32_t next_cursor() const { return first + static_cast<uint32_t>(samples.size()); }
     bool fresh(uint64_t max_age_us = 30000) const {
@@ -197,6 +198,7 @@ public:
     protocol::ImuGuardTrace guard_trace(uint32_t generation);
     // Optional first-fault evidence. Older firmware can continue using guard_trace.
     protocol::ImuMagTrace mag_trace(uint32_t generation);
+    protocol::ImuRepeatTrace repeat_trace(uint32_t generation);
     protocol::ImuAgStartup ag_startup(uint32_t generation);
     protocol::ImuMagIo mag_io(uint32_t generation);
     protocol::ImuMagStartup mag_startup(uint32_t generation);

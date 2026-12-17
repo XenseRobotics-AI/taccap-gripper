@@ -701,6 +701,12 @@ def test_shadow_read_schedule_is_proved_by_both_snapshots(divisor, path):
     [
         ({"sealed": True, "fault": True}, "stream sealed.*fault=True"),
         ({"fault": True}, "device fault"),
+        ({"fault": True, "fault_flags": 4}, "native stream fault"),
+        ({"fault": True, "fault_flags": 8}, "magnetic history fault"),
+        (
+            {"fault": True, "fault_flags": 12},
+            "native stream and magnetic history fault",
+        ),
         ({"session": 43}, "wrong epoch"),
         ({"dropped": 1, "first": 1}, "reader overrun"),
     ],

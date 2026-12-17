@@ -189,6 +189,20 @@ def startup_clock(cap):
         rec.record_raw_clock(cap)
 
 
+def failure_repeat(g, epoch, info):
+    """Best effort, never mask the original error on older firmware."""
+    try:
+        trace = fields(g.imu.repeat_trace(epoch["generation"]))
+        require(
+            trace["session"] == epoch["session"]
+            and trace["generation"] == epoch["generation"],
+            "Stale repeat trace",
+        )
+        info["failure_repeat_trace"] = trace
+    except Exception as exc:
+        info["repeat_trace_error"] = str(exc)
+
+
 def begin(g, profile, d, role, info, qualified):
     try:
         return (
@@ -202,6 +216,7 @@ def begin(g, profile, d, role, info, qualified):
             try:
                 status = g.native_imu_status()
                 info["interrupted"] = fields(status)
+                failure_repeat(g, info["interrupted"], info)
                 info["failure_ag_startup"] = fields(g.imu.ag_startup(status.generation))
             except Exception as exc:
                 info["ag_startup_error"] = str(exc)
@@ -288,7 +303,12 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
     )
     if check_io:
         cap["require_mag_io"] = True
-    for key in ("require_ag_startup", "require_frame_gate", "strict_mag_gaps"):
+    for key in (
+        "require_ag_startup",
+        "require_repeat_trace",
+        "require_frame_gate",
+        "strict_mag_gaps",
+    ):
         option = config.get(key, False)
         require(
             type(option) is bool and (not option or cap["strict_imu"]),
@@ -614,6 +634,11 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                             g.imu.ag_startup(info["finish"]["generation"])
                         )
                         rec.verify_ag_startup(info, True)
+                    if cap.get("require_repeat_trace"):
+                        info["repeat_trace"] = fields(
+                            g.imu.repeat_trace(info["finish"]["generation"])
+                        )
+                        rec.verify_repeat_trace(info)
                     started.remove(r)
                     if cap["strict_imu"]:
                         info["guard_trace"] = fields(
@@ -660,6 +685,8 @@ def capture(root, config, seconds, d, frames, images, stationary=False):
                     pump.close()
                 for r in started:
                     g = dev[r]
+                    if cap.get("require_repeat_trace") or qualified:
+                        failure_repeat(g, cap[r]["start"], cap[r])
                     if check_io:
                         try:
                             cap[r]["failure_mag_io"] = fields(

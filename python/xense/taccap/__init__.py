@@ -222,6 +222,9 @@ CameraFrame = _taccap_native.CameraFrame
 IMU = _taccap_native.IMU
 NativeImuStatus = _taccap_native.NativeImuStatus
 ImuAgStartup = _taccap_native.ImuAgStartup
+ImuRatePlan = _taccap_native.ImuRatePlan
+ImuRepeatTrace = _taccap_native.ImuRepeatTrace
+resolve_imu_rate = _taccap_native.resolve_imu_rate
 ImuMagIo = _taccap_native.ImuMagIo
 ImuMagStartup = _taccap_native.ImuMagStartup
 ImuMagTrace = _taccap_native.ImuMagTrace
@@ -266,6 +269,31 @@ ProtocolError = _taccap_native.ProtocolError
 CrcError = _taccap_native.CrcError
 IoError = _taccap_native.IoError
 TimeoutError = _taccap_native.TimeoutError
+
+
+def start_imu_rate(gripper, hz, mode="native", *, profile=None, companion_hz=100):
+    """Return (plan, native status or None). Fixed mode uses stop_streaming()."""
+    plan = resolve_imu_rate(hz, mode)
+    if plan.native:
+        if profile is None:
+            status = gripper.start_native_imu_v3(plan.divisor, companion_hz)
+        else:
+            status = gripper.start_configured_imu_v3(
+                profile, plan.divisor, companion_hz
+            )
+        return plan, status
+    if profile is not None:
+        raise ValueError("A hardware profile requires native V3")
+    if isinstance(gripper, LeaderGripper):
+        gripper.start_exchange(
+            imu_hz=int(hz), encoder_hz=companion_hz, fallback_to_streaming=False
+        )
+    elif isinstance(gripper, FollowerGripper):
+        gripper.start_exchange(imu_hz=int(hz), motor_hz=companion_hz)
+    else:
+        raise TypeError("Expected a leader or follower gripper")
+    return plan, None
+
 
 __all__ = [
     "__version__",
@@ -398,6 +426,10 @@ __all__ = [
     "IMU",
     "NativeImuStatus",
     "ImuAgStartup",
+    "ImuRatePlan",
+    "ImuRepeatTrace",
+    "resolve_imu_rate",
+    "start_imu_rate",
     "ImuMagIo",
     "ImuMagStartup",
     "ImuMagTrace",

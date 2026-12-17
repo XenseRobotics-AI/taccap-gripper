@@ -6,6 +6,7 @@
 
 #include <thread>
 #include <algorithm>
+#include <bitset>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
@@ -85,6 +86,36 @@ struct IMU::Capture {
         } catch (...) { bad = true; }
     }
 };
+
+protocol::ImuRepeatTrace IMU::repeat_trace(uint32_t generation) {
+    if (!generation) throw ProtocolError("Repeat trace requires a generation");
+    std::vector<uint8_t> req(5);
+    req[0] = 12;
+    std::memcpy(req.data() + 1, &generation, sizeof(generation));
+    auto ack = t_.send_cmd(protocol::Cmd::NativeImuStatus, req, std::chrono::milliseconds(250));
+    protocol::ImuRepeatTrace s{};
+    if (ack.is_nack || ack.data.size() != sizeof(s))
+        throw ProtocolError("Repeat trace unavailable or malformed");
+    std::memcpy(&s, ack.data.data(), sizeof(s));
+    const bool paired = s.records >= 33 &&
+        (s.equal_mask == 0xaaaaaaaaU || s.equal_mask == 0x55555555U ||
+         (s.records >= 64 && (s.equal_mask & 0x55555555U) == 0x55555555U &&
+          std::bitset<32>(~s.equal_mask).count() >= 8));
+    if (s.version != 1 || s.generation != generation || (s.flags & ~7u) ||
+        ((s.flags & 1u) && !s.session) || s.reason > 3 || !s.divisor || s.divisor > 11 || s.duplicates > s.records ||
+        s.window_records > 1024 || s.window_duplicates > s.window_records ||
+        s.window_records > s.records || s.window_duplicates > s.duplicates ||
+        s.max_run > s.records || s.warning_records > 1024 || s.warning_duplicates > s.warning_records ||
+        (s.warnings ? (!s.warning_us || s.warning_records < 8 ||
+                       s.warning_duplicates * 5u <= s.warning_records)
+                    : (s.warning_us || s.warning_records || s.warning_duplicates)) ||
+        (s.reason ? !s.fault_us : (s.fault_us || s.pending_edges || s.fifo_records)) ||
+        (s.reason == 1 && (s.pending_edges < 3 || s.fifo_records < 2u * s.pending_edges)) ||
+        (s.reason == 2 && !paired) ||
+        (s.reason == 3 && (s.max_run < 8 || s.max_run * s.divisor < 64)))
+        throw ProtocolError("Inconsistent IMU repeat trace");
+    return s;
+}
 
 protocol::ImuAgStartup IMU::ag_startup(uint32_t generation) {
     if (!generation) throw ProtocolError("Six-axis startup requires a generation");
@@ -357,7 +388,8 @@ MagBatch IMU::read_mag_batch(uint32_t generation, uint64_t session, uint32_t cur
     out.published = h.published;
     out.observations = h.observations;
     out.sealed = h.flags & 2;
-    out.fault = h.flags & 12;
+    out.fault_flags = h.flags & 12;
+    out.fault = out.fault_flags != 0;
     out.poll_us = h.poll_us;
     out.latest_us = h.latest_us;
     out.dor = h.dor;

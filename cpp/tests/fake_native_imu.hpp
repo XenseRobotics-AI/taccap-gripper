@@ -41,6 +41,7 @@ struct FakeNativeImu {
 
     std::atomic<bool> mag_enabled{false};
     std::atomic<int> corrupt_mag{0};
+    std::atomic<bool> repeat_start_fault{false};
     std::atomic<uint32_t> magnetic_count{300};
     // The PTY produces one A/G row per 10 ms of simulated device time.
     std::atomic<bool> mag_follow_imu{false};
@@ -72,6 +73,9 @@ struct FakeNativeImu {
         h.count = std::min(24u, count - h.first);
         h.mode = 8; h.delay_ctrl = 0x80; h.slv0_ctrl = 0x81; h.polls = 3400; h.age_count = 3300; h.max_age_us = 9876;
         if (corrupt_mag == 7) ++h.dor;
+        if (corrupt_mag == 12) h.flags |= 4;
+        if (corrupt_mag == 13) h.flags |= 8;
+        if (corrupt_mag == 14) h.flags |= 12;
         if (corrupt_mag == 9) h.max_age_us = 40000;
         if (corrupt_mag == 10) {
             // Stopped producer. Header freshness is still just 100 us.
@@ -162,6 +166,24 @@ struct FakeNativeImu {
         if (f.payload.size() != 5) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
         uint32_t generation;
         std::memcpy(&generation, f.payload.data()+1, 4);
+        if (f.payload[0] == 12) {
+            if (!trace_enabled) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
+            tp::ImuRepeatTrace t{};
+            t.version=1; t.flags=s.flags; t.session=s.session; t.generation=s.generation;
+            t.divisor=1; t.records=1024; t.duplicates=207; t.max_run=5;
+            t.window_records=t.warning_records=1024;
+            t.window_duplicates=t.warning_duplicates=bad_trace ? 0 : 207;
+            t.warnings=1; t.warning_us=123456;
+            if (repeat_start_fault) {
+                t = {};
+                t.version=1; t.divisor=1; t.flags=4; t.generation=s.generation;
+                t.fifo_records=6; t.pending_edges=3; t.reason=1; t.fault_us=790;
+            }
+            std::vector<uint8_t> bytes(sizeof(t));
+            std::memcpy(bytes.data(), &t, sizeof(t));
+            pty.send_response(f.seq, f.cmd, bytes);
+            return;
+        }
         if (f.payload[0] == 11) {
             if (!trace_enabled) { pty.send_nack(f.seq, tp::ErrorCode::InvalidParam); return; }
             tp::ImuMagIo t{};

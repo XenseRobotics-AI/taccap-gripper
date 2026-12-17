@@ -423,9 +423,39 @@ def _emit_sizes(
     return sizes, None
 
 
+def repeat_supported(firmware: Path) -> bool:
+    # 0x1A/12 is optional. Old V3 releases have no corresponding wire type.
+    header = firmware / "App" / "drivers" / "imu_rate.h"
+    return header.is_file() and "imu_repeat_trace_t" in header.read_text()
+
+
+def struct_map(firmware: Path):
+    if repeat_supported(firmware):
+        return {**STRUCT_MAP, "imu_repeat_trace_t": "ImuRepeatTrace"}
+    return STRUCT_MAP
+
+
+def constant_map(firmware: Path):
+    if not repeat_supported(firmware):
+        return CONSTANT_MAP
+    fields = (
+        "version reason flags generation session fault_us warning_us records "
+        "duplicates warnings equal_mask window_records window_duplicates max_run "
+        "fifo_records pending_edges divisor warning_records warning_duplicates"
+    )
+    return [
+        *CONSTANT_MAP,
+        *[
+            (f"offsetof(imu_repeat_trace_t, {k})", f"offsetof(tp::ImuRepeatTrace, {k})")
+            for k in fields.split()
+        ],
+    ]
+
+
 def check_sizes(firmware: Path, cc: str, cxx: str) -> list[str]:
     """Compare sizeof() for every STRUCT_MAP pair, as the compiler sees it."""
-    c_names = sorted(STRUCT_MAP)
+    structs = struct_map(firmware)
+    c_names = sorted(structs)
 
     def fw_expr(name: str) -> str:
         macro = WIRE_SIZE_MACRO.get(name)
@@ -444,7 +474,7 @@ def check_sizes(firmware: Path, cc: str, cxx: str) -> list[str]:
             "int main() {",
         ]
         + [
-            f'  std::printf("{STRUCT_MAP[n]}=%zu\\n", sizeof(tp::{STRUCT_MAP[n]}));'
+            f'  std::printf("{structs[n]}=%zu\\n", sizeof(tp::{structs[n]}));'
             for n in c_names
         ]
         + ["  return 0;", "}", ""]
@@ -477,18 +507,19 @@ def check_sizes(firmware: Path, cc: str, cxx: str) -> list[str]:
 
     errors = []
     for n in c_names:
-        if fw_sizes[n] == sdk_sizes[STRUCT_MAP[n]]:
+        if fw_sizes[n] == sdk_sizes[structs[n]]:
             continue
         via = f" ({WIRE_SIZE_MACRO[n]})" if n in WIRE_SIZE_MACRO else ""
         errors.append(
             f"wire size mismatch: firmware {n}{via} = {fw_sizes[n]} B, "
-            f"SDK {STRUCT_MAP[n]} = {sdk_sizes[STRUCT_MAP[n]]} B"
+            f"SDK {structs[n]} = {sdk_sizes[structs[n]]} B"
         )
     return errors
 
 
 def check_constants(firmware: Path, cc: str, cxx: str) -> list[str]:
     """Compare every CONSTANT_MAP row's value, as the compiler sees it."""
+    constants = constant_map(firmware)
     c_src = "\n".join(
         [
             "#include <stddef.h>",
@@ -498,7 +529,7 @@ def check_constants(firmware: Path, cc: str, cxx: str) -> list[str]:
         ]
         + [
             f'  printf("c{i}=%lu\\n", (unsigned long)({fw}));'
-            for i, (fw, _) in enumerate(CONSTANT_MAP)
+            for i, (fw, _) in enumerate(constants)
         ]
         + ["  return 0;", "}", ""]
     )
@@ -511,7 +542,7 @@ def check_constants(firmware: Path, cc: str, cxx: str) -> list[str]:
         ]
         + [
             f'  std::printf("c{i}=%lu\\n", (unsigned long)({sdk}));'
-            for i, (_, sdk) in enumerate(CONSTANT_MAP)
+            for i, (_, sdk) in enumerate(constants)
         ]
         + ["  return 0;", "}", ""]
     )
@@ -540,7 +571,7 @@ def check_constants(firmware: Path, cc: str, cxx: str) -> list[str]:
         if err:
             return [err.replace("STRUCT_MAP", "CONSTANT_MAP")]
     errors = []
-    for i, (label, sdk) in enumerate(CONSTANT_MAP):
+    for i, (label, sdk) in enumerate(constants):
         fw, have = fw_vals[f"c{i}"], sdk_vals[f"c{i}"]
         if fw != have:
             errors.append(
@@ -643,11 +674,11 @@ def main() -> int:
     errors += compare_tables("stop reason", fw_stops, sdk_stops)
 
     print(
-        f"payloads:    {len(STRUCT_MAP)} structs size-checked ({args.cc} / {args.cxx})"
+        f"payloads:    {len(struct_map(fw_dir))} structs size-checked ({args.cc} / {args.cxx})"
     )
     errors += check_sizes(fw_dir, args.cc, args.cxx)
 
-    print(f"constants:   {len(CONSTANT_MAP)} wire constants compared")
+    print(f"constants:   {len(constant_map(fw_dir))} wire constants compared")
     errors += check_constants(fw_dir, args.cc, args.cxx)
 
     print()

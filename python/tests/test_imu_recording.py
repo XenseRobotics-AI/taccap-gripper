@@ -1388,3 +1388,65 @@ def test_vio_rejects_wrong_pair_and_unverified_model(tmp_path, bad):
         )
     assert not (tmp_path / "bad").exists()
     assert not list(tmp_path.glob(".imu-*"))
+
+
+def test_repeat_trace_keeps_dense_equal_window_and_rejects_stale_evidence():
+    epoch = dict(session=42, generation=19, flags=3, divisor=1)
+    info = dict(
+        finish=dict(epoch, published=896, warmup=128, last_us=1600000),
+        repeat_trace=dict(
+            epoch,
+            version=1,
+            reason=0,
+            fault_us=0,
+            fifo_records=0,
+            pending_edges=0,
+            records=1024,
+            duplicates=207,
+            max_run=5,
+            window_records=1024,
+            window_duplicates=207,
+            warnings=1,
+            warning_records=1024,
+            warning_duplicates=207,
+            warning_us=1600000,
+        ),
+    )
+    rec.verify_repeat_trace(info)
+    for key, bad in dict(
+        flags=7,
+        session=24,
+        generation=20,
+        reason=1,
+        records=1023,
+        warning_us=0,
+        warning_duplicates=200,
+        max_run=209,
+        divisor=5,
+        pending_edges=2,
+    ).items():
+        with pytest.raises(ValueError, match="repeat evidence"):
+            rec.verify_repeat_trace(
+                dict(info, repeat_trace=dict(info["repeat_trace"], **{key: bad}))
+            )
+
+
+def test_optional_repeat_trace_does_not_obscure_start_failure(monkeypatch):
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[2] / "scripts/imu_trace")
+    )
+    import capture
+
+    epoch = dict(session=3, generation=9)
+    for result in (
+        None,
+        SimpleNamespace(session=4, generation=9),
+        SimpleNamespace(**epoch),
+    ):
+        info = {}
+        imu = SimpleNamespace(repeat_trace=lambda *_: result)
+        capture.failure_repeat(SimpleNamespace(imu=imu), epoch, info)
+        if result is None or result.session != 3:
+            assert "repeat_trace_error" in info and "failure_repeat_trace" not in info
+        else:
+            assert info["failure_repeat_trace"] == epoch

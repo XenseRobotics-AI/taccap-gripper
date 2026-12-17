@@ -317,3 +317,31 @@ def test_strict_stream_stops_derived_output_at_first_degraded_row():
     np.testing.assert_allclose(np.rad2deg(raw.gyro_radps), [0, 0.27, 0])
     with pytest.raises(ValueError, match="invalid"):
         RestTracking(**NOISE, confirmed_initial_rest=True, reject_degraded_bias=1)
+
+
+def test_dual_outputs_advance_once_and_isolate_fast_corrections():
+    tracker = GyroCompensator("fixture", trace(), **NOISE)
+    stable = GyroCompensator("fixture", trace(), stable_only=True, **NOISE)
+    saw_preview = False
+    for i in range(3300):
+        decision = True if i <= 1500 else False if i >= 3250 else None
+        v = 0 if i <= 1500 else 0.008 if i < 2400 else 0.04 if i < 2850 else 0
+        noise = (0.12 if i % 2 else -0.12) if i > 1500 else 0
+        raw = sample(i, gyro=(0, 0, v + noise))
+        motion, preview = tracker.feed_dual(raw, confirmed_stationary=decision)
+        reference = stable.feed(raw, confirmed_stationary=decision)
+        assert motion.raw is preview.raw is reference.raw is raw
+        assert motion.quality == reference.quality
+        assert motion.applied_radps == reference.applied_radps
+        if i <= 1500:
+            assert motion.gyro_radps is preview.gyro_radps is None
+            continue
+        np.testing.assert_allclose(motion.gyro_radps, reference.gyro_radps, atol=1e-15)
+        if decision is False:
+            assert motion is preview
+        saw_preview |= motion.applied_radps != preview.applied_radps
+    assert saw_preview
+    assert tracker.status()["updates"] == stable.status()["updates"]
+    with pytest.raises(ValueError):
+        tracker.feed_dual(raw)
+    assert not tracker.ready

@@ -522,3 +522,43 @@ def test_short_dip_within_rotation_does_not_rearm_candidates():
     for _ in range(45):
         i = _block(b, i, noise=0.14)
     assert b.last_observation_us > last_rest
+
+
+@pytest.mark.parametrize("spin", [-0.03, 0.03, -0.025, 0.025])
+def test_slow_step_never_reuses_onset_or_stop_block(spin):
+    b = tracker(auto_rest=True)
+    i = 0
+    for _ in range(26):
+        i = _block(b, i, noise=0.14)
+    rest_end = b.status()["time_us"]
+    for _ in range(30):
+        i = _block(b, i, noise=0.14, spin=spin)
+        assert b.last_candidate_us <= rest_end
+        assert b.last_observation_us <= rest_end
+        np.testing.assert_allclose(b.bias_radps, b.seed.bias_radps, atol=1e-12)
+    stop = b.status()["time_us"]
+    for _ in range(45):
+        i = _block(b, i, noise=0.14)
+        assert not rest_end < b.last_candidate_us <= stop
+        assert not rest_end < b.last_observation_us <= stop
+    assert b.last_observation_us > stop
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_long_direction_window_veto_survives_the_stop(sign):
+    b = tracker(auto_rest=True, stable_only=True)
+    i = 0
+    for _ in range(30):
+        i = _block(b, i, noise=0.14)
+    start = b.status()["time_us"]
+    # Alternating block means avoid the coherent pair detector. The
+    # signed trend alone must veto the pending samples, including the tail.
+    for k in range(25):
+        i = _block(b, i, noise=0.14, spin=sign * (0.012 if k % 2 else 0.027))
+        assert b.last_observation_us <= start
+    stop = b.status()["time_us"]
+    assert b.status()["veto_through_us"] == stop
+    for _ in range(45):
+        i = _block(b, i, noise=0.14)
+        assert not start < b.last_observation_us <= stop
+    assert b.last_observation_us > stop

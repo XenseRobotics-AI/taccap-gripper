@@ -26,6 +26,13 @@ class CompensatedSample(NamedTuple):
     applied_radps: tuple | None = None
 
 
+class GyroOutputs(NamedTuple):
+    """Two causal views of the same unmodified sample, advanced exactly once."""
+
+    motion: CompensatedSample
+    preview: CompensatedSample
+
+
 class GyroCompensator:
     """One volatile startup fit followed by causal dynamic bias tracking.
 
@@ -149,6 +156,29 @@ class GyroCompensator:
         finally:
             self._rows.clear()
         self._tracker = DynamicGyroBias(self._device_id, trace, seed, **self._options)
+
+    def feed_dual(self, sample, *, confirmed_stationary=None):
+        """Use instead of feed. Route motion to integration, preview to rest diagnostics.
+
+        The preview may use reversible estimates that attenuate slow yaw. Both
+        views inherit the same startup, invalidation and temperature limits.
+        """
+        preview = self.feed(sample, confirmed_stationary=confirmed_stationary)
+        if preview.gyro_radps is None:
+            return GyroOutputs(preview, preview)
+        motion_bias = self._tracker.applied_motion_radps
+        if motion_bias is preview.applied_radps:
+            return GyroOutputs(preview, preview)
+        motion = preview._replace(
+            gyro_radps=tuple(
+                w + fast - slow
+                for w, fast, slow in zip(
+                    preview.gyro_radps, preview.applied_radps, motion_bias
+                )
+            ),
+            applied_radps=motion_bias,
+        )
+        return GyroOutputs(motion, preview)
 
     def feed(self, sample, *, confirmed_stationary=None):
         """The row completing the fit is still initialization, never scored in-sample."""

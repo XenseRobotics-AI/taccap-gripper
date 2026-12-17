@@ -28,6 +28,35 @@ V3 载荷为 58 字节。前 44 字节与 V2 相同，C++ 的 `raw` 字段仍是
 
 可选整数 1 至 11。1125 / divisor 仅为估算，按每段 `measured_hz` 统计实际频率。V2 报文保留原有定点精度和陀螺仪每轴约 ±327.67 °/s 的表示范围。磁力计和温度沿用最近值。
 
+### 按目标频率选择
+
+Python `t.resolve_imu_rate(hz, mode)` 和 C++ `xense::taccap::resolve_imu_rate`（`<taccap/components/imu_rate.hpp>`）共用一套选择逻辑。要求有限数值，范围 1 至 1125 Hz。默认严格原生。先订阅采集回调，再启动。编码器或电机反馈的默认值仍为 100 Hz。
+
+| 模式 | 行为 | 200 / 400 / 500 / 1000 Hz 的结果 |
+| --- | --- | --- |
+| `native` | 仅接受 1125/D，D=1…11 | 四个请求都明确报错，225 等原生档可直接启动 |
+| `at_least` | 选择标称频率不低于目标的最低原生档 | D5 / D2 / D2 / D1，标称 225 / 562.5 / 562.5 / 1125 Hz |
+| `fixed` | 兼容交换模式，整数 Hz，divisor 为 0 | 请求原频率，可能选样，不承诺原始全量 |
+
+```python
+import xense.taccap as t
+
+plan = t.resolve_imu_rate(200, "at_least")
+profile = t.ImuProfile(8, 2000, 3, 3)
+plan, status = t.start_imu_rate(g, 200, "at_least", profile=profile)
+# 采集期间逐条保存 V3 数据。停止时核对实际频率、封口和序号。
+finish = g.finish_native_imu()
+diag = g.imu.repeat_trace(finish.generation)  # 仅支持子操作 12 的固件
+```
+
+`native` 和 `at_least` 要求原生 V3，配置不兼容时失败。实际速率受时钟误差影响，`at_least` 只保证档位选择。固定输出使用 `plan, _ = t.start_imu_rate(g, 400, "fixed")`，不接受自定义 profile，结束用 `g.stop_streaming()`。以上选择只作用于六轴，独立磁场历史保持标称 100 Hz。
+
+### 同值告警与故障来源
+
+可选的 `IMU.repeat_trace(generation)` 返回 64 字节只读诊断。旧固件不支持时显式查询报 ProtocolError，不影响旧 V3 开流。采集脚本配置 `require_repeat_trace: true` 需要严格模式，在封口和复读时核对代次、会话、档位和含预热的记录数。启动及运行故障时尽力保存诊断，不能将缺失快照当作无错。
+
+同值超过 20% 只记告警。reason 为 1 时记录数与待配边沿冲突，2 表示持续成对重复，3 表示长时间冻结。保护触发仍拒收本段。磁场分页保留聚合 `fault`，并提供 `fault_flags`。位 0x04 对应原生流异常，0x08 对应磁场历史异常，两位可同时出现。仅看到分页失败无法判断磁力计硬件损坏。
+
 ## 配置单次 V3 采集
 
 主从爪共用 C++ 和 Python 的 `ImuProfile`。下例中 `g` 为已连接且未开流的设备。完整记录时先订阅 V3 回调。同步查询放在采集控制线程，不要在回调内查询。

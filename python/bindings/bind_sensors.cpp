@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstring>
 #include <taccap/components/imu_evidence.hpp>
+#include <taccap/components/imu_rate.hpp>
 
 
 namespace xense::taccap::python {
@@ -144,6 +145,39 @@ void bind_sensors(py::module_& m) {
                                "or not 8-bit 3-channel.");
 
     // ---- IMU ------------------------------------------------------------
+    py::class_<ImuRatePlan>(m, "ImuRatePlan")
+        .def_readonly("requested_hz", &ImuRatePlan::requested_hz)
+        .def_readonly("nominal_hz", &ImuRatePlan::nominal_hz)
+        .def_readonly("divisor", &ImuRatePlan::divisor)
+        .def_property_readonly("native", &ImuRatePlan::native);
+    m.def("resolve_imu_rate", [](py::object hz, const std::string& mode) {
+        if (py::isinstance<py::bool_>(hz) || (!py::isinstance<py::int_>(hz) &&
+            !py::isinstance<py::float_>(hz)))
+            throw py::type_error("Expected a numeric rate in Hz");
+        return resolve_imu_rate(hz.cast<double>(), mode);
+    }, py::arg("hz"), py::arg("mode") = "native",
+       "Choose an exact native ODR, minimum nominal ODR (at_least), or fixed output.");
+    using Repeat = protocol::ImuRepeatTrace;
+    py::class_<Repeat>(m, "ImuRepeatTrace")
+        .def_readonly("version", &Repeat::version)
+        .def_readonly("reason", &Repeat::reason)
+        .def_readonly("flags", &Repeat::flags)
+        .def_readonly("generation", &Repeat::generation)
+        .def_readonly("session", &Repeat::session)
+        .def_readonly("fault_us", &Repeat::fault_us)
+        .def_readonly("warning_us", &Repeat::warning_us)
+        .def_readonly("records", &Repeat::records)
+        .def_readonly("duplicates", &Repeat::duplicates)
+        .def_readonly("warnings", &Repeat::warnings)
+        .def_readonly("equal_mask", &Repeat::equal_mask)
+        .def_readonly("window_records", &Repeat::window_records)
+        .def_readonly("window_duplicates", &Repeat::window_duplicates)
+        .def_readonly("max_run", &Repeat::max_run)
+        .def_readonly("fifo_records", &Repeat::fifo_records)
+        .def_readonly("pending_edges", &Repeat::pending_edges)
+        .def_readonly("divisor", &Repeat::divisor)
+        .def_readonly("warning_records", &Repeat::warning_records)
+        .def_readonly("warning_duplicates", &Repeat::warning_duplicates);
     using AgStartup = protocol::ImuAgStartup;
     py::class_<AgStartup>(m, "ImuAgStartup")
         .def_readonly("version", &AgStartup::version)
@@ -389,6 +423,7 @@ void bind_sensors(py::module_& m) {
         .def_readonly("status", &MagBatch::status)
         .def_readonly("sealed", &MagBatch::sealed)
         .def_readonly("fault", &MagBatch::fault)
+        .def_readonly("fault_flags", &MagBatch::fault_flags)
         .def_readonly("samples", &MagBatch::samples)
         .def_property_readonly("next_cursor", &MagBatch::next_cursor)
         .def("fresh", &MagBatch::fresh, py::arg("max_age_us") = 30000);
@@ -527,6 +562,9 @@ void bind_sensors(py::module_& m) {
             const std::string bytes = payload;
             return IMU::decode_v3(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
         }, py::arg("payload"), "Decode one recorded 58-byte V3 payload offline. Host time is decode time.")
+        .def("repeat_trace", &IMU::repeat_trace, py::arg("generation"),
+             py::call_guard<py::gil_scoped_release>(),
+             "Read optional FIFO equality diagnostics. Warning counts do not imply data loss.")
         .def("ag_startup", &IMU::ag_startup, py::arg("generation"),
              py::call_guard<py::gil_scoped_release>(),
              "Read optional six-axis qualification and pre-publication recovery diagnostics.")

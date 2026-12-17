@@ -150,15 +150,18 @@ class DynamicGyroBias:
         self.reanchors = 0
         self._turn = deque(maxlen=15)
         self._prior_turn = deque(maxlen=self._turn.maxlen)
+        self._slow_step = 0
         self._shift = 0
         self._onset_us = None
         self._freeze_fast = False
         self._restarting = False
         self._veto_through = 0
+        self._motion_through = 0
         self._reset_recovery()
         self._turning = False
         self.corrected_accel = None
         self.applied_radps = self.applied_quality = None
+        self.applied_motion_radps = None
         if forecast is not None:
             _require(
                 not auto_rest and calibration is None,
@@ -270,6 +273,8 @@ class DynamicGyroBias:
             candidate_blocks=len(self._recent),
             stable_only=self._stable_only,
             provisional=self._provisional,
+            slow_turn_guard=bool(self._slow_step),
+            veto_through_us=max(self._veto_through, self._motion_through),
             last_candidate_us=self.last_candidate_us,
             provisional_updates=self.provisional_updates,
             rollbacks=self.rollbacks,
@@ -490,7 +495,6 @@ class DynamicGyroBias:
         # A rejected block carries the full prediction covariance forward.
         mean = w.mean(0)
         gravity = a.mean(0)
-        delta = mean - self._bias
         sigma = w.std(0)
         noisy = sigma.max() > math.radians(0.22)
         self.innovation_squared = None
@@ -512,7 +516,9 @@ class DynamicGyroBias:
             return
         if automatic and not noisy:
             self._check_tilt(mean, gravity, temperatures.mean())
-            delta = mean - self._bias
+        # A fast correction is for display only. It must never change
+        # the motion gate, observation covariance, or subsequent commits.
+        delta = mean - (self._settled if automatic else self._bias)
         # Compare short innovations to the verified local step. The total
         # displacement of every new anchor stays bounded by the original seed.
         reference = self._anchor if automatic else self._reference
@@ -551,6 +557,7 @@ class DynamicGyroBias:
     def _clear_direction(self):
         self._turn.clear()
         self._prior_turn.clear()
+        self._slow_step = 0
         self._shift = 0
         self._onset_us = None
         self._freeze_fast = False
@@ -558,6 +565,10 @@ class DynamicGyroBias:
 
     def _check_shift(self, signed, now):
         previous = sum(self._prior_turn) / len(self._prior_turn)
+        # A real onset can cancel preceding bias drift. Veto the entire
+        # new window even when the absolute yaw is below the turn latch.
+        if abs(signed - previous) > math.radians(0.020):
+            self._motion_through = now
         if self._shift:
             # A single window drifting just below the release threshold
             # during a turn cannot certify its own return to rest.
@@ -589,6 +600,11 @@ class DynamicGyroBias:
         if len(self._turn) == self._turn.maxlen:
             signed = sum(self._turn) / len(self._turn)
             yaw = abs(signed)
+            # The full signed window disqualifies its own samples, not
+            # just today's oldest candidate. Never let a quiet tail promote
+            # the remaining motion blocks after the mean returns to zero.
+            if yaw > math.radians(0.015):
+                self._motion_through = block.end_us
             # Compare adjacent, disjoint windows. A local change can be
             # visible even if drift has cancelled much of the absolute rate.
             if len(self._prior_turn) == self._prior_turn.maxlen and not self._degraded:
@@ -701,6 +717,34 @@ class DynamicGyroBias:
         )
         if onset:
             self._onset_us = block.end_us
+        # Two coherent signed blocks following a small local step may be
+        # the beginning of a very slow yaw. Compare against the slow anchor
+        # before the first moving block can become a provisional estimate.
+        # Keep a separate hysteresis latch: the rolling baseline will itself
+        # move during a turn and must not certify that turn as rest.
+        a = float((prev.mean - self._settled) @ prev.direction)
+        b = float(change @ g)
+        # A two-block step must resolve above the local variation of
+        # block means. Otherwise defer to the longer signed-rate tests.
+        scatter = math.sqrt(
+            sum((u - baseline) ** 2 for u in before) / max(1, len(before) - 1)
+        )
+        if (
+            not self._slow_step
+            and a * b > 0
+            and min(abs(a), abs(b)) > math.radians(0.020)
+            and abs(a - b) < math.radians(0.010)
+            and abs(pair - baseline) > max(math.radians(0.020), 2.5 * scatter)
+            and pair * (pair - baseline) > 0
+        ):
+            self._slow_step = 1 if pair > 0 else -1
+        if self._slow_step:
+            self._veto_through = block.end_us
+            self._rollback()
+            if max(self._slow_step * a, self._slow_step * b) < math.radians(0.012):
+                self._slow_step = 0
+            self.reason = "slow turn guard"
+            return
         if self._freeze_fast:
             self._veto_through = block.end_us
             self._rollback()
@@ -738,9 +782,11 @@ class DynamicGyroBias:
             self.reason = "uncertain direction"
             return
         self.reason = "candidate"
-        if not self._stable_only and abs(
-            (prev.mean - self._settled) @ prev.direction
-        ) <= math.radians(0.075):
+        if (
+            not self._stable_only
+            and prev.end_us > self._veto_through
+            and abs((prev.mean - self._settled) @ prev.direction) <= math.radians(0.075)
+        ):
             gain = 0.80 / (1 + 0.05 * (yaw / math.radians(0.030)) ** 2)
             self._bias += gain * (prev.mean - self._bias)
             self.last_candidate_us = prev.end_us
@@ -755,7 +801,7 @@ class DynamicGyroBias:
         # A quiet tail after stopping cannot certify the earlier motion.
         if (
             self._shift
-            or candidate.end_us <= self._veto_through
+            or candidate.end_us <= max(self._veto_through, self._motion_through)
             or abs((candidate.mean - self._settled) @ candidate.direction)
             > math.radians(0.055)
         ):
@@ -894,6 +940,7 @@ class DynamicGyroBias:
                 self._window.clear()
                 self.applied_quality = "degraded"
                 self.applied_radps = (0.0, 0.0, 0.0)
+                self.applied_motion_radps = self.applied_radps
                 if self._allow_temperature_refit and confirmed_stationary is True:
                     if self._recovery_start is None:
                         self._recovery_start = now
@@ -913,6 +960,11 @@ class DynamicGyroBias:
                 self._elapsed += dt
             self.applied_quality = self.quality
             self.applied_radps = self.bias_radps
+            # Capture BEFORE observing the current block. A rollback or
+            # update at this boundary only affects the next sample.
+            self.applied_motion_radps = (
+                self.motion_bias_radps if self._provisional else self.applied_radps
+            )
             prior = w - self._bias
             if mode == "hold":
                 self.reason = "uncertain" if self._degraded else "unconfirmed"

@@ -9,6 +9,7 @@
 #include <taccap/error.hpp>
 #include <taccap/leader_gripper.hpp>
 #include <taccap/components/nine_axis.hpp>
+#include <taccap/components/imu_rate.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -537,6 +538,13 @@ TEST(ExchangeV2, ContinuousLateRepliesCannotStarveStatusOrSeal) {
     }
 }
 
+TEST(NativeImuV3, RateSelectionNeverSilentlyDecimates) {
+    for (unsigned d=1; d<=11; ++d) EXPECT_EQ(tx::resolve_imu_rate(1125.0/d).divisor, d);
+    EXPECT_THROW(tx::resolve_imu_rate(200), std::invalid_argument);
+    EXPECT_EQ(tx::resolve_imu_rate(200,"at_least").divisor, 5u);
+    EXPECT_FALSE(tx::resolve_imu_rate(200,"fixed").native());
+}
+
 TEST(NativeImuV3, FollowerGuardAndTim1AreOptInAndGenerationBound) {
     Pty pty; FakeFollower fw(pty);
     fw.native.enabled = true; fw.native.v3 = true; fw.exchange_v2 = true;
@@ -545,6 +553,7 @@ TEST(NativeImuV3, FollowerGuardAndTim1AreOptInAndGenerationBound) {
     auto start = g->start_native_imu_v3(1, 100);
     auto& imu = g->imu();
     const auto id = start.generation;
+    EXPECT_THROW(imu.repeat_trace(id), tx::ProtocolError);
     EXPECT_THROW(imu.mag_io(id), tx::ProtocolError);
     EXPECT_THROW(imu.mag_startup(id), tx::ProtocolError);
     EXPECT_THROW(imu.ag_startup(id), tx::ProtocolError);
@@ -552,6 +561,17 @@ TEST(NativeImuV3, FollowerGuardAndTim1AreOptInAndGenerationBound) {
     EXPECT_THROW(imu.guard_trace(id), tx::ProtocolError);
     fw.native.trace_enabled = true;
     EXPECT_EQ(imu.guard_trace(id).sweeps, 2u);
+    EXPECT_THROW(imu.repeat_trace(0), tx::ProtocolError);
+    EXPECT_THROW(imu.repeat_trace(id+1), tx::ProtocolError);
+    const auto repeat = imu.repeat_trace(id);
+    EXPECT_EQ(repeat.session, start.session);
+    EXPECT_EQ(repeat.duplicates, 207u);
+    EXPECT_EQ(repeat.reason, 0u);
+    fw.native.repeat_start_fault = true;
+    const auto early = imu.repeat_trace(id);
+    EXPECT_EQ(early.reason, 1u);
+    EXPECT_EQ(early.session, 0u);  // before first admitted sample
+    fw.native.repeat_start_fault = false;
     EXPECT_THROW(imu.mag_io(0), tx::ProtocolError);
     EXPECT_THROW(imu.mag_io(id + 1), tx::ProtocolError);
     EXPECT_EQ(imu.mag_io(id).session, start.session);
@@ -590,9 +610,11 @@ TEST(NativeImuV3, FollowerGuardAndTim1AreOptInAndGenerationBound) {
     g->finish_native_imu();
     EXPECT_TRUE(imu.guard_trace(id).flags & tp::NativeImuFlag::Sealed);
     EXPECT_TRUE(imu.mag_trace(id).flags & tp::NativeImuFlag::Sealed);
+    EXPECT_TRUE(imu.repeat_trace(id).flags & tp::NativeImuFlag::Sealed);
     EXPECT_TRUE(imu.mag_io(id).flags & tp::NativeImuFlag::Sealed);
     EXPECT_TRUE(imu.mag_startup(id).flags & tp::NativeImuFlag::Sealed);
     fw.native.bad_trace = true;
+    EXPECT_THROW(imu.repeat_trace(id), tx::ProtocolError);
     EXPECT_THROW(imu.ag_startup(id), tx::ProtocolError);
     EXPECT_THROW(imu.guard_trace(id), tx::ProtocolError);
     EXPECT_THROW(imu.mag_io(id), tx::ProtocolError);
@@ -766,6 +788,12 @@ TEST(NativeImuV3, MagneticHistoryChecksCursorSessionTimeAndSeal) {
     for (int i = 1; i <= 6; ++i) {
         fw.native.corrupt_mag = i;
         EXPECT_THROW(read(44), tx::ProtocolError) << i;
+    }
+    for (int scenario : {12, 13, 14}) {
+        fw.native.corrupt_mag = scenario;
+        auto fault = read(44);
+        EXPECT_TRUE(fault.fault);
+        EXPECT_EQ(fault.fault_flags, 4 * (scenario - 11));
     }
     fw.native.corrupt_mag = 0;
     g->finish_native_imu();

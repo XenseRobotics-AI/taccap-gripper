@@ -133,6 +133,10 @@ private:
             auto page = imu_.read_mag_batch(start_.generation, start_.session, cursor_);
             const auto& prev = previous_;
             const bool changed = page.published != prev.published;
+            if (page.fault_flags & 4)
+                throw ProtocolError(page.fault_flags & 8 ? "Native stream and magnetic history fault"
+                                                         : "Native stream fault reported on magnetic page");
+            if (page.fault_flags & 8) throw ProtocolError("Magnetic history fault");
             if (page.sealed != final || page.divisor != start_.divisor || page.mode != 8 ||
                 page.fault || page.dropped || page.first != cursor_ || page.dor || page.hofl ||
                 page.bus_errors || page.incomplete || (page.status & ~1u))

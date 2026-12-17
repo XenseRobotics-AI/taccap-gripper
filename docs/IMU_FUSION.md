@@ -314,6 +314,24 @@ for row in raw_v3_rows:
 - 未配陀螺温补时，超温进入 `degraded`，不减去已失效的残余零偏。在新温区连续取得 15 秒明确静止且质量合格的样本后，下一行才使用新基准。失去确认、质量不合格或温度回到原范围都会清空候选。保留原始种子，另记 `temperature_reference_c`、`temperature_rest_us`、`temperature_refits`。这条路径不外推已有温补模型，不改变直接构造 `DynamicGyroBias` 的默认行为。温区重建和常温下的 5 秒不确定度恢复应分开统计。
 - 对慢转敏感时使用 `stable_only=True`，并在已知运动开始前到停稳前始终传 `False`。该选项禁止使用临时估计，仍允许自主确认的更新。没有独立静止信息时，不能承诺任意微小的匀速转动都可辨认。
 
+### 分离运动积分与静置预览
+
+`GyroCompensator.feed_dual` 每条 V3 只推进一次状态。不要将同一条数据再交给 `feed`。启动需要连续 15 秒外部确认静置。开流代次改变时重新建立估计器，无需写入设备。
+
+```python
+tracker = GyroCompensator(asset_id, trace, density=noise_xyz, process_noise=prior_xyz)
+for row in raw_v3_rows:
+    save_raw(row)
+    motion, preview = tracker.feed_dual(row, confirmed_stationary=rest_decision(row))
+    if motion.gyro_radps is not None:
+        consume_motion(motion)  # 按 quality 处理降级及温度越界
+        display_preview(preview)
+```
+
+- `motion` 不应用自主临时估计，适合运动输入。`preview` 沿用 `feed` 的静置预览，可能吸收低速转动。设置 `stable_only=True` 会同时禁止两路的临时校正。
+- 可信的独立静止约束传 True，已知运动或无法确认且需要禁止学习时传 False，完成启动后可传 None 进入自主模式。自动判静无法保证区分所有绕重力轴匀速慢转与同方向零偏变化。需要保护微小角速度时，优先用运动控制器的状态在起步前禁止学习。
+- 自主模式在两个方向一致的短块上对照局部波动，发现慢转阶跃时撤回临时值。长窗均值超限或相邻独立窗口发生变化时，禁止窗口内旧候选在停转后被采纳。`slow_turn_guard` 和 `veto_through_us` 分别记录短窗保护与最近被排除的观测边界。临时估计不参与运动判别、增益或协方差更新。
+
 ### 保留九轴原始回调并独立输出补偿结果
 
 ```python
