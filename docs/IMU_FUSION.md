@@ -461,3 +461,58 @@ imu_live.monitor 也接受 magnetic_survey。它与 field_ut 或 magnetic_calibr
 已丢失的姿态区间不可跨段拼接。默认关闭以保留原有的降级跟踪及温度恢复行为。
 直接调用 `GyroCompensator.feed` 时仍需逐帧检查返回值的 `quality`，
 不能用更新后的 `status()["quality"]` 代替本帧质量。
+
+### 禁学后的重捕获
+
+显式禁止学习时，自动估计器不更新零偏和观测置信度。它可以在内存中保留
+有限长度的陀螺、重力方向及温度统计，用于解禁后的假设检验。预判只看历史
+是否支持缓慢变化，或是否存在与重力方向变化不相符的单轴横向阶跃。
+仅有绕重力轴的变化不能启用这两条恢复路径。
+
+解禁后须重新收集 20 个连续合格的约 200 ms 块，比较前后半段、温度、
+重力方向及与历史趋势的差异。单轴路径只估计有横向证据的分量，保留
+其余分量。候选不参与当前行输出，任何拒绝都会清空候选。新一轮禁学
+或改变采集模式会作废尚未提交的证据。默认路径在提交前还会检查整段
+证据的有符号航向残差。超时仍按原定解禁时刻计算，调用方可使用
+`assess_recovery(status, release_us=release_us)` 复核。
+
+`status()` 中的 `drift_check_active` 表示正在核验历史假设，`fresh_blocks`
+为当前新证据块数，`drift_recoveries` 为通过该路径恢复的累计次数。
+不确定度增长时间取决于初始方差和过程噪声，114 秒只是一个特定配置的结果。
+方向不明时可继续降级，不能靠重置计时或强制确认静止解除保护。
+
+### 录制数据的慢转检查与静置积分复核（实验性）
+
+适用场景是回放或离线质量检查。输入须来自连续的同一代 V3 记录，
+中间段建议取 30 秒，前后各保留至少 10 秒相邻原始数据。先完成独立确认的
+静止初始化。按时间顺序把每行送进估计器一次，前后文仅供检查。
+`motion_veto` 有返回原因时，整段禁止学习。返回 None 时仍由估计器自主判断。
+外部运动信息始终具有否决权。不要将检测结果用作外部确认静止的 True。
+
+```python
+from xense.taccap.imu_integration import motion_veto, review_motion
+
+# before、rows、after 是可重复迭代的原始记录列表。
+# tracker 已处理 before，尚未处理 rows 和 after。
+reason = motion_veto(rows, trace, before=before, after=after)
+veto = known_motion or reason is not None
+outputs = [
+    tracker.feed_dual(row, confirmed_stationary=False if veto else None)
+    for row in rows
+]
+audit = review_motion(
+    outputs, trace, before=before, after=after, allow_rest_correction=not veto
+)
+```
+
+跨边界比较相邻 10 秒的有符号角速度，检查单向阶跃与往返变化。
+`review_motion` 使用 `motion` 分支及微秒时标，输出沿平均重力轴的相对积分
+`motion_rad`，单位 rad。它另外检查加速度、温度、陀螺波动、持续角速度
+和区间内的方向变化。只有显式允许且所有检查通过时，`reason` 为
+`rest hypothesis`，此时 `reviewed_rad` 利用每个约 0.5 秒块相邻块的均值估计
+残差，排除当前块。其他情况保留原积分。失序、饱和、跨会话或数据无效会报错。
+复核不会回写估计器、六轴 CSV 或设备标定，也不会修改已经返回的运动角速度。
+
+该方法需要未来数据。慢转在全部前后文内保持匀速、被零偏抵消或低于噪声时，
+六轴信号仍可能无法辨认，静置假设可能滤除真实低频运动。请同时保留原积分、
+复核值和原因。不要把这个复核结果用作实时控制输入、绝对航向或运动精度证明。

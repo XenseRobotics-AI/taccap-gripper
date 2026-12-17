@@ -157,6 +157,13 @@ class DynamicGyroBias:
         self._restarting = False
         self._veto_through = 0
         self._motion_through = 0
+        self._tail = deque(maxlen=10)
+        self._hold_checks = deque(maxlen=6)
+        self._hold_parts = []
+        self._hold_invalid = False
+        self._drift_check = None
+        self._fresh = []
+        self.drift_recoveries = 0
         self._reset_recovery()
         self._turning = False
         self.corrected_accel = None
@@ -267,6 +274,9 @@ class DynamicGyroBias:
             rejections=self.rejections,
             degradations=self.degradations,
             recoveries=self.recoveries,
+            drift_recoveries=self.drift_recoveries,
+            drift_check_active=self._drift_check is not None,
+            fresh_blocks=len(self._fresh),
             reanchors=self.reanchors,
             noise_pauses=self.noise_pauses,
             last_observation_us=self.last_observation_us,
@@ -284,7 +294,9 @@ class DynamicGyroBias:
             recovery_last_reject_us=self._rejected_at,
             recovery_last_reason=self._recovery_reason,
             recovery_first_disturbance_us=self._disturbance,
-            recovery_evidence_s=self._stable if self._degraded else 0.0,
+            recovery_evidence_s=(self._stable + sum(v.duration for v in self._fresh))
+            if self._degraded
+            else 0.0,
             gyro_scatter_radps=tuple(map(float, self._scatter)),
             last_gain=tuple(map(float, self._gain)),
             innovation_squared=self.innovation_squared,
@@ -292,6 +304,7 @@ class DynamicGyroBias:
 
     def _invalidate(self):
         self._broken = True
+        self._clear_drift()
         self._temperature_rows.clear()
         self._rollback()
         self._trajectory = None
@@ -388,7 +401,8 @@ class DynamicGyroBias:
             self._reset_recovery()
             self.degradations += 1
             self._recent.clear()
-            self._window.clear()
+            if self._mode != "hold":
+                self._window.clear()
             self.reason = "uncertain"
 
     def _accept(self, mean, r, duration, *, automatic, confidence=1.0):
@@ -435,6 +449,9 @@ class DynamicGyroBias:
         self.reason = "updated"
 
     def _reject(self, reason, *, disturbed=False):
+        self._fresh.clear()
+        if disturbed:
+            self._clear_drift()
         self._interrupt(reason, disturbed=disturbed)
         self.reason = reason
         self._release()
@@ -514,7 +531,7 @@ class DynamicGyroBias:
             self._clear_direction()
             self._reject("motion or temperature", disturbed=True)
             return
-        if automatic and not noisy:
+        if automatic and not noisy and self._drift_check is None:
             self._check_tilt(mean, gravity, temperatures.mean())
         # A fast correction is for display only. It must never change
         # the motion gate, observation covariance, or subsequent commits.
@@ -522,6 +539,12 @@ class DynamicGyroBias:
         # Compare short innovations to the verified local step. The total
         # displacement of every new anchor stays bounded by the original seed.
         reference = self._anchor if automatic else self._reference
+        if automatic and self._drift_check is not None:
+            predicted, g, axis = self._drift_check
+            if axis is not None:
+                expected = self._axis_offset(predicted, g, axis)
+                delta -= expected
+                reference = self._settled + expected
         if np.linalg.norm(delta) > math.radians(
             0.12 if automatic else 0.06
         ) or np.linalg.norm(mean - reference) > math.radians(
@@ -546,7 +569,13 @@ class DynamicGyroBias:
                 duration,
                 end_us,
             )
-            self._auto_observe(block, noisy)
+            if self._drift_check is not None:
+                if noisy:
+                    self._reject("excess gyro scatter")
+                else:
+                    self._check_fresh(block)
+            else:
+                self._auto_observe(block, noisy)
         elif self.innovation_squared > 11.345:
             self._reject("innovation")
         else:
@@ -698,6 +727,14 @@ class DynamicGyroBias:
                     self._interrupt(self.reason)
                     self.rejections += 1
                 return
+            # The last short window alone cannot prove rest. Check the
+            # whole proposed handoff too, including the exact 0.025 dps edge.
+            combined = self._stable + block.duration
+            if combined >= 3.0:
+                estimate = (self._rest_sum + block.duration * block.mean) / combined
+                if abs((estimate - self._settled) @ g) >= math.radians(0.020):
+                    self._reject("persistent recovery yaw")
+                    return
             self._accept(block.mean, block.variance, block.duration, automatic=True)
             if self.reason == "updated":
                 self.last_observation_us = block.end_us
@@ -827,9 +864,192 @@ class DynamicGyroBias:
             self.rollbacks += 1
             self._provisional = False
 
+    def _clear_drift(self):
+        self._tail.clear()
+        self._hold_checks.clear()
+        self._hold_parts.clear()
+        self._hold_invalid = False
+        self._fresh.clear()
+        self._drift_check = None
+
+    def _check_hold(self, a, w, temp):
+        """Veto-only context. Never feed a held sample into a bias or covariance."""
+        self._window.append((*a, *w, temp))
+        # Limit synchronous reductions to one nominal second at any ODR.
+        if len(self._window) < round(1 / self._period):
+            return
+        values = np.asarray(self._window)
+        self._window.clear()
+        gravity = values[:, :3] / 9.80665
+        g = gravity.mean(0)
+        rates = values[:, 3:6] - self._settled
+        mean = rates.mean(0)
+        if (
+            abs(np.linalg.norm(g) - 1) > 0.03
+            or gravity.std(0).max() > 0.008
+            or np.linalg.norm(gravity - g, axis=1).max() >= 0.05
+            or rates.std(0).max() > math.radians(0.22)
+            or np.linalg.norm(rates - mean, axis=1).max() >= math.radians(1.5)
+            or np.linalg.norm(mean) > math.radians(0.20)
+            or np.max(np.abs(values[:, 6] - values[:, 6].mean())) > 1
+        ):
+            self._hold_invalid = True
+            self._tail.clear()
+            return
+        part = (mean, g, values[:, 6].mean())
+        self._tail.append(part)
+        if self._hold_invalid or np.linalg.norm(mean) > math.radians(0.10):
+            self._hold_invalid = True
+            return
+        self._hold_parts.append(part)
+        if len(self._hold_parts) < 10:
+            return
+        rates, directions, temperatures = map(np.asarray, zip(*self._hold_parts))
+        self._hold_parts.clear()
+        mean = rates.mean(0)
+        g = directions.mean(0)
+        g /= np.linalg.norm(g)
+        yaw = float(mean @ g)
+        # Reject a turn already present at the veto boundary or a subsequent
+        # step. Only a gradual change from near the prior is admissible.
+        previous, direction = (
+            self._hold_checks[-1] if self._hold_checks else (np.zeros(3), g)
+        )
+        if (
+            np.ptp(temperatures) > 0.5
+            or np.linalg.norm(directions - directions.mean(0), axis=1).max() > 0.003
+            or np.linalg.norm(mean) > math.radians(0.055)
+            or abs(yaw) > math.radians(0.035)
+            or abs((mean - previous) @ g) > math.radians(0.015)
+            or np.linalg.norm(g - direction) > 0.0015
+        ):
+            self._hold_invalid = True
+            return
+        self._hold_checks.append((mean, g))
+
+    @staticmethod
+    def _axis_offset(delta, g, axis):
+        # Solve only the observable component, never the free yaw term.
+        transverse = delta - (delta @ g) * g
+        offset = np.zeros(3)
+        offset[axis] = transverse[axis] / (1 - g[axis] ** 2)
+        return offset
+
+    def _step_context(self):
+        """Was the final held tilt stable despite a large transverse rate?"""
+        if len(self._tail) < self._tail.maxlen:
+            return None
+        means, directions, temps = map(np.asarray, zip(*self._tail))
+        directions /= np.linalg.norm(directions, axis=1)[:, None]
+        g = directions.mean(0)
+        g /= np.linalg.norm(g)
+        delta = means.mean(0)
+        axis = int(np.argmax(abs(delta)))
+        if abs(g[axis]) > 0.65 or np.ptp(temps) > 0.5:
+            return None
+        offset = self._axis_offset(delta, g, axis)
+        if (
+            np.linalg.norm(directions - g, axis=1).max() > 0.0015
+            or np.linalg.norm(means[:5].mean(0) - means[5:].mean(0))
+            > math.radians(0.025)
+            or np.linalg.norm(np.cross(delta, g)) < math.radians(0.050)
+            or np.linalg.norm(delta - offset) > math.radians(0.020)
+            or np.linalg.norm(self._settled + offset - self._reference)
+            > math.radians(0.14)
+        ):
+            return None
+        return delta, g, axis
+
+    def _drift_context(self):
+        if self._hold_invalid or len(self._hold_checks) < self._hold_checks.maxlen:
+            return self._step_context()
+        means, directions = map(np.asarray, zip(*self._hold_checks))
+        g = directions[-1]
+        residual = means[-3:].mean(0)
+        yaw = float(residual @ g)
+        # Independent transverse discrepancy without the predicted tilt.
+        # Pure yaw, a changed pose and unstable history cannot authorize this path.
+        if (
+            abs(yaw) < math.radians(0.015)
+            or (
+                self._hold_parts
+                and abs(
+                    (np.mean([v[0] for v in self._hold_parts], axis=0) - residual) @ g
+                )
+                > math.radians(0.015)
+            )
+            or np.ptp(means[-3:] @ g) > math.radians(0.010)
+            or np.linalg.norm(residual - yaw * g) < math.radians(0.015)
+            or np.linalg.norm(directions - g, axis=1).max() > 0.0015
+        ):
+            return None
+        return residual, g, None
+
+    def _check_fresh(self, block):
+        """Compare a new holdout to the drift hypothesis, never fit the veto."""
+        predicted, g, axis = self._drift_check
+        self._fresh.append(block)
+        if np.linalg.norm(block.direction - g) > 0.003:
+            self._clear_drift()
+            self._reject("recovery tilt", disturbed=True)
+            return
+        if len(self._fresh) < 20:
+            self.reason = "checking drift after hold"
+            return
+        means = np.array([v.mean for v in self._fresh])
+        delta = means.mean(0) - self._settled
+        split = means[:10].mean(0) - means[10:].mean(0)
+        if (
+            abs((delta - predicted) @ g) > math.radians(0.012)
+            or np.linalg.norm(delta - predicted) > math.radians(0.025)
+            or (axis is None and np.linalg.norm(delta) > math.radians(0.055))
+            or np.linalg.norm(split) > math.radians(0.025)
+            or np.ptp([v.temp for v in self._fresh]) > 0.5
+        ):
+            self._fresh.clear()
+            self._reject("inconsistent drift")
+            return
+        estimate = means.mean(0)
+        if axis is not None:
+            # Fit the offset from released data only. A changing yaw in
+            # either direction vetoes this handoff, including cancellation.
+            offset = self._axis_offset(delta, g, axis)
+            old = self._axis_offset(predicted, g, axis)
+            estimate = self._settled + offset
+            if (
+                np.linalg.norm(np.cross(delta, g)) < math.radians(0.050)
+                or np.linalg.norm(delta - offset) > math.radians(0.020)
+                or abs((delta - offset - predicted + old) @ g) > math.radians(0.012)
+                or np.linalg.norm(estimate - self._reference) > math.radians(0.14)
+            ):
+                self._reject("ambiguous transverse step")
+                return
+        evidence = self._fresh
+        self._fresh = []
+        self._drift_check = None
+        self._accept(
+            estimate,
+            np.max([v.variance for v in evidence], axis=0),
+            sum(v.duration for v in evidence),
+            automatic=True,
+        )
+        if self.reason == "updated":
+            self.last_observation_us = block.end_us
+            self.drift_recoveries += 1
+            if axis is not None:
+                self._anchor = self._settled.copy()
+                self.reanchors += 1
+
     def _switch(self, mode):
         if self._mode == mode:
             return
+        context = (
+            self._drift_context()
+            if self._mode == "hold" and mode == "auto" and self._degraded
+            else None
+        )
+        self._clear_drift()
+        self._drift_check = context
         recent_rest = (
             mode == "auto" and self._mode == "manual" and len(self._means) >= 15
         )
@@ -938,6 +1158,8 @@ class DynamicGyroBias:
                 self._degrade()
                 self._tilt.clear()
                 self._window.clear()
+                self._clear_drift()
+                self._hold_invalid = True
                 self.applied_quality = "degraded"
                 self.applied_radps = (0.0, 0.0, 0.0)
                 self.applied_motion_radps = self.applied_radps
@@ -967,6 +1189,8 @@ class DynamicGyroBias:
             )
             prior = w - self._bias
             if mode == "hold":
+                if self._auto and not self._strict:
+                    self._check_hold(a, w, temp)
                 self.reason = "uncertain" if self._degraded else "unconfirmed"
                 self.innovation_squared = None
                 return prior
