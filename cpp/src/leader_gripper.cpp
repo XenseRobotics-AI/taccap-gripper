@@ -28,6 +28,7 @@ bus::Transport::Config make_transport_config(const LeaderGripper::Config& cfg) {
     out.peer                    = protocol::Address::MCU;
     out.ack_timeout             = std::chrono::milliseconds(cfg.ack_timeout_ms);
     out.max_retries             = cfg.max_retries;
+    out.retry_leader_exchange   = cfg.retry_leader_exchange;
     return out;
 }
 
@@ -247,13 +248,17 @@ protocol::NativeImuStatus LeaderGripper::start_configured_imu_v3(const ImuProfil
     return start_native_imu_(divisor, encoder_hz, true, &profile);
 }
 
+protocol::NativeImuStatus LeaderGripper::start_fast_poll_imu_v3(const ImuProfile& profile) {
+    return start_native_imu_(1, 0, true, &profile, 500);
+}
+
 protocol::NativeImuStatus LeaderGripper::start_native_imu_(unsigned divisor, unsigned encoder_hz,
-        bool require_v3, const ImuProfile* profile) {
+        bool require_v3, const ImuProfile* profile, unsigned poll_hz) {
     if (streaming_ || exchange_) throw IoError("Stop the active stream before native IMU", EBUSY);
     if (encoder_hz > 500) throw IoError("Invalid native IMU companion rate", EINVAL);
     imu_.prepare_native_(divisor, require_v3, profile);
     try {
-        start_exchange_(1125, encoder_hz, 200, false, divisor);
+        start_exchange_(1125, encoder_hz, poll_hz, false, divisor);
         return imu_.await_native_(false, require_v3 ? 3000 : 1500);
     } catch (...) {
         streaming_ = true;

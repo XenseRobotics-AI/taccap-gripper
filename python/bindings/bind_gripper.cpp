@@ -271,13 +271,14 @@ void bind_gripper(py::module_& m) {
                          float encoder_max_rad,
                          bool undistort_wrist, float fisheye_balance,
                          ColorMode wrist_color_mode,
-                         int wrist_width, int wrist_height, double wrist_fps) {
+                         int wrist_width, int wrist_height, double wrist_fps, bool retry_exchange) {
                 LeaderGripper::Config cfg;
                 cfg.mcu_device           = mcu;
                 cfg.wrist_video          = wrist;
                 cfg.baudrate             = baud;
                 cfg.ack_timeout_ms       = ack_ms;
                 cfg.max_retries          = retries;
+                cfg.retry_leader_exchange = retry_exchange;
                 cfg.open_cameras         = open_cameras;
                 cfg.normalize_position   = normalize_position;
                 cfg.encoder_max_rad      = encoder_max_rad;
@@ -322,6 +323,7 @@ void bind_gripper(py::module_& m) {
              py::arg("wrist_width")         = 640,
              py::arg("wrist_height")        = 480,
              py::arg("wrist_fps")           = 30.0,
+             py::arg("retry_leader_exchange") = false,
              "Open a leader by explicit device path -- mcu_device is the\n"
              "/dev/serial/by-id/ path from discovery.\n\n"
              "Blocks: the firmware version and SN are read once here, and a device\n"
@@ -363,6 +365,9 @@ void bind_gripper(py::module_& m) {
              py::arg("profile"), py::arg("divisor") = 1u, py::arg("encoder_hz") = 100u,
              py::call_guard<py::gil_scoped_release>(),
              "Start one V3 interval with verified ranges and filters. No fallback.")
+        .def("start_fast_poll_imu_v3", &LeaderGripper::start_fast_poll_imu_v3,
+             py::arg("profile"), py::call_guard<py::gil_scoped_release>(),
+             "Diagnostic 1125 Hz V3 run without encoder, 500 Hz polling. Seal is mandatory.")
         .def("native_imu_status", &LeaderGripper::native_imu_status,
              py::call_guard<py::gil_scoped_release>(), "Query the current or last native interval.")
         .def("finish_native_imu", &LeaderGripper::finish_native_imu, py::arg("timeout_ms") = 2000u,
