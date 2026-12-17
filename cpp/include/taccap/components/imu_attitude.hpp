@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <optional>
 #include <stdexcept>
 #include <taccap/components/imu.hpp>
 
@@ -18,8 +19,26 @@ class ImuAttitude {
         Quat wxyz;
         bool gravity, magnetic;
     };
-    ImuAttitude(uint64_t session, uint32_t generation, double field_ut = 0)
-        : session_(session), generation_(generation), field_(field_ut) {
+    // Opt in with GravityPolicy{}. Defaults match the Python estimator.
+    struct GravityPolicy {
+        double gain = 2.0, full_deg = 1.0, reject_deg = 2.5, recovery_s = 0.25;
+    };
+    struct GravityStatus {
+        double weight = 0;
+        std::optional<double> residual_deg;
+        const char *reason = "initializing";
+    };
+    GravityStatus gravity_status() const { return status_; }
+    ImuAttitude(uint64_t session, uint32_t generation, double field_ut = 0,
+                std::optional<GravityPolicy> policy = std::nullopt)
+        : session_(session), generation_(generation), field_(field_ut), policy_(policy) {
+        if (policy) {
+            const auto &p = *policy;
+            if (!(p.gain > 0 && p.gain <= 30 && p.full_deg >= 0 &&
+                  p.full_deg < p.reject_deg && p.reject_deg <= 90 &&
+                  p.recovery_s > 0 && std::isfinite(p.recovery_s)))
+                throw std::invalid_argument("Invalid gravity policy");
+        }
         if (!session || !generation || (field_ut != 0 && !(field_ut >= 20 && field_ut <= 75)))
             throw std::invalid_argument("Invalid IMU identity or local field");
     }
@@ -35,7 +54,7 @@ class ImuAttitude {
             !std::isfinite(norm(a) + norm(w)) || s.accel_fs > 3 || s.gyro_fs > 3 ||
             (last_ && (now <= last_ || now - last_ > 30000 || uint16_t(seq_ + 1) != s.seq ||
                        accel_ != s.accel_fs || gyro_ != s.gyro_fs))) {
-            *this = ImuAttitude(session_, generation_, field_);
+            *this = ImuAttitude(session_, generation_, field_, policy_);
             throw std::invalid_argument("IMU interval discontinuity");
         }
         double n = norm(a);
@@ -43,16 +62,33 @@ class ImuAttitude {
         if (!last_) {
             if (!gravity)
                 throw std::invalid_argument("Static initialization required");
+            status_ = {1, std::nullopt, "initial"};
             q_ = n + a[2] < 1e-10 ? Quat{0, 1, 0, 0} : unit({n + a[2], a[1], -a[0], 0});
             accel_ = s.accel_fs;
             gyro_ = s.gyro_fs;
         } else {
+            const double dt = (now - last_) * 1e-6;
             if (gravity) {
-                auto g = rotate({q_[0], -q_[1], -q_[2], -q_[3]}, {0, 0, 1});
+                const auto predicted = policy_ ? mul(q_, step(w, dt)) : q_;
+                const auto g = rotate({predicted[0], -predicted[1], -predicted[2], -predicted[3]},
+                                      {0, 0, 1});
+                Vec cross{};
                 for (unsigned i = 0; i < 3; i++) {
                     auto j = (i + 1) % 3, k = (i + 2) % 3;
-                    w[i] += 2 * (a[j] * g[k] - a[k] * g[j]) / n;
+                    cross[i] = a[j] * g[k] - a[k] * g[j];
                 }
+                if (policy_) {
+                    const double dot = a[0] * g[0] + a[1] * g[1] + a[2] * g[2];
+                    weight_gravity(std::atan2(norm(cross), dot) * (180.0 / 3.141592653589793),
+                                   std::abs(n / 9.80665 - 1), dt);
+                } else {
+                    status_ = {1, std::nullopt, "fixed"};
+                }
+                const double k = policy_ ? policy_->gain * status_.weight : 2.0;
+                for (unsigned i = 0; i < 3; i++)
+                    w[i] += k * cross[i] / n;
+            } else {
+                status_ = {0, std::nullopt, "magnitude"};
             }
             history_.push_back({last_, now, q_, w, yaw_applied_});
             while (history_.size() > 64)
@@ -61,8 +97,8 @@ class ImuAttitude {
         }
         last_ = now;
         seq_ = s.seq;
-        bool accepted = update_field(mag, gravity);
-        return {q_, gravity, accepted};
+        bool accepted = update_field(mag, status_.weight == 1.0);
+        return {q_, status_.weight > 0, accepted};
     }
 
   private:
@@ -80,6 +116,22 @@ class ImuAttitude {
     double field_, heading_ = 0, dip_ = 0;
     unsigned streak_ = 0;
     bool locked_ = false;
+    std::optional<GravityPolicy> policy_;
+    GravityStatus status_;
+    void weight_gravity(double angle, double deviation, double dt) {
+        const auto &p = *policy_;
+        const double direction = (p.reject_deg - angle) / (p.reject_deg - p.full_deg);
+        const double magnitude = (0.05 - deviation) / 0.02;
+        const double target = std::clamp(std::min(direction, magnitude), 0.0, 1.0);
+        status_.residual_deg = angle;
+        status_.weight = std::min(target, status_.weight + dt / p.recovery_s);
+        if (status_.weight < target)
+            status_.reason = "recovering";
+        else if (target < 1)
+            status_.reason = direction <= magnitude ? "direction" : "magnitude";
+        else
+            status_.reason = "trusted";
+    }
     struct Field {
         uint64_t time;
         double heading, dip, strength;

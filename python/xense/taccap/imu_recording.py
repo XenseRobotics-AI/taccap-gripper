@@ -6,9 +6,11 @@ import json
 import math
 import os
 import queue
+import re
 import secrets
 import statistics
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -1519,6 +1521,92 @@ def _extrinsic(t):
     )
 
 
+_NOISE_FIELDS = (
+    "accelerometer_noise_density",
+    "accelerometer_random_walk",
+    "gyroscope_noise_density",
+    "gyroscope_random_walk",
+)
+
+
+def _check_vio(binding, capture, role):
+    """Require a measured, per-pair calibration for this sensor configuration."""
+    vio = binding["vio"]
+    required = {
+        "serial",
+        "camera_serial",
+        "calibration_id",
+        "profile",
+        "rostopic",
+        "timeshift_cam_imu",
+        *_NOISE_FIELDS,
+    }
+    _check(
+        isinstance(vio, dict) and set(vio) == required, f"{role}: Invalid VIO fields"
+    )
+    _check(
+        vio["serial"] == binding["serial"]
+        and vio["camera_serial"] == binding["camera_serial"]
+        and isinstance(vio["calibration_id"], str)
+        and vio["calibration_id"].strip(),
+        f"{role}: VIO calibration mismatch",
+    )
+    expected = dict(
+        _resolved_profile(capture[role]["trace"]), divisor=capture["divisor"]
+    )
+    profile = vio["profile"]
+    _check(
+        profile == expected and all(type(v) is int for v in profile.values()),
+        f"{role}: VIO profile mismatch",
+    )
+    _check(
+        isinstance(vio["rostopic"], str)
+        and re.fullmatch(r"(?:/[A-Za-z_][A-Za-z0-9_]*)+", vio["rostopic"]),
+        f"{role}: Invalid VIO rostopic",
+    )
+    for key in (*_NOISE_FIELDS, "timeshift_cam_imu"):
+        value = vio[key]
+        _check(
+            type(value) in (int, float)
+            and abs(value) <= sys.float_info.max
+            and (key == "timeshift_cam_imu" or value > 0),
+            f"{role}: Invalid VIO {key}",
+        )
+
+
+def _export_vio(stage, item, vio, quality):
+    # Kalibr defines t_imu = t_cam + shift. Preserve the original UTC timeline.
+    shift = vio["timeshift_cam_imu"]
+    _check(
+        abs(shift) <= (quality["last_ns"] - quality["first_ns"]) / 1e9,
+        "VIO time shift exceeds IMU duration",
+    )
+    delta = round(shift * 1_000_000_000)
+    _check(
+        quality["first_ns"] <= quality["frame_first_ns"] + delta
+        and quality["frame_last_ns"] + delta <= quality["last_ns"],
+        "VIO shifted frames outside paired IMU interval",
+    )
+    params = {k: vio[k] for k in _NOISE_FIELDS}
+    params["update_rate"] = item["update_rate"]
+    target = stage / Path(item["file"]).with_suffix(".yaml")
+    # Explicit decimal point and exponent sign for YAML 1.1 and 1.2 readers.
+    target.write_text(
+        "".join(f"{k}: {v:.16e}\n" for k, v in params.items())
+        + "rostopic: "
+        + json.dumps(vio["rostopic"])
+        + "\n",
+        encoding="ascii",
+    )
+    item.update(
+        timeshift_cam_imu=shift,
+        timeshift_convention="t_imu = t_cam + timeshift_cam_imu (s)",
+        timeshift_applied=False,
+        kalibr_imu_file=target.name,
+        vio_calibration=vio,
+    )
+
+
 def _check_bindings(capture, bindings):
     roles = ("master", "slave")
     _check(
@@ -1538,6 +1626,18 @@ def _check_bindings(capture, bindings):
                 f"{role}: Calibration {key} mismatch",
             )
         _extrinsic(b.get("T_cam_imu"))
+        if "vio" in b:
+            _check_vio(b, capture, role)
+    if any("vio" in bindings[r] for r in roles):
+        _check(
+            all("vio" in bindings[r] for r in roles),
+            "Both wrists require VIO calibration",
+        )
+        _check(
+            bindings["master"]["vio"]["rostopic"]
+            != bindings["slave"]["vio"]["rostopic"],
+            "Duplicate VIO rostopic",
+        )
     for key in ("side", "serial", "camera_serial"):
         _check(
             bindings["master"][key] != bindings["slave"][key], f"Duplicate wrist {key}"
@@ -1646,6 +1746,7 @@ def export_wrist(
     In side-bound mode require per-device measured extrinsics and a host-stamped anchor.
     Pass the event on the recording host's monotonic timeline OR its Unix UTC
     equivalent from the same epoch. Neither argument accepts device or RAW time.
+    Add vio to both bindings to validate time shifts and emit Kalibr IMU YAMLs.
     Set export_mag=True for separate, pre-compensation magnetometer UTC CSVs.
     This never certifies the head camera/IMU or supplies invented calibration values.
     """
@@ -1820,6 +1921,8 @@ def export_wrist(
             if original is not None:
                 _match_original(q, original[role])
             item["update_rate"] = q["mapped_hz"]
+            if bindings is not None and "vio" in bindings[role]:
+                _export_vio(stage, item, bindings[role]["vio"], q)
             if "imu_profile" in capture:
                 item["requested_profile"] = capture["imu_profile"]
                 item["effective_profile"] = _resolved_profile(info["trace"])

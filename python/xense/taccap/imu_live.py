@@ -11,7 +11,7 @@ from typing import Callable
 
 from .imu_calibration import Calibration, Model
 from .imu_compensation import GyroCompensator
-from .imu_fusion import Attitude, _check_calibration, _require, binding
+from .imu_fusion import Attitude, GravityPolicy, _check_calibration, _require, binding
 from .imu_precision import observation
 
 
@@ -35,7 +35,9 @@ class RestTracking:
             and (self.confirmed_initial_rest or self.stationary is not None),
             "initial rest must be confirmed",
         )
-        _require(type(self.reject_degraded_bias) is bool, "invalid degraded bias policy")
+        _require(
+            type(self.reject_degraded_bias) is bool, "invalid degraded bias policy"
+        )
         _require(type(self.stable_only) is bool, "invalid stable_only")
         _require(
             math.isfinite(self.startup_timeout_s) and self.startup_timeout_s >= 15,
@@ -201,8 +203,13 @@ def monitor(
     magnetic_survey=None,
     tracking=None,
     legacy_v3=None,
+    gravity_policy=None,
 ):
     """emit(sample, rotation, mode, reason, mask, corrected_a, corrected_w). Relative heading."""
+    _require(
+        gravity_policy is None or type(gravity_policy) is GravityPolicy,
+        "invalid gravity policy",
+    )
     _require(
         tracking is None or isinstance(tracking, RestTracking),
         "invalid tracking configuration",
@@ -259,6 +266,7 @@ def monitor(
             residual=base if dynamic is None else None,
             dynamic_bias=dynamic,
             reject_degraded_bias=tracking is not None and tracking.reject_degraded_bias,
+            gravity_policy=gravity_policy,
         )
         poll = display = 0
         fields = deque(maxlen=32)
@@ -288,7 +296,15 @@ def monitor(
                 accepted = 0
             if now >= display:
                 if dynamic is not None and tracking.diagnostics is not None:
-                    tracking.diagnostics(dynamic.status())
+                    status = dynamic.status()
+                    if gravity_policy is not None:
+                        status = dict(
+                            status,
+                            gravity_weight=pose.gravity_weight,
+                            gravity_residual_deg=pose.gravity_residual_deg,
+                            gravity_reason=pose.gravity_reason,
+                        )
+                    tracking.diagnostics(status)
                 emit(
                     row,
                     rotation,

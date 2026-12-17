@@ -6,7 +6,7 @@ import pytest
 from test_imu_fusion import sample, stationary_fit, trace
 from test_imu_tracking import row, tracker
 from xense.taccap.imu_calibration import IDENTITY, Model
-from xense.taccap.imu_fusion import Attitude
+from xense.taccap.imu_fusion import Attitude, GravityPolicy
 
 
 def test_long_unobserved_motion_degrades_then_reacquires():
@@ -95,7 +95,8 @@ def test_matrix_temperature_and_runtime_residual_applied_once():
 
 
 @pytest.mark.parametrize("stable_only", [False, True])
-def test_opt_in_monitor_v3_without_management(stable_only):
+@pytest.mark.parametrize("guard", [None, GravityPolicy()])
+def test_opt_in_monitor_v3_without_management(stable_only, guard):
     from threading import Event
     from types import SimpleNamespace
 
@@ -145,7 +146,17 @@ def test_opt_in_monitor_v3_without_management(stable_only):
         diagnostics=diag.append,
         stable_only=stable_only,
     )
-    monitor(board, cancel, output, legacy_v3=legacy, tracking=tracking)
+    with pytest.raises(ValueError, match="gravity policy"):
+        monitor(None, cancel, output, gravity_policy=False)
+    monitor(
+        board, cancel, output, legacy_v3=legacy, tracking=tracking, gravity_policy=guard
+    )
+    if guard is None:
+        assert "gravity_weight" not in diag[-1]
+    else:
+        assert diag[-1]["gravity_weight"] == 1
+        assert diag[-1]["gravity_reason"] == "trusted"
+        assert diag[-1]["gravity_residual_deg"] == pytest.approx(0)
     assert board.stopped and board.released == 25
     assert diag[-1]["quality"] == "tracking" and diag[-1]["updates"] > 0
     assert diag[-1]["stable_only"] is stable_only

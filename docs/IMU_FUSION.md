@@ -26,6 +26,29 @@ rotation = pose.feed(sample, snapshot)
 print(pose.mode, pose.reason, pose.thermal)
 ```
 
+## 可选的平移干扰保护
+
+快速平移会改变加速度方向，模长仍可能接近 1 g。已静置初始化后，可以让姿态估计按当前陀螺角速度和 MCU 时间间隔预测重力方向，再和实测方向比较。此策略只影响主机姿态反馈，保留六轴原始值和补偿输出。默认不传策略时仍使用原有固定增益。
+
+```python
+from xense.taccap.imu_fusion import Attitude, GravityPolicy
+
+pose = Attitude(asset_id, trace, gravity_policy=GravityPolicy())
+rotation = pose.feed(sample)
+print(pose.gravity_weight, pose.gravity_residual_deg, pose.gravity_reason)
+```
+
+C++ 使用 `ImuAttitude filter(session, generation, 0, ImuAttitude::GravityPolicy{});`，第三项 0 表示关闭磁场融合。通过 `filter.gravity_status()` 读取 `weight`、`residual_deg` 和 `reason`。使用新版头文件时重新编译调用方。Python 的 `imu_live.monitor` 也接受 `gravity_policy`，同时启用 `RestTracking.diagnostics` 时会收到上述三个 Python 字段，原有 emit 参数不变。
+
+| 参数 | 默认值 | 行为 |
+| --- | --- | --- |
+| `gain` | 2 s⁻¹ | 比例反馈增益，允许大于 0 且不超过 30 |
+| `full_deg`、`reject_deg` | 1°、2.5° | 方向残差在此区间从全权重线性降到零 |
+| 模长偏差 | 3% 至 5% | 相对 9.80665 m/s² 的偏差在此区间线性降权，与方向权重取较小值 |
+| `recovery_s` | 0.25 s | 立即降权，恢复速度最多为每秒 1 / recovery_s |
+
+权重为零时仅积分陀螺，低于 1 时暂停磁航向更新并重新累计可信场。时间不连续时重置状态。未计算方向残差时 Python 返回 None，C++ 返回空 optional。阈值是工程初值，需按工况验证。静止时传感器偏差和振动也可能触发保护。首帧必须确实静止，持续小加速度、陀螺漂移和倾角误差仍可能混淆。若长时间拒绝且重力参考已偏离，须在已知静止状态重新初始化。
+
 ## 数据约定
 
 - 首帧静止建立重力参考。rotation 为设备坐标到 Z 向上参考系的旋转矩阵。航向相对首段合格磁场，未做真北校正。未传 model、residual 或 stationary_bias 时不扣残余零偏。无可靠磁标定、轴向或本地磁场强度依据时应传 field_ut=None。

@@ -178,6 +178,23 @@ python scripts/imu_trace/capture.py --replay "$RECORDING" --output "$NEW_OUTPUT"
 - `metadata.json` 中 `world_anchor.time_ns` 是最终 UTC。用 `anchor_clock` 回查输入域、原值和单调时间，用 `host_clock` 回查偏移、有效区间、最大间隔及接受和剔除数量。每个 `imu` 条目同时记录设备角色、视频时标文件、IMU 和校时文件。
 - 严格模式的左右导出还要求传输、交换和从爪控制诊断。保留原始目录中的 `derived`，SDK 会核对初次采集记录与质量报告的校验值，再比对六轴、视频时标和已记录磁场的原始文件摘要。没有初次导出的记录标记为 `checked_against_bench=false`。已声明保存图像的记录逐帧核对原目录 JPEG 与清单，输出目录不复制图像。仅有帧时标时无法进行图像回放。
 
+### 逐腕 VIO 标定与 Kalibr IMU 文件
+
+默认导出仍只需原有绑定。要同时输出两份 Kalibr IMU 文件，在 `bindings.json` 的 master、slave 各增加一个 `vio` 对象，保留外层 `T_cam_imu` 和真实世界锚点。命令行及 Python 使用相同检查。每份对象只包含以下字段。
+
+| 字段 | 来源与单位 |
+| --- | --- |
+| `serial`、`camera_serial`、`calibration_id` | 从本次标定记录读取的两台设备序列号与非空记录编号。序列号必须和外层绑定及采集一致 |
+| `profile` | 用于测定噪声的配置，完整给出整数 accel_g、gyro_dps、accel_dlpf、gyro_dlpf、divisor，须匹配采集回读 |
+| `rostopic` | 各腕独立的绝对话题名，例如 /umi/left/imu。每段以英文字母或下划线起始，可含数字 |
+| `timeshift_cam_imu` | 相机与该 IMU 联合标定的有符号秒数，按 [Kalibr 定义](https://github.com/ethz-asl/kalibr/wiki/Yaml-formats) 使用 t_imu = t_cam + timeshift_cam_imu |
+| `accelerometer_noise_density`、`gyroscope_noise_density` | 连续时间白噪声密度，单位分别为 (m/s²)/√Hz、(rad/s)/√Hz |
+| `accelerometer_random_walk`、`gyroscope_random_walk` | 偏置驱动白噪声密度，单位分别为 (m/s³)/√Hz、(rad/s²)/√Hz |
+
+四个噪声参数均为有限正标量，需按设备和配置实测并复核。导出器只验证输入一致性和覆盖范围。不要用手册典型值、逐帧标准差或另一台设备的拟合值填充。SDK 会从对应腕部的 UTC 样本计算 `update_rate`，与噪声参数、话题名一起写入 `imu_umi_left.yaml`、`imu_umi_right.yaml`，计入 SHA256SUMS。
+
+`metadata.json` 的每只腕部包含 `vio_calibration`、`kalibr_imu_file`、`T_cam_imu`、`timeshift_cam_imu`、`timeshift_convention` 和 `timeshift_applied=false`。导出器仅用时移检查对应 IMU 是否仍覆盖首尾帧。原始 UTC 时间、视频时标及世界锚点保持不变。下游按约定应用一次时移，并另行准备相机内参与 camchain 文件。缺一侧、配置错配、话题重复、数值无效或时移越界都会终止整次发布。
+
 ### 主机调频与时间映射
 
 在提供 `CLOCK_MONOTONIC_RAW` 的系统上，采集脚本在起止和循环内（约每 250 ms）读取主机时钟，不增加串口请求。`host_raw_clock` 每项保存单调时钟中点、RAW 时间、读取窗口宽度，单位均为 ns。两爪各自用低 RTT 探测把 MCU 时间映射到 RAW，再通过共用的主机探测映射回视频使用的 MONOTONIC，最后加上同一个 UTC 偏移。RAW 自身没有 Unix 纪元，不直接写入客户 CSV。只有时间坐标经过插值。

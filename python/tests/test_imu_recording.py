@@ -1279,3 +1279,112 @@ def test_stream_clock_never_retries_transport_fault(monkeypatch):
     monkeypatch.setattr(rec, "probe_clock", fail)
     with pytest.raises(TimeoutError):
         rec.probe_stream_clock(None)
+
+
+def vio_bindings():
+    b = bindings()
+    for i, (role, wrist) in enumerate(b.items(), 1):
+        wrist["vio"] = dict(
+            calibration_id=f"fixture-{role}",
+            serial=wrist["serial"],
+            camera_serial=wrist["camera_serial"],
+            profile=dict(
+                accel_g=8, gyro_dps=2000, accel_dlpf=0, gyro_dlpf=0, divisor=1
+            ),
+            rostopic=f"/wrist/{wrist['side']}/imu",
+            timeshift_cam_imu=0.00005 if i == 1 else -0.00005,
+            accelerometer_noise_density=i * 0.001,
+            accelerometer_random_walk=1e-5,
+            gyroscope_noise_density=0.0002,
+            gyroscope_random_walk=i * 1e-6,
+        )
+    return b
+
+
+def test_pair_kalibr_yaml_and_unshifted_utc(tmp_path):
+    c = make_run(tmp_path)
+    b = vio_bindings()
+    dst, old = tmp_path / "vio", tmp_path / "old"
+    for path, binding in ((old, bindings()), (dst, b)):
+        quality = rec.export_wrist(
+            tmp_path, path, c, bindings=binding, world_anchor_mono_ns=MONO + 2_000_000
+        )
+    meta = json.loads((dst / "metadata.json").read_text())
+    assert meta["world_anchor"]["time_ns"] == UTC + 2_000_000
+    assert not list(old.glob("*.yaml"))
+    for role, binding in b.items():
+        label = "umi_" + binding["side"]
+        item = meta["imu"][label]
+        vio = binding["vio"]
+        assert item["vio_calibration"] == vio
+        assert item["timeshift_cam_imu"] == vio["timeshift_cam_imu"]
+        assert item["timeshift_applied"] is False
+        for key in ("file", "video_timestamps", "clock_file"):
+            assert (old / item[key]).read_bytes() == (dst / item[key]).read_bytes()
+        path = dst / item["kalibr_imu_file"]
+        assert path.name == f"imu_{label}.yaml"
+        assert (
+            f"{rec._sha(path)}  {path.name}"
+            in (dst / "SHA256SUMS").read_text().splitlines()
+        )
+        params = dict(line.split(": ", 1) for line in path.read_text().splitlines())
+        assert {k: json.loads(v) for k, v in params.items()} == {
+            "rostopic": vio["rostopic"],
+            "update_rate": quality[role]["mapped_hz"],
+            "accelerometer_noise_density": vio["accelerometer_noise_density"],
+            "accelerometer_random_walk": vio["accelerometer_random_walk"],
+            "gyroscope_noise_density": vio["gyroscope_noise_density"],
+            "gyroscope_random_walk": vio["gyroscope_random_walk"],
+        }
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"serial": "master"},
+        {"camera_serial": "camera-master"},
+        {"calibration_id": " "},
+        {"rostopic": "/wrist/right/imu"},
+        {"rostopic": "/wrong\nkey:"},
+        {"timeshift_cam_imu": 0.001},
+        {"timeshift_cam_imu": -0.001},
+        {"timeshift_cam_imu": 1e200},
+        {"timeshift_cam_imu": float("nan")},
+        {"accelerometer_noise_density": True},
+        {"gyroscope_noise_density": float("inf")},
+        {"gyroscope_random_walk": 0},
+        {"accelerometer_random_walk": -1},
+        {"update_rate": 1125},
+        "missing_side",
+        "missing_field",
+        "divisor",
+        "dlpf",
+        "bool",
+    ],
+)
+def test_vio_rejects_wrong_pair_and_unverified_model(tmp_path, bad):
+    c = make_run(tmp_path)
+    b = vio_bindings()
+    v = b["slave"]["vio"]
+    if bad == "missing_side":
+        del b["slave"]["vio"]
+    elif bad == "missing_field":
+        del v["accelerometer_random_walk"]
+    elif bad == "divisor":
+        v["profile"]["divisor"] = 4
+    elif bad == "dlpf":
+        v["profile"]["gyro_dlpf"] = 1
+    elif bad == "bool":
+        v["profile"]["divisor"] = True
+    else:
+        v.update(bad)
+    with pytest.raises(ValueError, match="VIO"):
+        rec.export_wrist(
+            tmp_path,
+            tmp_path / "bad",
+            c,
+            bindings=b,
+            world_anchor_mono_ns=MONO + 2_000_000,
+        )
+    assert not (tmp_path / "bad").exists()
+    assert not list(tmp_path.glob(".imu-*"))

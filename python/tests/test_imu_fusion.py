@@ -3,7 +3,7 @@ from types import SimpleNamespace as Row
 
 import numpy as np
 import pytest
-from xense.taccap.imu_fusion import Attitude, GyroModel
+from xense.taccap.imu_fusion import Attitude, GravityPolicy, GyroModel
 
 
 def trace(**kw):
@@ -466,3 +466,81 @@ def test_changing_field_strength_during_initial_lock_is_not_stable():
     for i in range(20):
         pose.feed(sample(i), mag(i, mag_uT=[44, 0, 33]) if i % 2 else mag(i))
         assert pose.mode == "6axis"
+
+
+@pytest.mark.parametrize("g", [0.05, 0.1, 0.2, 0.3])
+def test_gravity_translation_and_reacquire(g):
+    fixed = Attitude("SN", trace())
+    guarded = Attitude("SN", trace(), field_ut=50, gravity_policy=GravityPolicy())
+    for i in range(110):
+        row = sample(i, accel_mps2=[9.80665 * g if i >= 10 else 0, 0, 9.80665])
+        fixed.feed(row)
+        guarded.feed(row, mag(i))
+        if i >= 10:
+            assert guarded.mode == "gyro"
+            assert guarded.gravity_reason == "direction"
+            assert guarded.gravity_weight == 0
+            assert guarded.gravity_residual_deg == pytest.approx(
+                math.degrees(math.atan(g))
+            )
+            assert guarded.rpy_deg[1] == pytest.approx(0)
+            np.testing.assert_allclose(guarded.corrected_accel, row.accel_mps2)
+    assert abs(fixed.rpy_deg[1]) > 2
+    guarded.feed(sample(110), mag(110))
+    assert guarded.gravity_weight == pytest.approx(0.04)
+    assert guarded.gravity_reason == "recovering" and guarded.mode == "6axis"
+    for i in range(111, 145):
+        guarded.feed(sample(i), mag(i))
+    assert guarded.gravity_weight == 1
+    assert guarded.mode == "9axis"
+    with pytest.raises(ValueError, match="discontinuous"):
+        guarded.feed(sample(144))
+    assert guarded.gravity_residual_deg is None
+    assert guarded.gravity_weight == 0
+
+
+def test_adaptive_gravity_retains_tilt_at_measured_sample_times():
+    pose = Attitude("SN", trace(), gravity_policy=GravityPolicy())
+    for i in range(51):
+        angle = 0.02 * i
+        pose.feed(
+            sample(
+                i,
+                gyro=(math.degrees(2), 0, 0),
+                accel_mps2=[0, 9.80665 * math.sin(angle), 9.80665 * math.cos(angle)],
+            )
+        )
+        assert pose.gravity_weight == 1
+        assert pose.quaternion_wxyz[1] == pytest.approx(math.sin(angle / 2), abs=1e-7)
+    pose.feed(sample(51, accel_mps2=[0, 0, 0]))
+    assert pose.gravity_reason == "magnitude" and pose.gravity_weight == 0
+
+
+def test_gravity_partial_weight_and_policy():
+    for kw in (
+        {"reject_deg": 0.5},
+        {"gain": False},
+        {"recovery_s": 0},
+        {"gain": math.inf},
+        {"full_deg": math.nan},
+    ):
+        with pytest.raises(ValueError):
+            GravityPolicy(**kw)
+    with pytest.raises(ValueError):
+        Attitude("SN", trace(), gravity_policy=True)
+    pose = Attitude("SN", trace(), gravity_policy=GravityPolicy())
+    pose.feed(sample(0))
+    pose.feed(
+        sample(1, accel_mps2=[9.80665 * math.tan(math.radians(1.75)), 0, 9.80665])
+    )
+    assert pose.gravity_weight == pytest.approx(0.5)
+    assert pose.gravity_reason == "direction"
+
+
+@pytest.mark.parametrize("extra,weight", [(0.025, 1.0), (0.04, 0.5), (0.06, 0)])
+def test_gravity_magnitude_envelope(extra, weight):
+    pose = Attitude("SN", trace(), gravity_policy=GravityPolicy())
+    pose.feed(sample(0))
+    pose.feed(sample(1, accel_mps2=[0, 0, 9.80665 * (1 + extra)]))
+    assert pose.gravity_weight == pytest.approx(weight)
+    assert pose.gravity_reason == ("trusted" if weight == 1 else "magnitude")

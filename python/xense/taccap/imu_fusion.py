@@ -403,6 +403,32 @@ def _check_calibration(trace, residual):
         )
 
 
+@dataclass(frozen=True)
+class GravityPolicy:
+    """Opt-in proportional tilt correction, in inverse seconds, degrees and seconds.
+
+    A direction inconsistent with gyro propagation may be translation. The
+    thresholds are engineering defaults, not a calibrated probability.
+    """
+
+    gain: float = 2.0
+    full_deg: float = 1.0
+    reject_deg: float = 2.5
+    recovery_s: float = 0.25
+
+    def __post_init__(self):
+        _require(
+            all(
+                type(v) in (int, float) and math.isfinite(v)
+                for v in (self.gain, self.full_deg, self.reject_deg, self.recovery_s)
+            )
+            and 0 < self.gain <= 30
+            and 0 <= self.full_deg < self.reject_deg <= 90
+            and self.recovery_s > 0,
+            "invalid gravity policy",
+        )
+
+
 class Attitude:
     """Body to Z-up world. Feed each V3 once with an optional calibrated ImuReadback.
 
@@ -423,7 +449,13 @@ class Attitude:
         magnetic_calibration=None,
         magnetic_survey=None,
         reject_degraded_bias=False,
+        gravity_policy=None,
     ):
+        _require(
+            gravity_policy is None or type(gravity_policy) is GravityPolicy,
+            "invalid gravity policy",
+        )
+        self.gravity_policy = gravity_policy
         _require(type(reject_degraded_bias) is bool, "invalid degraded bias policy")
         self.reject_degraded_bias = reject_degraded_bias
         key = binding(device_id, trace)
@@ -502,6 +534,9 @@ class Attitude:
         self.mode = "initializing"
         self.thermal = False
         self.reason = "no observation"
+        self.gravity_weight = 0.0
+        self.gravity_residual_deg = None
+        self.gravity_reason = "initializing"
 
     def _rotation(self):
         _require(self.rotation is not None, "attitude unavailable")
@@ -537,6 +572,40 @@ class Attitude:
     def linear_accel_world_mps2(self):
         """Relative world acceleration using standard gravity, for derived output only."""
         return self._rotation() @ self.corrected_accel - [0, 0, 9.80665]
+
+    def _gravity_feedback(self, a, norm, w, dt):
+        policy = self.gravity_policy
+        self.gravity_residual_deg = None
+        deviation = abs(norm / 9.80665 - 1)
+        if deviation > 0.05:
+            self.gravity_weight = 0.0
+            self.gravity_reason = "magnitude"
+            return w
+
+        unit = a / norm
+        if policy is None:
+            self.gravity_weight = 1.0
+            self.gravity_reason = "fixed"
+            return w + 2 * np.cross(unit, self.rotation[2])
+
+        # Compare at the current sample time. Using the previous orientation
+        # would penalize rapid, genuine tilts that the gyro already measured.
+        predicted = self.rotation[2] @ _step(w * dt)
+        cross = np.cross(unit, predicted)
+        angle = math.degrees(math.atan2(np.linalg.norm(cross), unit @ predicted))
+        self.gravity_residual_deg = angle
+        direction = (policy.reject_deg - angle) / (policy.reject_deg - policy.full_deg)
+        magnitude = (0.05 - deviation) / 0.02
+        target = max(0.0, min(1.0, direction, magnitude))
+        # Veto immediately. Restore trust slowly, independent of sample rate.
+        self.gravity_weight = min(target, self.gravity_weight + dt / policy.recovery_s)
+        if self.gravity_weight < target:
+            self.gravity_reason = "recovering"
+        elif target < 1:
+            self.gravity_reason = "direction" if direction <= magnitude else "magnitude"
+        else:
+            self.gravity_reason = "trusted"
+        return w + policy.gain * self.gravity_weight * cross
 
     def feed(self, sample, snapshot=None, *, confirmed_stationary=None):
         try:
@@ -593,6 +662,8 @@ class Attitude:
             use_accel = abs(norm / 9.80665 - 1) <= 0.05
             if self.rotation is None:
                 _require(use_accel, "gravity unavailable")
+                self.gravity_weight = 1.0
+                self.gravity_reason = "initial"
                 g = a / norm
                 axis = np.array([g[1], -g[0], 0.0])
                 length = np.linalg.norm(axis)
@@ -602,8 +673,8 @@ class Attitude:
                     else np.diag([1.0, np.sign(g[2]), np.sign(g[2])])
                 )
             else:
-                if use_accel:
-                    w = w + 2 * np.cross(a / norm, self.rotation[2])
+                w = self._gravity_feedback(a, norm, w, dt)
+                use_accel = self.gravity_weight > 0
                 self.history.append(
                     (self.last[0], now, self.rotation, w, self._yaw_applied)
                 )
@@ -617,7 +688,7 @@ class Attitude:
                 self.streak = 0
                 self.reason = "degraded gyro bias"
             else:
-                self.reason = self._field(snapshot, now, use_accel)
+                self.reason = self._field(snapshot, now, self.gravity_weight == 1.0)
             return self.rotation.copy()
         except (ValueError, TypeError, AttributeError, OverflowError):
             if self.dynamic_bias is not None:

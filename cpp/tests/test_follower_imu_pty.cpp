@@ -227,3 +227,57 @@ TEST(ImuAttitude, RejectsSlowMagneticRotationAndFaultyCachedStatus) {
             EXPECT_EQ(p.magnetic, i >= 614) << i;
     }
 }
+
+TEST(ImuAttitude, AdaptiveGravityRejectsTranslationButKeepsGyroTilt) {
+    using Filter = tx::ImuAttitude;
+    Filter guarded(7, 42, 50, Filter::GravityPolicy{}), fixed(7, 42);
+    tx::ImuSampleV3 s{};
+    s.boot_session_id = 7;
+    s.valid_flag = 3;
+    s.timestamp_valid = s.timestamp_is_64bit = true;
+    s.accel_mps2[2] = 9.80665f;
+    tx::ImuReadback m{};
+    m.session = 7;
+    m.generation = 42;
+    m.mag_uT = {50, 0, 0};
+    for (int i = 0; i < 112; ++i) {
+        s.mcu_timestamp_us = m.sample_us = m.mag_us = 100000 + i * 10000;
+        s.seq = i;
+        s.accel_mps2[0] = i >= 10 && i < 110 ? .980665f : 0;
+        auto a = guarded.feed(s, &m);
+        auto b = fixed.feed(s);
+        if (i >= 10 && i < 110) {
+            EXPECT_FALSE(a.gravity);
+            EXPECT_FALSE(a.magnetic);
+            EXPECT_NEAR(a.wxyz[2], 0, 1e-8);
+            EXPECT_NEAR(*guarded.gravity_status().residual_deg, 5.710593, 1e-5);
+            if (i == 109)
+                EXPECT_GT(std::abs(b.wxyz[2]), .04);
+        }
+        if (i == 110)
+            EXPECT_NEAR(guarded.gravity_status().weight, .04, 1e-8);
+    }
+    EXPECT_THROW(guarded.feed(s), std::invalid_argument);
+    EXPECT_FALSE(guarded.gravity_status().residual_deg);
+    for (int i = 0; i <= 50; ++i) {
+        const double angle = .02 * i;
+        s.mcu_timestamp_us = 3000000 + i * 10000;
+        s.seq = i;
+        s.accel_mps2 = {0, float(9.80665 * std::sin(angle)), float(9.80665 * std::cos(angle))};
+        s.gyro_radps[0] = 2;
+        auto a = guarded.feed(s);
+        EXPECT_NEAR(guarded.gravity_status().weight, 1, 1e-6);
+        EXPECT_NEAR(a.wxyz[1], std::sin(.5 * angle), 1e-6);
+    }
+    s.mcu_timestamp_us += 10000;
+    ++s.seq;
+    s.gyro_radps[0] = 0;
+    for (auto &v : s.accel_mps2)
+        v *= 1.04f;
+    guarded.feed(s);
+    EXPECT_NEAR(guarded.gravity_status().weight, .5, 1e-5);
+    EXPECT_STREQ(guarded.gravity_status().reason, "magnitude");
+    auto policy = Filter::GravityPolicy{};
+    policy.reject_deg = policy.full_deg;
+    EXPECT_THROW(Filter(7, 42, 0, policy), std::invalid_argument);
+}
