@@ -77,7 +77,7 @@ AckResponse Transport::send_cmd(protocol::Cmd cmd,
     };
     unsigned max_retries = retry == RetryMode::Once ? 0u : cfg_.max_retries;
     // Readout of the polled leader queue consumes the batch. Only an
-    // identical 0x5D while we retain the half-duplex turn can replay it.
+    // identical 0x5E while we retain the half-duplex turn can replay it.
     if (!max_retries && cfg_.retry_leader_exchange && cmd == protocol::Cmd::LeaderExchange &&
         retry == RetryMode::SameSeq && half_duplex_.load())
         max_retries = 1;

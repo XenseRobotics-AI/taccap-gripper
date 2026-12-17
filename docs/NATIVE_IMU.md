@@ -379,7 +379,7 @@ between DRDY events and valid records plus warmup. They can disagree.
 ### 主爪只读轮询的单次重试
 
 生产工具为避免重复提交标定，连接时设置 max_retries=0。可显式传入
-retry_leader_exchange=True，只在主爪半双工 0x5D SameSeq 请求超时时
+retry_leader_exchange=True，只在主爪半双工 0x5E SameSeq 请求超时时
 允许重发一次同序号请求，重发期间保留总线使用权。默认关闭，已有非零重试次数
 保持不变。其他命令包括标定、Flash 和 OTA 沿用原策略。仅适用于支持缓存
 上一条响应的配套固件。设备计数、时间与连续性校验继续执行，未恢复的区间拒收。
