@@ -57,6 +57,14 @@ struct ImuData {
     uint16_t seq;
 };
 
+struct ImuDataV3 {
+    ImuData legacy;
+    uint64_t timestamp_us;
+    uint64_t session;
+    int16_t accel_raw[3], gyro_raw[3];
+    uint8_t accel_fs, gyro_fs;
+};
+
 struct ImuConfig {
     uint16_t sample_rate;     // sensor internal sample rate (Hz); 0 = leave unchanged
     uint16_t odr;             // host output data rate (Hz, ≤ sample_rate); 0 = leave unchanged
@@ -1068,6 +1076,7 @@ struct Ws2812Effect {
 namespace StreamSrc {
     constexpr uint16_t Imu         = 0x0001;
     constexpr uint16_t ImuV2       = 0x0020;
+    constexpr uint16_t ImuV3       = 0x0040;
     constexpr uint16_t Encoder     = 0x0002;
     constexpr uint16_t Eskin1      = 0x0004;
     constexpr uint16_t Eskin2      = 0x0008;
@@ -1109,15 +1118,19 @@ struct LeaderExchangeResponseHeader {
 
 // ---- Follower half-duplex exchange (Cmd::SlaveExchange, 0x5D) -------------
 // Request: ExchangeRequestHeader + the target struct for target_kind, exact
-// length. Reply: ExchangeResponseHeader, then MotorStatus V2 (59 B) when
+// length. Reply: ExchangeResponseHeader, ExchangeDiagnosticsWire (V2 only),
+// then MotorStatus V2 (59 B) when
 // ExchangeRespFlag::Motor is set, then imu_count IMU packets whose format is
-// imu_cmd (GetImu 28 B or GetImuV2 44 B), oldest first.
-namespace ExchangeFlag    { constexpr uint8_t Telemetry = 0x01; }
-namespace ExchangeRespFlag { constexpr uint8_t Motor = 0x01; }
+// imu_cmd (GetImu 28 B, GetImuV2 44 B or GetImuV3 58 B on exchange V2), oldest first.
+namespace ExchangeFlag     { constexpr uint8_t Telemetry = 0x01, OmitMotor = 0x02; }
+namespace ExchangeRespFlag { constexpr uint8_t Motor = 0x01, Alert = 0x02; }
 enum class ExchangeTarget : uint8_t {
     None = 0, Position = 1, Velocity = 2, Torque = 3, Impedance = 4,
 };
 constexpr uint8_t EXCHANGE_VERSION            = 1;
+constexpr uint8_t EXCHANGE_VERSION_V2         = 2;
+constexpr uint8_t EXCHANGE_IMU_MAX            = 3;
+constexpr uint8_t EXCHANGE_IMU_MAX_V2         = 6;
 constexpr uint8_t EXCHANGE_TARGET_RESULT_NONE = 0xFF;
 
 struct ExchangeRequestHeader {
@@ -1131,21 +1144,208 @@ struct ExchangeResponseHeader {
     uint8_t version;       // EXCHANGE_VERSION
     uint8_t flags;         // ExchangeRespFlag
     uint8_t target_result; // ErrorCode of the carried target, 0xFF if none
-    uint8_t imu_cmd;       // 0, Cmd::GetImu or Cmd::GetImuV2
+    uint8_t imu_cmd;       // 0, Cmd::GetImu, Cmd::GetImuV2 or Cmd::GetImuV3
     uint8_t imu_count;
     uint8_t imu_dropped;   // firmware queue overflow since the previous take
     uint8_t reserved[2];
 };
+
+struct ExchangeDiagnosticsWire {
+    uint16_t pending;
+    uint16_t high_water;
+    uint16_t prepare_us;
+};
+static_assert(sizeof(ExchangeDiagnosticsWire) == 6);
 
 enum class StreamInterface : uint8_t {
     Usb  = 0,
     Uart = 1,  // canonical for v1.2 (single USART3 path)
 };
 
+constexpr uint16_t NATIVE_IMU_FLAG = 0x8000;
+constexpr unsigned NATIVE_IMU_MAX_DIVISOR = 11;
+namespace NativeImuFlag {
+    constexpr uint16_t Ready = 1, Sealed = 2, Fault = 4;
+}
+
+// 0x6A v1. Standalone cursor-based history, no changes to V3 samples.
+constexpr unsigned MAG_PAGE_SIZE = 24, MAG_CAPACITY = 256;
+struct MagRequest {
+    uint32_t generation, cursor;
+    uint64_t session;
+};
+struct MagHeader {
+    uint8_t version, count, flags, divisor;
+    uint32_t generation;
+    uint64_t session, poll_us, latest_us;
+    uint32_t published, first, observations, dor, hofl, bus_errors, incomplete, polls;
+    uint32_t age_count, age_over_20ms, max_age_us;
+    uint8_t mode, slv0_ctrl, delay_ctrl, status;
+};
+struct MagRecord {
+    uint64_t time_us;
+    int16_t raw[3];
+    uint8_t status, reserved;
+};
+static_assert(sizeof(MagRequest)==16 && sizeof(MagHeader)==80 && sizeof(MagRecord)==16,
+              "Magnetic history wire format");
+
+// 0x61 v1, captured register values and latest magnetic field.
+struct ImuProfileSnapshot {
+    uint8_t version, divisor, accel_cfg, gyro_cfg;
+    uint32_t generation;
+    uint64_t session, sample_us, mag_us;
+    int16_t mag_raw[3];
+    uint8_t mag_status, reserved;
+    float mag_ut[3];
+};
+static_assert(sizeof(ImuProfileSnapshot) == 52, "IMU config/field wire size");
+
+// Cmd 0x1A v1. Little endian, one generation per START_STREAM.
+// 0x1A op 3. Optional snapshot, outside the V3 sample payload.
+struct NativeImuTrace {
+    uint8_t version, role, config_valid, calibration_valid;
+    uint32_t generation;
+    uint64_t session;
+    char build_id[40];
+    uint8_t accel_cfg, gyro_cfg, accel_div, gyro_div, odr_align, clock_locked, last_reason, reserved;
+    uint16_t offset_words[6];
+    uint32_t period_q8, drdy_events, drdy_late, drdy_missed, clock_bounds, spi_errors;
+    uint32_t fifo_restarts, event_overflows, reinit_count, model_records, temperature_age_us;
+    uint32_t queue_high_water, queue_capacity, queue_pending;
+};
+static_assert(sizeof(NativeImuTrace) == 132);
+
+// Optional 0x1A op 12. 1=count excess, 2=paired pattern, 3=frozen.
+struct ImuRepeatTrace {
+    uint8_t version, reason;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session, fault_us, warning_us;
+    uint32_t records, duplicates, warnings, equal_mask;
+    uint16_t window_records, window_duplicates, max_run, fifo_records, pending_edges, divisor;
+    uint16_t warning_records, warning_duplicates;
+};
+static_assert(sizeof(ImuRepeatTrace) == 64);
+
+// Optional 0x1A op 10. State 1 settling, 2 ready, 3 failed.
+struct ImuAgStartup {
+    uint8_t version, state;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session, start_us, ready_us, first_fault_us;
+    uint32_t recovery_us, discarded, fifo_errors;
+    uint16_t warmup, records, edges, duplicates;
+    uint8_t attempts, first_reason, last_reason, reserved;
+};
+static_assert(sizeof(ImuAgStartup) == 64);
+
+// Optional 0x1A op 11. First failure plus cumulative owner counters.
+struct ImuMagIo {
+    uint8_t version, path;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session, begin_us, mode_us, flush_us, event_us;
+    uint32_t full_reads, empty_reads, accepted;
+    uint8_t detail, step, checks, writes;
+    uint8_t mst_status, slv4_ctrl, slv4_di, slv4_reg;
+    uint8_t st1, st2, slv0_ctrl, mode;
+    uint8_t first_mode, second_mode, cross_mode, who;
+    uint8_t poll_status, valid, divisor, reserved;
+};
+static_assert(sizeof(ImuMagIo) == 80);
+
+// Optional 0x1A op 9. State 1 clearing, 2 awaiting first sample,
+// 3 ready, 4 failed. Independent of the native A/G READY flag.
+struct ImuMagStartup {
+    uint8_t version, path;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session;
+    uint64_t start_us, clear_us, ready_us, failed_us;
+    uint32_t startup_polls, dor_polls, dor_events, dor_recoveries;
+    uint32_t live_events, live_recoveries;
+    uint8_t state, reason, startup_status, retries;
+};
+static_assert(sizeof(ImuMagStartup) == 76);
+
+// Optional 0x1A op 8, independent of the V3 sample/guard wire sizes.
+struct ImuMagTrace {
+    uint8_t version, path;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session;
+    uint64_t start_us, first_fault_us, window_us, previous_us, request_us, first_sample_us;
+    uint32_t max_poll_gap_us, max_request_us;
+    uint16_t records, flush_reads;
+    uint8_t flush_status, first_reason, first_status, window_reason;
+    uint32_t flush_elapsed_us;
+    uint16_t max_records;
+    uint8_t window_status, pending_status;
+};
+static_assert(sizeof(ImuMagTrace) == 88);
+
+// Optional 0x1A op 7. Snapshot of the last admitted batch on either wrist.
+struct ImuGuardTrace {
+    uint8_t version, source;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session;
+    uint32_t checks, sweeps, edge_faults;
+    uint8_t bank, reg, expected, actual;
+    uint64_t fault_us;
+    uint32_t mag_ambiguous;
+    uint8_t mag_fifo, mag_pending, config_fault, reserved;
+};
+static_assert(sizeof(ImuGuardTrace) == 48);
+
+// 0x1A op 4, optional hardware timestamps. Counts include settling.
+struct ImuCaptureTrace {
+    uint8_t version, source;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session;
+    uint32_t edges, paired, overcaptures, dma_errors, overruns;
+    uint32_t time_errors, pair_errors, peak_pending, max_age_us, arms;
+};
+static_assert(sizeof(ImuCaptureTrace) == 56);
+
+// Optional 0x1A op 5. First rejected pair and cumulative retry counters.
+struct ImuPairTrace {
+    uint8_t version, first_error;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t session;
+    uint32_t waits, recovered, early, late, after_count, extra, missing, stalled;
+    uint32_t gap_slots, max_dt_us;
+    uint64_t prior_us, edge_us, next_us, count_us;
+    uint16_t records, before, after, cursor, ccr, raw_edge, count_span_us, index;
+};
+static_assert(sizeof(ImuPairTrace) == 104);
+
+struct NativeImuStatus {
+    uint8_t version, divisor;
+    uint16_t flags;
+    uint32_t generation;
+    uint64_t valid_records, published;
+    uint32_t warmup;
+    uint16_t read_errors, fifo_overflows;
+    uint32_t queue_drops;
+    uint16_t first_seq, last_seq;
+    uint64_t first_us, last_us, session;
+
+    double measured_hz() const noexcept {
+        return valid_records > 1 && last_us > first_us
+            ? 1e6 * double(valid_records - 1) / double(last_us - first_us) : 0.0;
+    }
+};
+static_assert(sizeof(NativeImuStatus) == 64);
+static_assert(offsetof(NativeImuStatus, fifo_overflows) == 30);
+
 struct StreamConfig {
     uint16_t source_mask;     // StreamSrc::* bits
     uint8_t  mode;            // StreamMode
-    uint16_t imu_rate;        // Hz
+    uint16_t imu_rate;        // Hz, or NATIVE_IMU_FLAG | divisor in polled V2
     uint16_t encoder_rate;
     uint16_t eskin_rate;
     uint16_t motor_rate;
@@ -1301,6 +1501,7 @@ struct OtaStatus {
 // has slipped in and downstream parsing will desync.
 static_assert(sizeof(FirmwareVersion)    == 4);
 static_assert(sizeof(SnInfo)             == 17);
+static_assert(sizeof(ImuDataV3) == 58);
 static_assert(sizeof(ImuData)            == 28);  // IMU_PACKET_SIZE
 static_assert(sizeof(ExchangeRequestHeader)  == 4);
 static_assert(sizeof(ExchangeResponseHeader) == 8);

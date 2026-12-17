@@ -38,6 +38,7 @@ const char* to_string(Cmd c) noexcept {
         case Cmd::GetImu:              return "GetImu";
         case Cmd::TimeSession:         return "TimeSession";
         case Cmd::GetImuV2:            return "GetImuV2";
+        case Cmd::NativeImuStatus:     return "NativeImuStatus";
         case Cmd::GetImuV3:            return "GetImuV3";
         case Cmd::TxTrace:             return "TxTrace";
         case Cmd::GetEncoder:          return "GetEncoder";
@@ -93,6 +94,9 @@ const char* to_string(Cmd c) noexcept {
         case Cmd::SetLogConfig:        return "SetLogConfig";
 
         case Cmd::SetImuConfig:        return "SetImuConfig";
+        case Cmd::ImuCorrected:       return "ImuCorrected";
+        case Cmd::ImuCalibration:     return "ImuCalibration";
+        case Cmd::GetImuMagBatch:      return "GetImuMagBatch";
         case Cmd::GetImuConfig:        return "GetImuConfig";
         case Cmd::SetEncoderConfig:    return "SetEncoderConfig";
         case Cmd::GetEncoderConfig:    return "GetEncoderConfig";

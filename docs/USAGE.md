@@ -145,7 +145,9 @@ Motor status stays capped at 100 Hz. Motor status and <=100 Hz IMU retain the le
 integer divider. IMU above 100 Hz requires high-rate firmware and is experimental
 until hardware acceptance; high-rate NACKs propagate without rate fallback.
 `f.start_exchange(motor_hz=100, imu_hz=1125)` defaults to 500 exchanges/s; high-rate
-explicit rates must satisfy `3*exchange_hz >= imu_hz` (maximum 500 exchanges/s).
+explicit rates must satisfy `capacity * exchange_hz >= imu_hz` (maximum 500 exchanges/s).
+The negotiated 0x5D capacity is three samples for V1 and six for V2. Query
+`f.exchange_diagnostics()` while streaming for timing and backlog.
 Magnetic values retain latest-value semantics, with updates at most 100 Hz; measure
 MCU capture times and sequence numbers to assess actual new accel/gyro sample rates.
 

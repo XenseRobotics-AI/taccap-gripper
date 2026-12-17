@@ -22,18 +22,17 @@
 // applying one twice is harmless.
 //
 // Replies are split back into the DATA frames a stream would have carried
-// (GetMotorStatus, GetImu/GetImuV2) and injected into the transport's normal
+// (GetMotorStatus, GetImu/GetImuV2/GetImuV3) and injected into the transport's normal
 // dispatch, so subscribers and the controllers' control lane see the same
 // samples as in streaming mode.
 //
-// Motor status is delivered at most motor_hz, as in streaming mode. Above
-// 100 Hz IMU every reply carries the latest motor status (250/500 per second),
-// but the firmware refreshes it far less often: on a resting RS00 (0016s,
-// 1.3.0-rc2, 2026-11-20) 73% of them at 250/s and 87% at 500/s were the
-// previous record again. Passing them all on stepped controllers and loggers
-// several times on one sample. The surplus is counted in motor_skipped.
+// V1 filters surplus motor status locally. V2 requests only due samples,
+// with immediate feedback for a new fault or stop. Pending IMU batches are
+// drained between regular turns with both a time and a request budget.
 
 #pragma once
+
+#include "exchange_timing.hpp"
 
 #include <taccap/bus/transport.hpp>
 #include <taccap/detail/monotonic_cv.hpp>
@@ -51,10 +50,11 @@ namespace xense::taccap::detail {
 class FollowerExchange {
 public:
     // motor_period: minimum spacing of delivered motor status (1/motor_hz);
-    // zero delivers every one.
+    // zero preserves legacy V1 behaviour; V2 omits normal status.
     FollowerExchange(bus::Transport& transport, std::chrono::microseconds period,
                      std::chrono::milliseconds timeout,
-                     std::chrono::microseconds motor_period = std::chrono::microseconds{0});
+                     std::chrono::microseconds motor_period = std::chrono::microseconds{0},
+                     uint8_t version = protocol::EXCHANGE_VERSION);
     ~FollowerExchange();
 
     FollowerExchange(const FollowerExchange&)            = delete;
@@ -68,6 +68,7 @@ public:
     void stop() noexcept;
 
     ExchangeStats stats() const;
+    ExchangeDiagnostics diagnostics() const { return timing_.snapshot(mu_); }
 
 private:
     struct Target {
@@ -76,13 +77,22 @@ private:
     };
 
     void run_();
-    void handle_reply_(const bus::AckResponse& ack, bool carried_target);
+    struct Reply {
+        bool ok = false;
+        uint8_t count = 0;
+        protocol::ExchangeDiagnosticsWire diag{};
+    };
+    Reply handle_reply_(const bus::AckResponse& ack, bool carried_target,
+                        bool telemetry, bool omit_motor, ExchangeClock::time_point started);
 
     bus::Transport&                 t_;
     const std::chrono::microseconds period_;
     const std::chrono::milliseconds timeout_;
     const std::chrono::microseconds motor_period_;
+    const uint8_t version_;
+    uint8_t alert_token_ = 0;  // echo only after validating the entire response
 
+    ExchangeTiming timing_;
     mutable std::mutex       mu_;
     detail::MonotonicCondition cv_;   // monotonic even on old-sysroot toolchains
     std::optional<Target>    pending_;

@@ -20,6 +20,8 @@
 
 #pragma once
 
+#include "exchange_timing.hpp"
+
 #include <taccap/bus/transport.hpp>
 #include <taccap/detail/monotonic_cv.hpp>
 #include <taccap/leader_gripper.hpp>
@@ -48,6 +50,7 @@ public:
     void stop() noexcept;
 
     LeaderExchangeStats stats() const;
+    ExchangeDiagnostics diagnostics() const { return timing_.snapshot(mu_); }
 
     // Split one reply into its header and the DATA frames its records carry.
     // False (and no frames) when the reply is malformed. Public for tests.
@@ -63,6 +66,7 @@ private:
     const std::chrono::milliseconds timeout_;
     const std::function<void()>     rearm_;
 
+    ExchangeTiming timing_;
     mutable std::mutex       mu_;
     detail::MonotonicCondition cv_;   // monotonic even on old-sysroot toolchains
     bool                     stop_ = false;
