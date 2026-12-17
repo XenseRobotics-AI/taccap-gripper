@@ -35,7 +35,9 @@ class RestTracking:
             and (self.confirmed_initial_rest or self.stationary is not None),
             "initial rest must be confirmed",
         )
-        _require(type(self.reject_degraded_bias) is bool, "invalid degraded bias policy")
+        _require(
+            type(self.reject_degraded_bias) is bool, "invalid degraded bias policy"
+        )
         _require(type(self.stable_only) is bool, "invalid stable_only")
         _require(
             math.isfinite(self.startup_timeout_s) and self.startup_timeout_s >= 15,
