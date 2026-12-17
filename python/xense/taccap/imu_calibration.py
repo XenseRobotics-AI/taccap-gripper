@@ -272,23 +272,73 @@ def export_calibration(state, path):
             Path(tmp.name).unlink(missing_ok=True)
 
 
-def import_calibration(state, path):
-    """Validate only, with no device I/O. Never trust file-provided transaction keys."""
-    path = Path(path)
-    if path.stat().st_size > 65536:
-        raise ValueError("oversize calibration")
-    doc = json.loads(path.read_text())
+def _read_json(path):
+    def unique(pairs):
+        doc = dict(pairs)
+        if len(doc) != len(pairs):
+            raise ValueError("duplicate field")
+        return doc
+
+    with Path(path).open("rb") as f:
+        data = f.read(65537)
+    if len(data) > 65536:
+        raise ValueError("oversize calibration or report")
+    doc = json.loads(data, object_pairs_hook=unique)
+    if (
+        not isinstance(doc, dict)
+        or set(doc) != {"payload", "sha256"}
+        or not isinstance(doc["payload"], dict)
+    ):
+        raise ValueError("invalid calibration document")
+    return doc
+
+
+def import_calibration(state, path, *, trace=None):
+    """Decode a trusted backup. Optionally bind its residual to the target stream."""
+    doc = _read_json(path)
     p = doc["payload"]
     if (
-        p["schema"] != 1
+        set(p) != {"schema", "uid", "role", "revision", "frame", "saved"}
+        or type(p["schema"]) is not int
+        or p["schema"] != 1
+        or type(p["revision"]) is not int
+        or not 0 <= p["revision"] <= 0xFFFFFFFF
+        or type(p["role"]) is not int
         or p["frame"] != "chip-trims/device-uT-row-major"
         or (p["uid"], p["role"]) != (state.uid, state.role)
         or doc["sha256"] != _digest(p)
     ):
         raise ValueError("calibration identity, schema or checksum mismatch")
-    fields = dict(p["saved"])
-    fields["model"] = Model(**fields["model"])
-    return Record.decode(Record(**fields).encode())
+    try:
+        fields = p["saved"].copy()
+        model = fields["model"]
+        if not isinstance(model, dict) or set(model) != set(asdict(Model())):
+            raise ValueError("incomplete model")
+        for item in (*model.values(), *(v for k, v in fields.items() if k != "model")):
+            for value in item if isinstance(item, list) else [item]:
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    raise ValueError("invalid calibration field")
+        fields["model"] = Model(**model)
+        record = Record.decode(Record(**fields).encode())
+        if record.model.flags & 6 and not record.valid:
+            raise ValueError("residual without hardware trim")
+        record.encode()  # validate again at wire precision
+    except (AttributeError, KeyError, TypeError, OverflowError, struct.error) as exc:
+        raise ValueError("invalid calibration record") from exc
+    if trace is not None:
+        if (
+            not trace.session
+            or not trace.generation
+            or not trace.config_valid
+            or not trace.odr_align
+            or (state.session, state.role) != (trace.session, trace.role)
+        ):
+            raise ValueError("target stream identity mismatch")
+        if record.model.flags & 6:
+            from .imu_fusion import _check_calibration
+
+            _check_calibration(trace, record.model)
+    return record
 
 
 @dataclass(frozen=True)

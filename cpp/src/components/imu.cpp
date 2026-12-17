@@ -773,17 +773,92 @@ void IMU::off(SubId id) {
     t_.unsubscribe(id);
 }
 
-ImuCorrected IMU::read_corrected() {
-    auto ack=t_.send_cmd(protocol::Cmd::ImuCorrected,{},std::chrono::milliseconds(250));
-    if(ack.is_nack || ack.data.size()!=sizeof(ImuCorrected)) throw ProtocolError("Corrected sample unavailable");
-    ImuCorrected result{};
-    std::memcpy(&result,ack.data.data(),sizeof(result));
+static void validate_corrected(const ImuCorrected& result) {
     if(!result.session || !result.timestamp || (result.applied&~14) || (result.valid&3)!=3 ||
        (result.saturation&~63) || ((result.applied&8) && (!(result.applied&6) || !(result.valid&8) ||
           !std::isfinite(result.temperature) || result.temperature < -40 || result.temperature > 85)))
         throw ProtocolError("Invalid compensated IMU sample");
     for(float v:result.si) if(!std::isfinite(v)) throw ProtocolError("Nonfinite compensated sample");
+}
+
+ImuCorrected IMU::read_corrected() {
+    auto ack=t_.send_cmd(protocol::Cmd::ImuCorrected,{},std::chrono::milliseconds(250));
+    if(ack.is_nack || ack.data.size()!=sizeof(ImuCorrected)) throw ProtocolError("Corrected sample unavailable");
+    ImuCorrected result{};
+    std::memcpy(&result,ack.data.data(),sizeof(result));
+    validate_corrected(result);
     return result;
+}
+
+ImuCapabilities IMU::decode_capabilities(const std::vector<uint8_t>& payload) {
+    ImuCapabilities c{};
+    if (payload.size() != sizeof(c)) throw ProtocolError("IMU capabilities size");
+    std::memcpy(&c, payload.data(), sizeof(c));
+    if (c.version != 1 || (c.role != 1 && c.role != 2) || c.frame_bytes != 58 || c.capture > 1 ||
+        c.divisors != 11 || c.max_batch != (c.role == 1 ? 8 : 6) || c.base_hz != 1125 ||
+        c.mag_hz != 100 || c.accel_mask != 15 || c.gyro_mask != 15 ||
+        (c.features & 127) != 127 || c.reserved[0] || c.reserved[1])
+        throw ProtocolError("Invalid IMU capabilities");
+    for (unsigned i = 0; i < c.divisors; ++i) {
+        if (!c.accel_dlpf[i] || !c.gyro_dlpf[i]) throw ProtocolError("Empty IMU filter selection");
+        for (int f = 0; f < 8; ++f) {
+            try {
+                if (c.accel_dlpf[i] & (1 << f)) ImuProfile{8, 2000, f, -1}.validate(i + 1);
+                if (c.gyro_dlpf[i] & (1 << f)) ImuProfile{8, 2000, -1, f}.validate(i + 1);
+            } catch (const IoError&) {
+                throw ProtocolError("Unsafe IMU filter selection");
+            }
+        }
+    }
+    return c;
+}
+
+std::optional<ImuCapabilities> IMU::capabilities() {
+    using protocol::ErrorCode;
+    try {
+        auto ack = t_.send_cmd(protocol::Cmd::ImuCalibration, {1,10}, std::chrono::milliseconds(250),
+                               bus::RetryMode::Once);
+        auto code = bus::ack_error_code(ack);
+        if (code == ErrorCode::InvalidCmd || code == ErrorCode::InvalidParam) return std::nullopt;
+        if (code != ErrorCode::Ok) throw NackError("IMU capabilities refused", uint8_t(code));
+        return decode_capabilities(ack.data);
+    } catch (const NackError& e) {
+        if (e.code() == uint8_t(ErrorCode::InvalidCmd) || e.code() == uint8_t(ErrorCode::InvalidParam))
+            return std::nullopt;
+        throw;
+    }
+}
+
+ImuPaired IMU::decode_paired(const std::vector<uint8_t>& payload) {
+    ImuPaired p{};
+    if (payload.size() != sizeof(p)) throw ProtocolError("IMU paired size");
+    std::memcpy(&p, payload.data(), sizeof(p));
+    validate_corrected(p.value);
+    if (p.version != 1 || p.reason > ImuReason::TemperatureRange ||
+        (p.reason == ImuReason::Applied) != bool(p.value.applied) ||
+        p.accel_fs > 3 || p.gyro_fs > 3 || p.divisor > 11 ||
+        p.reserved[0] || p.reserved[1] || p.reserved[2] ||
+        (p.value.valid & ~15u) ||
+        ((p.reason == ImuReason::Pending || p.reason == ImuReason::StorageError) && p.revision) ||
+        (p.reason == ImuReason::TemperatureInvalid && (p.value.valid & 8)) ||
+        (p.reason == ImuReason::TemperatureRange && !(p.value.valid & 8)) ||
+        ((p.value.valid & 8) && (!std::isfinite(p.value.temperature) ||
+            p.value.temperature < -40 || p.value.temperature > 85)))
+        throw ProtocolError("Invalid paired IMU evidence");
+    for (auto b : p.value.reserved)
+        if (b) throw ProtocolError("Unknown paired IMU layout");
+    unsigned saturation = 0;
+    for (int i = 0; i < 6; ++i)
+        if (p.raw[i] == INT16_MIN || p.raw[i] == INT16_MAX) saturation |= 1u << i;
+    if (saturation != p.value.saturation) throw ProtocolError("Paired IMU saturation mismatch");
+    return p;
+}
+
+ImuPaired IMU::read_paired() {
+    auto ack = t_.send_cmd(protocol::Cmd::ImuCorrected, {1}, std::chrono::milliseconds(250),
+                           bus::RetryMode::Once);
+    if (ack.is_nack) throw NackError("IMU pair unavailable", uint8_t(ack.error_code));
+    return decode_paired(ack.data);
 }
 
 ImuCalibrationState IMU::get_calibration() {

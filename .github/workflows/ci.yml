@@ -162,6 +162,24 @@ jobs:
         if: steps.firmware.outputs.available == 'true'
         run: python3 scripts/check_protocol_drift.py --require
 
+      # Keep the original 0x6B/0x6C mirror as a separate compatibility gate.
+      - name: Fetch current native IMU headers
+        if: steps.firmware.outputs.available == 'true' && github.event_name == 'pull_request' && github.event.pull_request.number == 56
+        uses: actions/checkout@v5
+        with:
+          repository: XenseRobotics-AI/tc-gu-01
+          ref: 45530f54a788e6e0756b741336e2fa8dd932c108
+          path: third_party/firmware/native-imu
+          token: ${{ secrets.FIRMWARE_REPO_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: |
+            App/protocol
+            App/drivers
+
+      - name: Check current native IMU mirror
+        if: steps.firmware.outputs.available == 'true' && github.event_name == 'pull_request' && github.event.pull_request.number == 56
+        run: python3 scripts/check_protocol_drift.py --firmware third_party/firmware/native-imu --require
+
       # Leaves nothing on disk that a later step could publish; the clone lives
       # in a gitignored path, but be explicit rather than rely on that.
       - name: Remove firmware clone

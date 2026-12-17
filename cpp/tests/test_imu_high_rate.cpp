@@ -993,3 +993,33 @@ TEST(NineAxis, FollowerAndAbandonedReaderReleaseOwnership) {
     EXPECT_GT(rows.imu.size(), 0u);
     EXPECT_EQ(rows.imu.size(), stream.status().published);
 }
+
+TEST(ImuEvidence, OldLeaderLacksCapabilitiesButStaysUsable) {
+    Pty pty;
+    FakeLeader fw(pty);
+    auto g = leader(pty);
+    EXPECT_FALSE(g->imu().capabilities());
+    EXPECT_THROW(g->imu().read_paired(), tx::NackError);
+    EXPECT_FALSE(g->imu().capabilities());
+}
+
+TEST(ImuEvidence, RejectMalformedRuntimeDescriptors) {
+    tx::ImuCapabilities c{};
+    c.version = c.role = c.capture = 1;
+    c.features = 127;
+    c.frame_bytes = 58;
+    c.divisors = 11;
+    c.max_batch = 8;
+    c.base_hz = 1125;
+    c.mag_hz = 100;
+    c.accel_mask = c.gyro_mask = 15;
+    for (unsigned d = 0; d < 11; ++d) c.accel_dlpf[d] = c.gyro_dlpf[d] = 64;
+    auto message = [&]() {
+        auto raw = reinterpret_cast<const uint8_t*>(&c);
+        return std::vector<uint8_t>(raw, raw + sizeof(c));
+    };
+    EXPECT_EQ(tx::IMU::decode_capabilities(message()).divisors, 11);
+    c.gyro_dlpf[10] = 128;
+    EXPECT_THROW(tx::IMU::decode_capabilities(message()), tx::ProtocolError);
+    EXPECT_THROW(tx::IMU::decode_paired(message()), tx::ProtocolError);
+}

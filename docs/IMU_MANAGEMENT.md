@@ -71,3 +71,5 @@ directory and an absolute path. In the SDK environment run
 production transaction payloads to two local processes. It simulates expiry,
 a lost response, failed verification, flash corruption, restoring a backup
 and a manufacturing baseline. It opens no device ports.
+
+See [IMU evidence v1](IMU_EVIDENCE.md) for read-only negotiation, same-sample replay, and versioned calibration reports.

@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -113,6 +114,25 @@ struct ImuCorrected {
     uint8_t applied, saturation, reserved[6];
 };
 static_assert(sizeof(ImuCorrected)==56);
+enum class ImuReason : uint8_t {
+    Applied, NoModel, Pending, StorageError, ProfileMismatch, TemperatureInvalid, TemperatureRange
+};
+struct ImuCapabilities {
+    uint8_t version, role, frame_bytes, capture;
+    uint32_t features;
+    uint8_t accel_mask, gyro_mask, divisors, max_batch;
+    uint16_t base_hz, mag_hz;
+    uint8_t accel_dlpf[11], gyro_dlpf[11], reserved[2];
+};
+struct ImuPaired {
+    ImuCorrected value;
+    int16_t raw[6];
+    uint32_t revision;
+    uint8_t version;
+    ImuReason reason;
+    uint8_t accel_fs, gyro_fs, divisor, reserved[3];
+};
+static_assert(sizeof(ImuCapabilities)==40 && sizeof(ImuPaired)==80);
 struct ImuCalibrationRecord {
     int16_t gyro[3], accel[3];
     uint8_t valid;
@@ -152,6 +172,11 @@ public:
     // Only request snapshots from the application thread, outside callbacks.
     // 0x6c is a separate latest-value view. V3 always keeps its raw counts.
     ImuCorrected read_corrected();
+    // Missing descriptor on older firmware is explicit. Transport errors propagate.
+    std::optional<ImuCapabilities> capabilities();
+    ImuPaired read_paired(); // atomic latest snapshot, not a stream
+    static ImuPaired decode_paired(const std::vector<uint8_t>& payload);
+    static ImuCapabilities decode_capabilities(const std::vector<uint8_t>& payload);
     // Exclusive stopped stream. Use the returned key with a fresh nonzero
     // transaction and group bits (1 trims, 2 field, 4 model). Stage/Static/
     // Reset/Restore -> Verify -> Commit. Abort before Commit only. On lost

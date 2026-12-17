@@ -8,9 +8,18 @@
 #include "bindings_common.hpp"
 #include <algorithm>
 #include <cstring>
+#include <taccap/components/imu_evidence.hpp>
 
 
 namespace xense::taccap::python {
+
+template<class T> static T imu_packet(const py::bytes& raw) {
+    const std::string bytes = raw;
+    if (bytes.size() != sizeof(T)) throw py::value_error("Unexpected IMU payload length");
+    T packet{};
+    std::memcpy(&packet, bytes.data(), sizeof(packet));
+    return packet;
+}
 
 void bind_sensors(py::module_& m) {
     using namespace xense::taccap;
@@ -395,11 +404,92 @@ void bind_sensors(py::module_& m) {
         .def_readonly("mag_uT", &ImuReadback::mag_uT)
         .def("mag_fresh", &ImuReadback::mag_fresh, py::arg("max_age_us") = 30000)
         .def_property_readonly("mag_valid", &ImuReadback::mag_valid);
+    using Evidence = ImuEvidence;
+    py::class_<Evidence::Row>(m, "ImuEvidenceRow")
+        .def_readonly("raw", &Evidence::Row::raw)
+        .def_readonly("generation", &Evidence::Row::generation)
+        .def_readonly("revision", &Evidence::Row::revision)
+        .def_readonly("index", &Evidence::Row::index)
+        .def_readonly("corrected_si", &Evidence::Row::corrected)
+        .def_readonly("applied_mask", &Evidence::Row::applied);
+    py::class_<Evidence>(m, "ImuEvidence")
+        .def(py::init([](py::bytes state, const Trace& trace) {
+            return Evidence(imu_packet<ImuCalibrationState>(state), trace);
+        }))
+        .def("feed", &Evidence::feed)
+        .def("finish", [](Evidence& audit, const protocol::NativeImuStatus& end, py::bytes state) {
+            return audit.finish(end, imu_packet<ImuCalibrationState>(state));
+        })
+        .def_property_readonly("failure", &Evidence::failure)
+        .def_property_readonly("count", &Evidence::count)
+        .def_static("decode_trace", &imu_packet<Trace>)
+        .def_static("decode_status", &imu_packet<protocol::NativeImuStatus>)
+        .def_static("decode_v3", [](py::bytes data) {
+            const std::string s = data;
+            auto sample = IMU::decode_v3(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+            sample.host_time = {}; // Replay has no host arrival observation.
+            return sample;
+        });
+
+    py::class_<ImuCapabilities>(m, "ImuCapabilities")
+        .def_readonly("version", &ImuCapabilities::version)
+        .def_readonly("role", &ImuCapabilities::role)
+        .def_readonly("frame_bytes", &ImuCapabilities::frame_bytes)
+        .def_readonly("capture", &ImuCapabilities::capture)
+        .def_readonly("features", &ImuCapabilities::features)
+        .def_readonly("accel_mask", &ImuCapabilities::accel_mask)
+        .def_readonly("gyro_mask", &ImuCapabilities::gyro_mask)
+        .def_readonly("divisors", &ImuCapabilities::divisors)
+        .def_readonly("max_batch", &ImuCapabilities::max_batch)
+        .def_readonly("base_hz", &ImuCapabilities::base_hz)
+        .def_readonly("mag_hz", &ImuCapabilities::mag_hz)
+        .def_property_readonly("accel_dlpf", [](const ImuCapabilities& c) {
+            return std::vector<uint8_t>(c.accel_dlpf, c.accel_dlpf + 11);
+        })
+        .def_property_readonly("gyro_dlpf", [](const ImuCapabilities& c) {
+            return std::vector<uint8_t>(c.gyro_dlpf, c.gyro_dlpf + 11);
+        });
+    py::class_<ImuPaired>(m, "ImuPaired")
+        .def_readonly("version", &ImuPaired::version)
+        .def_readonly("revision", &ImuPaired::revision)
+        .def_readonly("accel_fs", &ImuPaired::accel_fs)
+        .def_readonly("gyro_fs", &ImuPaired::gyro_fs)
+        .def_readonly("divisor", &ImuPaired::divisor)
+        .def_property_readonly("reason", [](const ImuPaired& p) { return uint8_t(p.reason); })
+        .def_property_readonly("raw", [](const ImuPaired& p) {
+            return std::vector<int16_t>(p.raw, p.raw + 6);
+        })
+        .def_property_readonly("corrected_si", [](const ImuPaired& p) {
+            return std::vector<float>(p.value.si, p.value.si + 6);
+        })
+        .def_property_readonly("timestamp_us", [](const ImuPaired& p) { return p.value.timestamp; })
+        .def_property_readonly("session", [](const ImuPaired& p) { return p.value.session; })
+        .def_property_readonly("temperature_c", [](const ImuPaired& p) { return p.value.temperature; })
+        .def_property_readonly("seq", [](const ImuPaired& p) { return p.value.seq; })
+        .def_property_readonly("valid_flag", [](const ImuPaired& p) { return p.value.valid; })
+        .def_property_readonly("applied_mask", [](const ImuPaired& p) { return p.value.applied; })
+        .def_property_readonly("saturation_mask", [](const ImuPaired& p) { return p.value.saturation; });
     py::class_<IMU>(m, "IMU",
         "Inertial unit: accelerometer, gyroscope, magnetometer and temperature.\n\n"
         "read_once() polls a single sample over the command channel; on_data()\n"
         "subscribes to the stream that start_streaming() drives.")
         .def_static("_gyro_calibration_group", [](){ return kImuGyroOnly; })
+        .def("capabilities", [](IMU& self) {
+            py::gil_scoped_release release;
+            return self.capabilities();
+        })
+        .def("read_paired", [](IMU& self) {
+            py::gil_scoped_release release;
+            return self.read_paired();
+        })
+        .def_static("decode_paired", [](py::bytes raw) {
+            std::string s = raw;
+            return IMU::decode_paired({s.begin(), s.end()});
+        })
+        .def_static("decode_capabilities", [](py::bytes raw) {
+            std::string s = raw;
+            return IMU::decode_capabilities({s.begin(), s.end()});
+        })
         .def("read_corrected", [](IMU& self){
             ImuCorrected v{};
             { py::gil_scoped_release release; v=self.read_corrected(); }

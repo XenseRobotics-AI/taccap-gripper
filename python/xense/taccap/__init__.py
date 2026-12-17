@@ -81,6 +81,10 @@ TransportStats = _taccap_native.TransportStats
 # ---- Components (typed wrappers around Transport) ---------------------------
 ImuSample = _taccap_native.ImuSample
 ImuSampleV3 = _taccap_native.ImuSampleV3
+ImuCapabilities = _taccap_native.ImuCapabilities
+ImuPaired = _taccap_native.ImuPaired
+ImuEvidence = _taccap_native.ImuEvidence
+ImuEvidenceRow = _taccap_native.ImuEvidenceRow
 ImuProfile = _taccap_native.ImuProfile
 MagSample = _taccap_native.MagSample
 MagBatch = _taccap_native.MagBatch
@@ -297,6 +301,10 @@ __all__ = [
     "ImuSample",
     "ImuSampleV3",
     "NineAxisStream",
+    "ImuCapabilities",
+    "ImuPaired",
+    "ImuEvidence",
+    "ImuEvidenceRow",
     "ImuProfile",
     "MagSample",
     "MagBatch",
