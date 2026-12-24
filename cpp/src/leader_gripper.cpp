@@ -51,7 +51,7 @@ Camera::Config make_wrist_config(const LeaderGripper::Config& cfg) {
 // firmware's 100 Hz default. See stream_rate.hpp.
 protocol::StreamConfig leader_stream_config(const char* caller, IMU& imu, unsigned imu_hz,
                                             unsigned encoder_hz, protocol::StreamMode mode,
-                                            bool imu_v2_time = true) {
+                                            bool imu_v2_time = true, bool fifo = false) {
     const uint16_t mask = detail::stream_source_mask(imu_hz, encoder_hz, 0);
     if (mask == 0) {
         throw IoError(std::string("LeaderGripper::") + caller + ": both rates are 0, so "
@@ -62,7 +62,10 @@ protocol::StreamConfig leader_stream_config(const char* caller, IMU& imu, unsign
     if (imu_hz > detail::kImuMaxRateHz)
         throw IoError("Leader IMU rate must be 0..1125 Hz", EINVAL);
     if (imu_hz <= 100) detail::warn_if_rate_adjusted("LeaderGripper", "IMU", imu_hz, 0);
-    detail::warn_if_rate_adjusted("LeaderGripper", "encoder", encoder_hz, 0);
+    if (!fifo)
+        detail::warn_if_rate_adjusted("LeaderGripper", "encoder", encoder_hz, 0);
+    else if (encoder_hz > 100)
+        logger()->warn("LeaderGripper: encoder request {} Hz capped at 100 Hz by the sampling FIFO", encoder_hz);
 
     // Build StreamConfig (12 bytes — see protocol::StreamConfig).
     protocol::StreamConfig sc{};
@@ -215,7 +218,8 @@ void LeaderGripper::start_streaming(unsigned imu_hz, unsigned encoder_hz, bool i
 
     detail::warn_if_pushed_high_rate("LeaderGripper", imu_hz);
     const auto sc = leader_stream_config("start_streaming", imu_, imu_hz, encoder_hz,
-                                         protocol::StreamMode::Separate, imu_v2_time);
+                                         protocol::StreamMode::Separate, imu_v2_time,
+                                         fw_version_ && detail::feedback_fifo_candidate(*fw_version_));
     auto wire = protocol::encode(sc);
     auto ack = t_.send_cmd(protocol::Cmd::StartStream, wire);
     if (ack.is_nack) {
@@ -331,7 +335,8 @@ bool LeaderGripper::start_exchange_(unsigned imu_hz, unsigned encoder_hz, unsign
     }
 
     auto sc = leader_stream_config("start_exchange", imu_, imu_hz, encoder_hz,
-                                   protocol::StreamMode::Polled);
+                                   protocol::StreamMode::Polled, true,
+                                   fw_version_ && detail::feedback_fifo_candidate(*fw_version_));
     if (divisor) {
         if (!(sc.source_mask & protocol::StreamSrc::ImuV2))
             throw ProtocolError("Native IMU needs V2 timestamps");

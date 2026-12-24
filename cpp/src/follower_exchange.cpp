@@ -43,8 +43,9 @@ std::size_t imu_size(uint8_t cmd) {
 FollowerExchange::FollowerExchange(bus::Transport& transport,
                                    std::chrono::microseconds period,
                                    std::chrono::milliseconds timeout,
-                                   std::chrono::microseconds motor_period, uint8_t version)
-    : t_(transport), period_(period), timeout_(timeout), motor_period_(motor_period), version_(version) {
+                                   std::chrono::microseconds motor_period, uint8_t version, unsigned low_imu_hz)
+    : t_(transport), period_(period), timeout_(timeout), motor_period_(motor_period), version_(version),
+      low_imu_hz_(low_imu_hz) {
     timing_.data.protocol_version = version_;
     worker_ = std::thread([this] { run_(); });
 }
@@ -250,7 +251,21 @@ FollowerExchange::Reply FollowerExchange::handle_reply_(const bus::AckResponse& 
         };
         if (deliver_motor) frame(protocol::Cmd::GetMotorStatus, motor);
         else pos += motor;
-        for (unsigned i = 0; i < h.imu_count; ++i) frame(static_cast<protocol::Cmd>(h.imu_cmd), imu);
+        // The 1.3.4.5 follower's polled queue contains every 100 Hz
+        // legacy acquisition, even for slower subscriptions. Dispatch
+        // by sample phase, never by host arrival time. Preserve raw sequence,
+        // wire counters and all native samples.
+        for (unsigned i = 0; i < h.imu_count; ++i) {
+            if (low_imu_hz_) {
+                low_imu_phase_ += low_imu_hz_;
+                if (low_imu_phase_ < 100) {
+                    pos += imu;
+                    continue;
+                }
+                low_imu_phase_ -= 100;
+            }
+            frame(static_cast<protocol::Cmd>(h.imu_cmd), imu);
+        }
     }
     for (auto& f : frames) t_.inject_data(std::move(f));
 

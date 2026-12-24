@@ -52,8 +52,8 @@ public:
     FakeFollower(Pty& pty,
                  uint8_t major = FollowerGripper::kMinFirmwareMajor,
                  uint8_t minor = FollowerGripper::kMinFirmwareMinor,
-                 uint8_t patch = FollowerGripper::kMinFirmwarePatch)
-        : pty_(pty), fw_major_(major), fw_minor_(minor), fw_patch_(patch) {
+                 uint8_t patch = FollowerGripper::kMinFirmwarePatch, uint8_t build = 0)
+        : pty_(pty), fw_major_(major), fw_minor_(minor), fw_patch_(patch), fw_build_(build) {
         status_.actual_pos = 0.60f;
         status_.control_mode = 0;
         thread_ = std::thread([this] { run_(); });
@@ -317,7 +317,7 @@ private:
                 handle_fisheye_(f);
                 return;
             case tp::Cmd::GetVersion: {
-                const tp::FirmwareVersion v{fw_major_, fw_minor_, fw_patch_, 0};
+                const tp::FirmwareVersion v{fw_major_, fw_minor_, fw_patch_, fw_build_};
                 pty_.send_response(f.seq, f.cmd, pod_bytes(&v, sizeof(v)));
                 return;
             }
@@ -360,7 +360,7 @@ private:
                 std::vector<uint8_t> out(8, 0);
                 const uint32_t up = 123456u;
                 std::memcpy(out.data(), &up, 4);
-                out[4] = fw_major_; out[5] = fw_minor_; out[6] = fw_patch_; out[7] = 0;
+                out[4] = fw_major_; out[5] = fw_minor_; out[6] = fw_patch_; out[7] = fw_build_;
                 pty_.send_response(f.seq, f.cmd, out);
                 return;
             }
@@ -857,7 +857,7 @@ private:
     std::vector<xense::taccap::bus::Frame> deferred_;
 
     Pty& pty_;
-    uint8_t fw_major_, fw_minor_, fw_patch_;
+    uint8_t fw_major_, fw_minor_, fw_patch_, fw_build_;
     std::thread thread_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> streaming_{false};

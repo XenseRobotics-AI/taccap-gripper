@@ -470,7 +470,12 @@ void FollowerGripper::start_exchange_(unsigned motor_hz, unsigned imu_hz, unsign
     if (exchange_hz == 0) exchange_hz = detail::follower_default_exchange_hz(motor_hz, imu_hz);
     if (exchange_hz > 500) throw IoError("FollowerGripper::start_exchange: exchange_hz must be <= 500", EINVAL);
     if (streaming_) throw IoError("FollowerGripper: stop streaming before start_exchange", EBUSY);
-    auto version = imu_hz > 100 ? probe_exchange_version(t_) : protocol::EXCHANGE_VERSION;
+    // V1 transmits a snapshot at every poll. Host-side decimation can
+    // repeat a sample even if all replies arrived. Use the same negotiated
+    // protocol as native IMU for the FIFO-capable 100 Hz status stream.
+    const bool fifo = motor_hz == 100 && fw_version_ &&
+                      detail::feedback_fifo_candidate(*fw_version_);
+    auto version = (imu_hz > 100 || fifo) ? probe_exchange_version(t_) : protocol::EXCHANGE_VERSION;
     const auto capacity = version == protocol::EXCHANGE_VERSION_V2
                         ? protocol::EXCHANGE_IMU_MAX_V2 : protocol::EXCHANGE_IMU_MAX;
     if (imu_hz > 100 && capacity * exchange_hz < imu_hz)
@@ -518,7 +523,8 @@ void FollowerGripper::start_exchange_(unsigned motor_hz, unsigned imu_hz, unsign
         15, std::chrono::duration_cast<std::chrono::milliseconds>(4 * period).count()));
     const auto motor_period = motor_hz ? std::chrono::microseconds(1'000'000 / motor_hz)
                                        : std::chrono::microseconds{0};
-    exchange_ = std::make_shared<detail::FollowerExchange>(t_, period, timeout, motor_period, version);
+    exchange_ = std::make_shared<detail::FollowerExchange>(t_, period, timeout, motor_period, version,
+        fifo && version == protocol::EXCHANGE_VERSION_V2 && !divisor && imu_hz < 100 ? imu_hz : 0);
     std::weak_ptr<detail::FollowerExchange> weak = exchange_;
     motor_.set_target_router_([weak](protocol::Cmd cmd, std::vector<uint8_t> payload) {
         if (auto ex = weak.lock()) ex->submit(cmd, std::move(payload));

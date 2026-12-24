@@ -54,7 +54,7 @@ public:
     FollowerExchange(bus::Transport& transport, std::chrono::microseconds period,
                      std::chrono::milliseconds timeout,
                      std::chrono::microseconds motor_period = std::chrono::microseconds{0},
-                     uint8_t version = protocol::EXCHANGE_VERSION);
+                     uint8_t version = protocol::EXCHANGE_VERSION, unsigned low_imu_hz = 0);
     ~FollowerExchange();
 
     FollowerExchange(const FollowerExchange&)            = delete;
@@ -90,6 +90,8 @@ private:
     const std::chrono::milliseconds timeout_;
     const std::chrono::microseconds motor_period_;
     const uint8_t version_;
+    const unsigned low_imu_hz_;
+    unsigned low_imu_phase_ = 0;
     uint8_t alert_token_ = 0;  // echo only after validating the entire response
 
     ExchangeTiming timing_;

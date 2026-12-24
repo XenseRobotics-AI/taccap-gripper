@@ -369,3 +369,45 @@ TEST(FollowerExchangePty, TargetsRideOnTheNextTelemetryExchangeAtHighRate) {
     EXPECT_GE(with_target, delivered * 8 / 10) << "targets were not carried on telemetry exchanges";
     EXPECT_EQ(s1.targets_rejected, 0u);
 }
+
+TEST(FollowerExchangePty, FifoCandidateNegotiatesLowRateOnlyOnMatchingBuild) {
+    for (int build : {4, 5}) {
+        for (unsigned imu : {0u, 10u, 50u, 100u}) {
+            Pty pty;
+            ASSERT_GE(pty.master(), 0);
+            FakeFollower fw(pty, 1, 3, 4, build);
+            fw.exchange_v2 = true;
+            fw.set_imu_v2_supported(true);
+            auto g = open_follower(pty);
+            g->start_exchange(100, imu, 500);
+            ASSERT_TRUE(wait_for([&] { return g->exchange_stats().motor_samples >= 3; }, kSecond));
+            EXPECT_EQ(g->exchange_diagnostics().protocol_version, build == 5 ? 2 : 1);
+            EXPECT_EQ(g->exchange_stats().targets_submitted, 0u);
+            g->stop_streaming();
+        }
+    }
+}
+
+TEST(FollowerExchangePty, DecimatesOnlyTheRequestedLegacyImuOnFifoCandidate) {
+    for (unsigned rate : {10u, 50u, 60u, 100u}) {
+        Pty pty;
+        ASSERT_GE(pty.master(), 0);
+        FakeFollower fw(pty, 1, 3, 4, 5);
+        fw.exchange_v2 = true;
+        fw.set_imu_v2_supported(true);
+        fw.set_exchange_imu_count(3);
+        std::atomic<unsigned> n{0}, mismatches{0}, prev{0};
+        auto g = open_follower(pty);
+        // Check across batch boundaries, using the sample seq returned by the MCU.
+        g->imu().on_data([&](const tx::ImuSample& sample) {
+            const unsigned k = ++n;
+            const unsigned step = (k*100+rate-1)/rate - ((k-1)*100+rate-1)/rate;
+            const auto last = prev.exchange(sample.seq);
+            if (k > 1 && static_cast<uint16_t>(sample.seq - last) != step) ++mismatches;
+        });
+        g->start_exchange(100, rate, 500);
+        ASSERT_TRUE(wait_for([&] { return n.load() >= 12; }, kSecond));
+        g->stop_streaming();
+        EXPECT_EQ(mismatches.load(), 0u);
+    }
+}
