@@ -140,13 +140,17 @@ jobs:
           echo "available=true" >> "$GITHUB_OUTPUT"
 
       # #29 introduces the wire protocol together with firmware PR #23.
-      # All other runs, including pushes after merge, track the firmware base.
+      # #56 validates the paired V3 definitions against the paired firmware
+      # revision. Other PRs and pushes after merge track the firmware base.
       - name: Fetch firmware reference headers
         if: steps.firmware.outputs.available == 'true'
         uses: actions/checkout@v5
         with:
           repository: XenseRobotics-AI/tc-gu-01
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 29 && 'refs/pull/23/head' || 'hw_v1.1.0' }}
+          ref: >-
+            ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 56 && '58953f8469663a9ae28e0b7e974b531a795b39ca' ||
+                github.event_name == 'pull_request' && github.event.pull_request.number == 29 && 'refs/pull/23/head' ||
+                'hw_v1.1.0' }}
           path: third_party/firmware/tc-gu-01
           token: ${{ secrets.FIRMWARE_REPO_TOKEN }}
           persist-credentials: false
@@ -157,6 +161,24 @@ jobs:
       - name: Check protocol mirror
         if: steps.firmware.outputs.available == 'true'
         run: python3 scripts/check_protocol_drift.py --require
+
+      # Keep the original 0x6B/0x6C mirror as a separate compatibility gate.
+      - name: Fetch current native IMU headers
+        if: steps.firmware.outputs.available == 'true' && github.event_name == 'pull_request' && github.event.pull_request.number == 56
+        uses: actions/checkout@v5
+        with:
+          repository: XenseRobotics-AI/tc-gu-01
+          ref: 45530f54a788e6e0756b741336e2fa8dd932c108
+          path: third_party/firmware/native-imu
+          token: ${{ secrets.FIRMWARE_REPO_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: |
+            App/protocol
+            App/drivers
+
+      - name: Check current native IMU mirror
+        if: steps.firmware.outputs.available == 'true' && github.event_name == 'pull_request' && github.event.pull_request.number == 56
+        run: python3 scripts/check_protocol_drift.py --firmware third_party/firmware/native-imu --require
 
       # Leaves nothing on disk that a later step could publish; the clone lives
       # in a gitignored path, but be explicit rather than rely on that.

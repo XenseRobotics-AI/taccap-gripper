@@ -4,8 +4,8 @@ Imported via ``import xense.taccap``. ``xense`` is a PEP 420 namespace
 package (no ``__init__.py``), so this subpackage can coexist with any other
 ``xense.*`` packages installed alongside it.
 
-Everything is re-exported from the compiled extension; this module adds no
-behaviour of its own. ``__all__`` at the bottom is the authoritative list.
+The compiled extension provides device access. NineAxisStream coordinates
+independent callbacks in Python. ``__all__`` at the bottom is the authoritative list.
 
 The surface, roughly bottom-up:
 
@@ -31,6 +31,7 @@ primitives at once: they write to the same bus and the last frame wins.
 """
 
 from . import _taccap_native
+from .nine_axis import NineAxisStream
 
 # ---- Versioning -------------------------------------------------------------
 # Derived, never written here. The one hand-written copy is [project].version in
@@ -79,6 +80,15 @@ TransportStats = _taccap_native.TransportStats
 
 # ---- Components (typed wrappers around Transport) ---------------------------
 ImuSample = _taccap_native.ImuSample
+ImuSampleV3 = _taccap_native.ImuSampleV3
+ImuCapabilities = _taccap_native.ImuCapabilities
+ImuPaired = _taccap_native.ImuPaired
+ImuEvidence = _taccap_native.ImuEvidence
+ImuEvidenceRow = _taccap_native.ImuEvidenceRow
+ImuProfile = _taccap_native.ImuProfile
+MagSample = _taccap_native.MagSample
+MagBatch = _taccap_native.MagBatch
+ImuReadback = _taccap_native.ImuReadback
 EncoderSample = _taccap_native.EncoderSample
 MotorStatusSample = _taccap_native.MotorStatusSample
 MotorProtocol = _taccap_native.MotorProtocol  # V1.7
@@ -210,6 +220,19 @@ KeySample = _taccap_native.KeySample
 SensorErrorSample = _taccap_native.SensorErrorSample
 CameraFrame = _taccap_native.CameraFrame
 IMU = _taccap_native.IMU
+NativeImuStatus = _taccap_native.NativeImuStatus
+ImuAgStartup = _taccap_native.ImuAgStartup
+ImuRatePlan = _taccap_native.ImuRatePlan
+ImuRepeatTrace = _taccap_native.ImuRepeatTrace
+resolve_imu_rate = _taccap_native.resolve_imu_rate
+ImuMagIo = _taccap_native.ImuMagIo
+ImuMagStartup = _taccap_native.ImuMagStartup
+ImuMagTrace = _taccap_native.ImuMagTrace
+ImuGuardTrace = _taccap_native.ImuGuardTrace
+ImuPairTrace = _taccap_native.ImuPairTrace
+ImuCaptureTrace = _taccap_native.ImuCaptureTrace
+NativeImuTrace = _taccap_native.NativeImuTrace
+ExchangeDiagnostics = _taccap_native.ExchangeDiagnostics
 Encoder = _taccap_native.Encoder
 Motor = _taccap_native.Motor
 Key = _taccap_native.Key
@@ -247,6 +270,31 @@ CrcError = _taccap_native.CrcError
 IoError = _taccap_native.IoError
 TimeoutError = _taccap_native.TimeoutError
 
+
+def start_imu_rate(gripper, hz, mode="native", *, profile=None, companion_hz=100):
+    """Return (plan, native status or None). Fixed mode uses stop_streaming()."""
+    plan = resolve_imu_rate(hz, mode)
+    if plan.native:
+        if profile is None:
+            status = gripper.start_native_imu_v3(plan.divisor, companion_hz)
+        else:
+            status = gripper.start_configured_imu_v3(
+                profile, plan.divisor, companion_hz
+            )
+        return plan, status
+    if profile is not None:
+        raise ValueError("A hardware profile requires native V3")
+    if isinstance(gripper, LeaderGripper):
+        gripper.start_exchange(
+            imu_hz=int(hz), encoder_hz=companion_hz, fallback_to_streaming=False
+        )
+    elif isinstance(gripper, FollowerGripper):
+        gripper.start_exchange(imu_hz=int(hz), motor_hz=companion_hz)
+    else:
+        raise TypeError("Expected a leader or follower gripper")
+    return plan, None
+
+
 __all__ = [
     "__version__",
     "hello",
@@ -279,6 +327,16 @@ __all__ = [
     "TransportStats",
     # Components
     "ImuSample",
+    "ImuSampleV3",
+    "NineAxisStream",
+    "ImuCapabilities",
+    "ImuPaired",
+    "ImuEvidence",
+    "ImuEvidenceRow",
+    "ImuProfile",
+    "MagSample",
+    "MagBatch",
+    "ImuReadback",
     "EncoderSample",
     "MotorStatusSample",
     "MotorProtocol",
@@ -366,6 +424,20 @@ __all__ = [
     "KeyState",
     "CameraFrame",
     "IMU",
+    "NativeImuStatus",
+    "ImuAgStartup",
+    "ImuRatePlan",
+    "ImuRepeatTrace",
+    "resolve_imu_rate",
+    "start_imu_rate",
+    "ImuMagIo",
+    "ImuMagStartup",
+    "ImuMagTrace",
+    "ImuGuardTrace",
+    "ImuPairTrace",
+    "ImuCaptureTrace",
+    "NativeImuTrace",
+    "ExchangeDiagnostics",
     "Encoder",
     "Motor",
     "Led",

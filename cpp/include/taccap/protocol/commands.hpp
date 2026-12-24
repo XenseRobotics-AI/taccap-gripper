@@ -78,7 +78,8 @@ enum class Cmd : uint8_t {
     KeyStatus       = 0x15,    // V1.4 — device-side button, payload=key_status_payload_t
     TimeSession     = 0x16,    // request nonce:u64; response time_us:u64, session:u64
     GetImuV2        = 0x17,    // legacy 28B + capture_us:u64 + session:u64
-    GetImuV3        = 0x19,    // leader 1.3.2+: V2 44B + raw accel/gyro counts + full-scale codes (58B); not yet decoded by the SDK
+    NativeImuStatus = 0x1A,    // query or seal a native FIFO interval
+    GetImuV3        = 0x19,    // V2 44B + raw accel/gyro counts and full-scale codes (58B)
     TxTrace         = 0x18,    // RAM transmit trace; diagnostic firmware builds only
 
     // Stream control + calibration (0x20–0x2F)
@@ -156,6 +157,9 @@ enum class Cmd : uint8_t {
     // Config (0x60–0x6F)
     SetImuConfig        = 0x60,
     GetImuConfig        = 0x61,
+    ImuCorrected         = 0x6C,
+    ImuCalibration       = 0x6B,    // v1, typed IMU transactions
+    GetImuMagBatch      = 0x6A,    // optional native magnetic history
     SetEncoderConfig    = 0x62,
     GetEncoderConfig    = 0x63,
     SetEskinConfig      = 0x64,

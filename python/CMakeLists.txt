@@ -83,6 +83,14 @@ if(NOT SKBUILD)
         VERBATIM)
 endif()
 
+# A conda wheel loads OpenCV and fmt from the same environment's lib/.
+# Both ELF objects need their own RUNPATH. Never embed the build machine path.
+option(TACCAP_WHEEL_ENV_LIB "Resolve native libraries in the installing conda prefix" OFF)
+if(SKBUILD AND TACCAP_WHEEL_ENV_LIB AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set_target_properties(_taccap_native taccap_core PROPERTIES
+        INSTALL_RPATH "$ORIGIN;$ORIGIN/../../../..")
+endif()
+
 # Wheel: ship _taccap_native + libtaccap_core.so together.
 install(TARGETS _taccap_native taccap_core
     LIBRARY DESTINATION xense/taccap)

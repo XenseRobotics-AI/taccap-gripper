@@ -39,6 +39,12 @@
 
 namespace xense::taccap::detail {
 
+// Only this candidate has been checked on the bench. Do not extrapolate
+// the two FIFO changes to other builds without capability negotiation.
+inline bool feedback_fifo_candidate(const protocol::FirmwareVersion& v) noexcept {
+    return v.major == 1 && v.minor == 3 && v.patch == 4 && v.build == 5;
+}
+
 // STREAM_CYCLE_MS = 1 → a 1 kHz base tick.
 constexpr unsigned kStreamTickHz   = 1000;
 // STREAM_MOTOR_MAX_RATE_HZ.
@@ -116,7 +122,7 @@ inline unsigned leader_default_exchange_hz(unsigned imu_hz, unsigned encoder_hz)
     return hz < 1 ? 1 : (hz > 200 ? 200 : hz);
 }
 
-// 0x5D carries at most three IMUs. High rates reserve 25% of that capacity
+// Budget for 0x5D V1 (three IMUs per reply) even on V2. Reserve 25%
 // for jitter/backlog; preserve the old default at <=100 Hz.
 inline unsigned follower_default_exchange_hz(unsigned motor_hz, unsigned imu_hz) {
     if (imu_hz <= 100) return std::max({motor_hz, imu_hz, 1u});

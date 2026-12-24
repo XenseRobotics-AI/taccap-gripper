@@ -235,6 +235,32 @@ TEST(LeaderExchangePty, LostReplyIsReplayedBySameSeqRetryNotLost) {
     g->stop_streaming();
 }
 
+TEST(LeaderExchangePty, ReadOnlyRetryWorksWithCommandRetriesDisabled) {
+    Pty pty;
+    ASSERT_GE(pty.master(), 0);
+    FakeLeader fw(pty);
+    SeqLog imu;
+    tx::LeaderGripper::Config cfg;
+    cfg.mcu_device = pty.slave_path();
+    cfg.max_retries = 0;
+    cfg.retry_leader_exchange = true;
+    auto g = std::make_unique<tx::LeaderGripper>(cfg);
+    EXPECT_EQ(g->transport().config().max_retries, 0u);
+    g->imu().on_data([&](const tx::ImuSample& s) { imu.add(s.seq); });
+    ASSERT_TRUE(g->start_exchange(100, 100, 50));
+    ASSERT_TRUE(wait_for([&] { return imu.size() >= 10; }, kSecond));
+
+    const auto timeouts_before = g->transport().stats().ack_timeouts;
+    fw.drop_exchange_replies(1);
+    ASSERT_TRUE(wait_for([&] { return fw.replays() >= 1; }, kSecond));
+    const std::size_t at_replay = imu.size();
+    ASSERT_TRUE(wait_for([&] { return imu.size() >= at_replay + 20; }, kSecond));
+    EXPECT_GT(g->transport().stats().ack_timeouts, timeouts_before);
+    EXPECT_EQ(g->exchange_stats().timeouts, 0u) << "the retry recovered the reply";
+    EXPECT_EQ(imu.gaps(), 0u) << "records from the lost reply were lost";
+    g->stop_streaming();
+}
+
 TEST(LeaderExchangePty, NeverWritesWhileAReplyIsPendingEvenWithConcurrentQueries) {
     Pty pty;
     ASSERT_GE(pty.master(), 0);

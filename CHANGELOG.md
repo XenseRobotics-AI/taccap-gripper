@@ -7,6 +7,129 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Measure overlapping Allan variance per SI axis in Python. Reject white
+  noise and bias random walk fits that lack support in the measured band.
+- Track gyro bias per session with `DynamicGyroBias`. External rest
+  confirmation is the default. Opt into `auto_rest=True` for motion checks,
+  provisional and confirmed estimates, and per-frame quality diagnostics.
+  Apply temperature compensation once before estimating residual bias. Set `stable_only=True` with automatic detection to keep
+  provisional corrections out of the output. Explicit motion always vetoes
+  learning. Raw V3 samples and callbacks remain independent of fusion.
+- Inspect recovery with `assess_recovery`. It reports elapsed time from
+  release, time since the last rejection and whether the deadline expired.
+- Add an experimental per-device gyro forecast with three-axis uncertainty
+  and a separate time-aligned heading aid. Forecasts stay off by default
+  and cannot drive magnetic fusion.
+- Verify independent field magnitude and direction in standalone, assembled
+  and powered sweeps. Python attitude and live monitoring accept qualified
+  surveys without writing device settings. Python and C++ check slow field
+  rotation and reject faulty cached observations. Magnetic heading requires
+  validation evidence for fitted corrections and session biases.
+- Provide explicit six-axis diagnostics for V3 devices without calibration
+  management. See the [fusion and validation guide](docs/IMU_FUSION.md).
+
+- Check calibration candidates and read back saved and active records with
+  `Calibration.commit_verified`. Reconcile lost responses and check persistence
+  across restarts with the read-only `verify_persistence` method.
+- Gate a session bias on a separate 30-second drift check with `qualify`.
+  Check strict thermal models against all indexed faces and bind a magnetic
+  fit to its device and acquisition before preparing a saved record.
+- Python and C++ compare magnetic changes across a 100 ms window and require
+  stable observations before the first heading lock.
+
+- Estimate a fixed, session-bound gyro bias and check a separate stationary
+  interval with `SessionGyroBias`. Python attitude output now includes a
+  quaternion, Euler angles and gravity-removed acceleration. Raw V3 is unchanged.
+- Fit device-frame magnetic calibration from two independent sweeps and
+  a measured reference field with `MagneticCalibration`. Calibration and
+  [attitude replay](docs/IMU_FUSION.md) perform no automatic device writes.
+- Python and C++ reject abrupt changes of magnetic direction and strength
+  until the original field requalifies. Calibration observations screen
+  isolated shocks and timing gaps. Use `fit_precision(strict_holdout=True)`
+  to reject duplicate training rows in validation.
+- The wrist recorder probes clocks more frequently and retries high-latency
+  probe groups at staggered offsets without loosening the 1 ms clock audit.
+
+- Use Python `NineAxisStream` or C++ `NineAxisReader` on either gripper
+  for independent V3 and magnetic events. The reader checks device epochs,
+  continuity, stale pages and the sealed tail. Existing V3 APIs and packet
+  sizes are unchanged. Independent events require magnetic history (0x6A).
+- Opt in to `--export-mag` or `export_mag=True` for separate UTC magnetic
+  CSVs in µT, using the same per-wrist clock mapping as the original
+  seven-column IMU files. [Usage and limitations](docs/NATIVE_IMU.md).
+
+- Wrist exports accept either the original `world_anchor_mono_ns` or an
+  explicit `world_anchor_utc_ns` on the recording's UTC timeline. Replay
+  supports `--bindings` with one anchor option. Metadata records the input
+  domain, original timestamp, clock coverage and per-wrist file associations.
+- The dual-wrist recorder samples host MONOTONIC_RAW where available.
+  Per-device MCU clocks map through that reference to the shared monotonic
+  video timeline and UTC. Clock audit files retain the original predictions
+  and the independent 1 ms checks in the interpolation domain.
+- Explicit `--replay --verify-shared-rate` diagnoses a common rate change
+  in pre-RAW recordings. Its output is bench-only. Normal replay still
+  rejects the affected 12,307,060-row capture.
+
+- Both grippers expose per-interval ranges and digital low-pass filters via
+  `start_configured_imu_v3`. Use `imu.supports_profile()` and
+  `imu.read_config(generation)` for capability discovery, verified settings
+  and a full-range magnetic snapshot. The original V3 frame stays at 58 bytes.
+- Both grippers support opt-in native IMU acquisition. Use
+  `start_native_imu_v3(divisor=1)` with `imu.on_data_v3` for the nominal
+  1125 Hz profile. V3 carries six raw counts and the sensor ranges. The SDK
+  converts them to m/s² and rad/s and reports clipping at the raw endpoints.
+- `finish_native_imu` seals the current generation and drains accepted
+  records. Per-device diagnostics distinguish FIFO faults, exchange backlog,
+  sequence discontinuities and optional leader capture and pairing faults.
+- The Python wrist recorder exports seven-column UTC CSVs, frame timestamps,
+  clock diagnostics and checksums. `reexport_wrist` and the bench
+  `--replay` command can recheck sealed recordings in a new directory.
+
+### Changed
+
+- Restore Python 3.10 compatibility for IMU precision calculations and
+  check the SDK protocol mirror against the paired calibration firmware.
+- Reject ambiguous or out-of-window world anchors and incomplete UTC
+  coverage before publishing wrist files. Bound exports check calibration
+  identities, archived input hashes when available, and retained JPEGs.
+  The V3 wire format and seven-column IMU CSV remain unchanged.
+
+- Follower exchange V2 can return up to six IMU samples per reply and report
+  backlog. The SDK bounds catch-up reads and avoids an extra wait after a
+  successful late exchange. Leader exchange stays at V1.
+- The development recorder now maps device time between adjacent low-RTT
+  probes using integer nanoseconds. Independent prediction and clock-step
+  checks retain the 1 ms screening limit. A 90-minute stationary recording
+  that failed the previous global fit passed offline replay with all
+  12,312,635 valid samples verified.
+
+### Fixed
+
+- On excessive uncertainty, retain a valid stable bias and pause magnetic
+  fusion. Reacquire after qualified rest instead of permanently losing the
+  estimate. `strict=True` retains fail-fast behavior. Discontinuities and
+  incompatible calibration still invalidate the tracker.
+- Pause briefly on isolated noisy blocks without crediting them as rest.
+  In the first short recording, follower recovery fell from 5.849 s to
+  4.437 s on replay. A rejection no longer moves the deadline. Both
+  disturbed recoveries in the second recording still exceeded 5 s.
+- Recheck each candidate's observation time and gravity-axis residual
+  against adjacent windows before committing a bias update. This prevents
+  recent quiet data from validating older motion after a stop. Stable
+  updates from motion fell from 2/32 to 0/32 on the same injected cases.
+  Fast provisional corrections can still affect integrated angles. See
+  the [replay results and limitations](docs/RELEASE_NOTES.md).
+
+### Compatibility
+
+- Existing fixed-rate interfaces keep their sampling behavior. Strict V3
+  requires compatible firmware on each device. The firmware bundled with
+  0.5.2 lacks the native extension. Rebuild C++ clients and Python bindings.
+  See the [release notes](docs/RELEASE_NOTES.md) for the measured profiles,
+  replay instructions and remaining hardware checks.
+
 ## [0.5.2] - 2026-12-04
 
 **Bundled firmware: leader / follower 1.3.3** (was 1.3.1; protocol V2.12, unchanged

@@ -26,6 +26,7 @@
 #pragma once
 
 #include <taccap/bus/transport.hpp>
+#include <taccap/exchange_diagnostics.hpp>
 #include <taccap/components/calibration.hpp>
 #include <taccap/components/diagnostics.hpp>
 #include <taccap/components/device.hpp>
@@ -134,6 +135,9 @@ public:
         // firmware. 0 (default) = read from firmware. Useful on pre-V2.1
         // firmware, or to normalize against a span the host already knows.
         float       encoder_max_rad     = 0.0f;
+        // Allow one same-sequence replay of the read-only 0x5E exchange
+        // even when writes and all other commands have max_retries=0.
+        bool        retry_leader_exchange = false;
     };
 
     // Construct from explicit config (for tests, custom topologies).
@@ -283,8 +287,22 @@ public:
     // the exchange is running.
     bool start_exchange(unsigned imu_hz = 100, unsigned encoder_hz = 100,
                         unsigned exchange_hz = 0, bool fallback_to_streaming = true);
+    // Native V2 FIFO, hardware divisor 1..11. Register callbacks first.
+    // No fallback. finish seals the last batch, drains and verifies it,
+    // then stops. stop_streaming() alone aborts without validating.
+    // Prefer V3 counts on capable firmware. The strict variant refuses legacy data.
+    protocol::NativeImuStatus start_native_imu(unsigned divisor = 1, unsigned encoder_hz = 100);
+    protocol::NativeImuStatus start_native_imu_v3(unsigned divisor = 1, unsigned encoder_hz = 100);
+    protocol::NativeImuStatus start_configured_imu_v3(const ImuProfile& profile,
+        unsigned divisor = 1, unsigned encoder_hz = 100);
+    // Diagnostic IMU-only capture. Full rate V3, no encoder, 500 Hz polling.
+    // Keep normal exchange defaults and all finish_native_imu checks intact.
+    protocol::NativeImuStatus start_fast_poll_imu_v3(const ImuProfile& profile);
+    protocol::NativeImuStatus native_imu_status();
+    protocol::NativeImuStatus finish_native_imu(unsigned timeout_ms = 2000);
     bool is_exchanging() const noexcept { return exchange_ != nullptr; }
     LeaderExchangeStats exchange_stats() const;
+    ExchangeDiagnostics exchange_diagnostics() const;
 
     const Config& config() const noexcept { return cfg_; }
 
@@ -323,6 +341,8 @@ private:
     std::unique_ptr<Camera>         wrist_;
     bool                            streaming_ = false;
     std::shared_ptr<detail::LeaderExchange> exchange_;
+    protocol::NativeImuStatus start_native_imu_(unsigned divisor, unsigned encoder_hz, bool require_v3, const ImuProfile* profile = nullptr, unsigned poll_hz = 200);
+    bool start_exchange_(unsigned imu_hz, unsigned encoder_hz, unsigned exchange_hz, bool fallback_to_streaming, unsigned divisor);
     void stop_exchange_() noexcept;
     GripperPosition                 pos_map_;             // raw<->position, cached
     bool                            pos_map_loaded_ = false;

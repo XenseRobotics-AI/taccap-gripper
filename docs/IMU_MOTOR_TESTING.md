@@ -1,5 +1,7 @@
 # 从爪 IMU 与电机控制完整性、稳定性测试
 
+主爪和从爪的原生 FIFO 采集另见[原生模式接入与验证](NATIVE_IMU.md)。旧接口的频率参数保持原语义。
+
 本文是可重复执行的测试方案，不是通过报告。软件测试、当前机器上的 SDK 加载状态、设备上实际运行的固件，以及机械运动验收必须分别记录结果。未执行的项目标为 `NOT RUN`，设备或条件不具备时标为 `BLOCKED`。
 
 方案针对支持 `FollowerGripper.start_streaming(motor_hz=100, imu_hz=...)` 的 SDK，以及配套固件的从爪 IMU 功能。编写时核对的基线为 SDK `c06bc342ba0c534f0e830e5ef8574e4fc0ba5d1f`、固件仓库 `XenseRobotics-AI/tc-gu-01` 的 `codex/gripper-imu-support@1d43fcaa423aca515ca4ef666e6e605fc5d4a5`；执行时记录实际 SHA 和未提交修改，不把这两个历史核对值当作“最新”。

@@ -23,6 +23,8 @@
 #include <time.h>
 
 #include <chrono>
+#include <list>
+#include <memory>
 #include <mutex>
 
 namespace xense::taccap::detail {
@@ -75,25 +77,45 @@ private:
 // A lock that can be waited for with a monotonic timeout (replacement for
 // std::timed_mutex, whose try_lock_for has the same wall-clock fallback).
 class MonotonicTimedLock {
+    // FIFO admission keeps a continuous exchange loop from re-taking a turn
+    // ahead of a waiting command. Same-seq retries still own ONE turn. Keep
+    // the uncontended path allocation-free and the queue out of Transport's
+    // public object layout. A list iterator survives other waiters timing out.
+    struct State {
+        bool held = false;
+        std::list<unsigned char> waiters;
+    };
 public:
     bool try_lock_for(std::chrono::steady_clock::duration wait) {
+        const auto deadline = std::chrono::steady_clock::now() + wait;
         std::unique_lock<std::mutex> lk(mu_);
-        if (!cv_.wait_for(lk, wait, [this] { return !held_; })) return false;
-        held_ = true;
+        auto& q = *state_;
+        if (q.held || !q.waiters.empty()) {
+            if (wait <= std::chrono::steady_clock::duration::zero()) return false;
+            const auto mine = q.waiters.insert(q.waiters.end(), 0);
+            const bool ready = cv_.wait_until(lk, deadline, [&] {
+                return !q.held && q.waiters.begin() == mine;
+            });
+            q.waiters.erase(mine);
+            if (!ready || std::chrono::steady_clock::now() >= deadline) {
+                if (!q.held && !q.waiters.empty()) cv_.notify_all();
+                return false;
+            }
+        }
+        q.held = true;
         return true;
     }
     void unlock() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            held_ = false;
-        }
-        cv_.notify_one();
+        std::lock_guard<std::mutex> lk(mu_);
+        state_->held = false;
+        // notify_one can select someone other than the front waiter.
+        if (!state_->waiters.empty()) cv_.notify_all();
     }
 
 private:
     std::mutex         mu_;
     MonotonicCondition cv_;
-    bool               held_ = false;
+    std::unique_ptr<State> state_ = std::make_unique<State>();
 };
 
 }  // namespace xense::taccap::detail

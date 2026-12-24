@@ -6,11 +6,35 @@
 // bindings_common.hpp for why the call order in bind_components() matters.
 
 #include "bindings_common.hpp"
+#include <taccap/components/nine_axis.hpp>
+#include <type_traits>
 
 namespace xense::taccap::python {
 
 void bind_gripper(py::module_& m) {
     using namespace xense::taccap;
+
+    using Native = protocol::NativeImuStatus;
+    py::class_<Native>(m, "NativeImuStatus", "Native IMU FIFO interval and counters.")
+        .def_readonly("version", &Native::version)
+        .def_readonly("divisor", &Native::divisor)
+        .def_readonly("flags", &Native::flags)
+        .def_readonly("generation", &Native::generation)
+        .def_readonly("valid_records", &Native::valid_records)
+        .def_readonly("published", &Native::published)
+        .def_readonly("warmup", &Native::warmup)
+        .def_readonly("read_errors", &Native::read_errors)
+        .def_readonly("fifo_overflows", &Native::fifo_overflows)
+        .def_readonly("queue_drops", &Native::queue_drops)
+        .def_readonly("first_seq", &Native::first_seq)
+        .def_readonly("last_seq", &Native::last_seq)
+        .def_readonly("first_us", &Native::first_us)
+        .def_readonly("last_us", &Native::last_us)
+        .def_readonly("session", &Native::session)
+        .def_property_readonly("measured_hz", &Native::measured_hz)
+        .def_property_readonly("ready", [](const Native& s) { return bool(s.flags & protocol::NativeImuFlag::Ready); })
+        .def_property_readonly("sealed", [](const Native& s) { return bool(s.flags & protocol::NativeImuFlag::Sealed); })
+        .def_property_readonly("fault", [](const Native& s) { return bool(s.flags & protocol::NativeImuFlag::Fault); });
     // ---- discovery ------------------------------------------------------
     py::enum_<discovery::Side>(m, "Side",
         "Which end of the robot a gripper sits on.\n\n"
@@ -177,6 +201,26 @@ void bind_gripper(py::module_& m) {
           "Unknown and never matches.");
 
     // ---- LeaderGripper --------------------------------------------------
+    py::class_<ExchangeDiagnostics>(m, "ExchangeDiagnostics")
+        .def_readonly("protocol_version", &ExchangeDiagnostics::protocol_version)
+        .def_readonly("completed", &ExchangeDiagnostics::completed)
+        .def_readonly("continuation_exchanges", &ExchangeDiagnostics::continuation_exchanges)
+        .def_readonly("overruns", &ExchangeDiagnostics::overruns)
+        .def_readonly("max_start_late_us", &ExchangeDiagnostics::max_start_late_us)
+        .def_readonly("max_interval_us", &ExchangeDiagnostics::max_interval_us)
+        .def_readonly("telemetry_hz", &ExchangeDiagnostics::telemetry_hz)
+        .def_readonly("rtt_p50_us", &ExchangeDiagnostics::rtt_p50_us)
+        .def_readonly("rtt_p95_us", &ExchangeDiagnostics::rtt_p95_us)
+        .def_readonly("rtt_p99_us", &ExchangeDiagnostics::rtt_p99_us)
+        .def_readonly("max_rtt_us", &ExchangeDiagnostics::max_rtt_us)
+        .def_readonly("imu_per_reply", &ExchangeDiagnostics::imu_per_reply)
+        .def_readonly("pending", &ExchangeDiagnostics::pending)
+        .def_readonly("max_pending", &ExchangeDiagnostics::max_pending)
+        .def_readonly("queue_high_water", &ExchangeDiagnostics::queue_high_water)
+        .def_readonly("max_prepare_us", &ExchangeDiagnostics::max_prepare_us)
+        .def_readonly("motor_omitted", &ExchangeDiagnostics::motor_omitted)
+        .def_readonly("motor_alerts", &ExchangeDiagnostics::motor_alerts);
+
     py::class_<LeaderExchangeStats>(m, "LeaderExchangeStats",
         "Counters of LeaderGripper's half-duplex exchange since start_exchange().")
         .def_readonly("exchanges",              &LeaderExchangeStats::exchanges)
@@ -227,13 +271,14 @@ void bind_gripper(py::module_& m) {
                          float encoder_max_rad,
                          bool undistort_wrist, float fisheye_balance,
                          ColorMode wrist_color_mode,
-                         int wrist_width, int wrist_height, double wrist_fps) {
+                         int wrist_width, int wrist_height, double wrist_fps, bool retry_exchange) {
                 LeaderGripper::Config cfg;
                 cfg.mcu_device           = mcu;
                 cfg.wrist_video          = wrist;
                 cfg.baudrate             = baud;
                 cfg.ack_timeout_ms       = ack_ms;
                 cfg.max_retries          = retries;
+                cfg.retry_leader_exchange = retry_exchange;
                 cfg.open_cameras         = open_cameras;
                 cfg.normalize_position   = normalize_position;
                 cfg.encoder_max_rad      = encoder_max_rad;
@@ -278,6 +323,7 @@ void bind_gripper(py::module_& m) {
              py::arg("wrist_width")         = 640,
              py::arg("wrist_height")        = 480,
              py::arg("wrist_fps")           = 30.0,
+             py::arg("retry_leader_exchange") = false,
              "Open a leader by explicit device path -- mcu_device is the\n"
              "/dev/serial/by-id/ path from discovery.\n\n"
              "Blocks: the firmware version and SN are read once here, and a device\n"
@@ -307,6 +353,26 @@ void bind_gripper(py::module_& m) {
             self.start_streaming(imu_hz, enc_hz, v2);
         }, py::arg("imu_hz") = 100u, py::arg("encoder_hz") = 100u, py::arg("imu_v2_time") = true,
            "Start the MCU sensor stream.\n\nimu_v2_time=True (default) streams IMU V2 with 64-bit capture time when the firmware supports it; False keeps the legacy 28-byte IMU frame. start_exchange() avoids host-write overlap with pushed frames.\n\nA rate of 0 turns that source OFF; raises IoError(EINVAL) if every rate is 0. IMU accepts 1..1125 Hz; above 100 requires high-rate firmware and remains experimental until hardware acceptance. A high-rate NACK is propagated without rate fallback. Measure mcu_timestamp_us intervals for actual rates. Magnetic values keep latest-value semantics (at most 100 Hz updates), and gyro units/range are unchanged. Encoder and <=100 Hz IMU retain the legacy 1 kHz integer divider and its SDK warnings.")
+        .def("start_native_imu", &LeaderGripper::start_native_imu,
+             py::arg("divisor") = 1u, py::arg("encoder_hz") = 100u,
+             py::call_guard<py::gil_scoped_release>(),
+             "Start native FIFO, preferring V3 counts. Older native firmware supplies V2.")
+        .def("start_native_imu_v3", &LeaderGripper::start_native_imu_v3,
+             py::arg("divisor") = 1u, py::arg("encoder_hz") = 100u,
+             py::call_guard<py::gil_scoped_release>(),
+             "Require full-range V3 native FIFO, divisor 1..11. No fallback.")
+        .def("start_configured_imu_v3", &LeaderGripper::start_configured_imu_v3,
+             py::arg("profile"), py::arg("divisor") = 1u, py::arg("encoder_hz") = 100u,
+             py::call_guard<py::gil_scoped_release>(),
+             "Start one V3 interval with verified ranges and filters. No fallback.")
+        .def("start_fast_poll_imu_v3", &LeaderGripper::start_fast_poll_imu_v3,
+             py::arg("profile"), py::call_guard<py::gil_scoped_release>(),
+             "Diagnostic 1125 Hz V3 run without encoder, 500 Hz polling. Seal is mandatory.")
+        .def("native_imu_status", &LeaderGripper::native_imu_status,
+             py::call_guard<py::gil_scoped_release>(), "Query the current or last native interval.")
+        .def("finish_native_imu", &LeaderGripper::finish_native_imu, py::arg("timeout_ms") = 2000u,
+             py::call_guard<py::gil_scoped_release>(),
+             "Seal, drain and validate native IMU records, then stop. Call outside callbacks.")
         .def("start_exchange", [](LeaderGripper& self, unsigned imu_hz, unsigned enc_hz,
                                   unsigned exchange_hz, bool fallback) {
             py::gil_scoped_release gil;
@@ -330,6 +396,8 @@ void bind_gripper(py::module_& m) {
            "always propagates without mode/rate fallback. stop_streaming() ends it.")
         .def_property_readonly("is_exchanging", &LeaderGripper::is_exchanging,
                                "True between a successful start_exchange() and stop_streaming().")
+        .def("exchange_diagnostics", &LeaderGripper::exchange_diagnostics,
+             "Active stream timing and backlog. RTT percentiles cover up to 1024 completed telemetry replies.")
         .def("exchange_stats", &LeaderGripper::exchange_stats,
              "LeaderExchangeStats of the running exchange (zeros when not exchanging).")
         .def("stop_streaming", [](LeaderGripper& self) {
@@ -621,6 +689,23 @@ void bind_gripper(py::module_& m) {
            "without rate fallback. Measure actual capture-time intervals. Magnetic values\n"
            "keep latest-value semantics (<=100 Hz updates); gyro units/range are unchanged.\n"
            "Motor status and <=100 Hz IMU retain the legacy tick divider and its warnings.")
+        .def("start_native_imu", &FollowerGripper::start_native_imu,
+             py::arg("divisor") = 1u, py::arg("motor_hz") = 100u,
+             py::call_guard<py::gil_scoped_release>(),
+             "Start native FIFO, preferring V3 counts. Older native firmware supplies V2.")
+        .def("start_native_imu_v3", &FollowerGripper::start_native_imu_v3,
+             py::arg("divisor") = 1u, py::arg("motor_hz") = 100u,
+             py::call_guard<py::gil_scoped_release>(),
+             "Require full-range V3 native FIFO, divisor 1..11. No fallback.")
+        .def("start_configured_imu_v3", &FollowerGripper::start_configured_imu_v3,
+             py::arg("profile"), py::arg("divisor") = 1u, py::arg("motor_hz") = 100u,
+             py::call_guard<py::gil_scoped_release>(),
+             "Start one V3 interval with verified ranges and filters. No fallback.")
+        .def("native_imu_status", &FollowerGripper::native_imu_status,
+             py::call_guard<py::gil_scoped_release>(), "Query the current or last native interval.")
+        .def("finish_native_imu", &FollowerGripper::finish_native_imu, py::arg("timeout_ms") = 2000u,
+             py::call_guard<py::gil_scoped_release>(),
+             "Seal, drain and validate native IMU records, then stop. Call outside callbacks.")
         .def("start_exchange", [](FollowerGripper& self, unsigned motor_hz, unsigned imu_hz,
                                   unsigned exchange_hz) {
             py::gil_scoped_release gil;
@@ -633,11 +718,13 @@ void bind_gripper(py::module_& m) {
            "request on this link takes turns, so host and follower never transmit\n"
            "at the same time. At <=100 Hz IMU, exchange_hz=0 means max(motor_hz, imu_hz).\n"
            "Above 100 it means min(500, max(motor_hz, ceil(imu_hz*4/9))). Explicit rates\n"
-           "must satisfy 3*exchange_hz >= imu_hz at high rates; each unchanged 0x5D batch\n"
-           "still carries at most three IMU packets. End it with\n"
+           "must satisfy capacity*exchange_hz >= imu_hz at high rates. 0x5D V1 carries\n"
+           "up to three IMU samples, V2 up to six. End it with\n"
            "stop_streaming(). Old firmware raises ProtocolError.")
         .def_property_readonly("is_exchanging", &FollowerGripper::is_exchanging,
                                "True between start_exchange() and stop_streaming().")
+        .def("exchange_diagnostics", &FollowerGripper::exchange_diagnostics,
+             "Active stream timing and backlog. RTT percentiles cover up to 1024 completed telemetry replies.")
         .def("exchange_stats", &FollowerGripper::exchange_stats,
              "ExchangeStats of the running exchange (zeros when not exchanging).")
         .def("stop_streaming", [](FollowerGripper& self) {
@@ -881,6 +968,25 @@ void bind_gripper(py::module_& m) {
         }, "close() -- stop the stream, tear the link down and release the port,\n"
            "including on an exception.\n\n"
            "It does not disable the motor -- a controller's stop() does that.");
+
+    // Reader never invokes Python on the transport worker. The public context
+    // manager owns its single dispatch thread and joins before releasing g.
+    py::class_<NineAxisBatch>(m, "_NineAxisBatch")
+        .def_readonly("imu", &NineAxisBatch::imu)
+        .def_readonly("magnetic", &NineAxisBatch::magnetic);
+    auto reader = py::class_<NineAxisReader>(m, "_NineAxisReader");
+    auto bind_reader = [&](auto* type) {
+        using G = std::remove_pointer_t<decltype(type)>;
+        reader.def(py::init<G&, unsigned, std::optional<ImuProfile>, unsigned, unsigned>(),
+                   py::keep_alive<1, 2>(), py::call_guard<py::gil_scoped_release>());
+    };
+    bind_reader(static_cast<LeaderGripper*>(nullptr));
+    bind_reader(static_cast<FollowerGripper*>(nullptr));
+    reader.def_property_readonly("start", &NineAxisReader::start)
+        .def_property_readonly("status", &NineAxisReader::status)
+        .def("poll", &NineAxisReader::poll, py::call_guard<py::gil_scoped_release>())
+        .def("finish", &NineAxisReader::finish, py::call_guard<py::gil_scoped_release>())
+        .def("close", &NineAxisReader::close, py::call_guard<py::gil_scoped_release>());
 }
 
 }  // namespace xense::taccap::python

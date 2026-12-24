@@ -9,6 +9,7 @@
 #pragma once
 
 #include "pty_helper.hpp"
+#include "fake_native_imu.hpp"
 
 #include <taccap/follower_gripper.hpp>
 #include <taccap/protocol/codec.hpp>
@@ -51,8 +52,8 @@ public:
     FakeFollower(Pty& pty,
                  uint8_t major = FollowerGripper::kMinFirmwareMajor,
                  uint8_t minor = FollowerGripper::kMinFirmwareMinor,
-                 uint8_t patch = FollowerGripper::kMinFirmwarePatch)
-        : pty_(pty), fw_major_(major), fw_minor_(minor), fw_patch_(patch) {
+                 uint8_t patch = FollowerGripper::kMinFirmwarePatch, uint8_t build = 0)
+        : pty_(pty), fw_major_(major), fw_minor_(minor), fw_patch_(patch), fw_build_(build) {
         status_.actual_pos = 0.60f;
         status_.control_mode = 0;
         thread_ = std::thread([this] { run_(); });
@@ -98,6 +99,7 @@ public:
     unsigned disable_count() const { return disables_.load(); }
     void set_imu_supported(bool on) { imu_supported_.store(on); }
     void set_imu_v2_supported(bool on) { imu_v2_supported_.store(on); imu_supported_.store(on); }
+    FakeNativeImu native;
     void set_max_imu_rate(unsigned hz) { max_imu_rate_.store(hz); }
     void set_exchange_imu_count(unsigned count) { exchange_imu_count_.store(count); }
     // IMU V2 timestamps as 1.3.0-rc3 publishes 1125 Hz from a +1.6% chip on
@@ -113,6 +115,9 @@ public:
     }
     // ---- Half-duplex exchange (StreamMode::Polled + Cmd::SlaveExchange) ----
     // Firmware older than the polled mode NACKs StartStream mode 2.
+    std::atomic<bool> exchange_v2{false}, exchange_alert{false}, corrupt_probe{false};
+    std::atomic<unsigned> exchange_pending{0}, omitted_motor{0};
+    std::atomic<bool> stale_probe{false};
     void set_exchange_supported(bool on) { exchange_supported_.store(on); }
     bool polled() const { return polled_.load(); }
     unsigned exchanges() const { return exchanges_.load(); }
@@ -312,7 +317,7 @@ private:
                 handle_fisheye_(f);
                 return;
             case tp::Cmd::GetVersion: {
-                const tp::FirmwareVersion v{fw_major_, fw_minor_, fw_patch_, 0};
+                const tp::FirmwareVersion v{fw_major_, fw_minor_, fw_patch_, fw_build_};
                 pty_.send_response(f.seq, f.cmd, pod_bytes(&v, sizeof(v)));
                 return;
             }
@@ -355,7 +360,7 @@ private:
                 std::vector<uint8_t> out(8, 0);
                 const uint32_t up = 123456u;
                 std::memcpy(out.data(), &up, 4);
-                out[4] = fw_major_; out[5] = fw_minor_; out[6] = fw_patch_; out[7] = 0;
+                out[4] = fw_major_; out[5] = fw_minor_; out[6] = fw_patch_; out[7] = fw_build_;
                 pty_.send_response(f.seq, f.cmd, out);
                 return;
             }
@@ -494,16 +499,24 @@ private:
                 }
                 return;
             }
+            case tp::Cmd::GetImuV3: native.read_v3(pty_, f); return;
+            case tp::Cmd::NativeImuStatus:
+                native.status(pty_, f);
+                return;
+            case tp::Cmd::GetImuMagBatch: native.magnetic(pty_, f); return;
+            case tp::Cmd::GetImuConfig: native.config(pty_, f); return;
+            case tp::Cmd::SetImuConfig:
             case tp::Cmd::StartStream: {
+                if (!native.profile_start(pty_, f)) return;
                 std::lock_guard<std::mutex> lk(mu_);
-                if (f.payload.size() != sizeof(stream_config_)) {
+                if (f.cmd == tp::Cmd::StartStream && f.payload.size() != sizeof(stream_config_)) {
                     pty_.send_nack(f.seq, tp::ErrorCode::LengthMismatch);
                     return;
                 }
                 tp::StreamConfig requested{};
                 std::memcpy(&requested, f.payload.data(), sizeof(requested));
                 ++stream_start_attempts_;
-                if (requested.imu_rate > max_imu_rate_.load()) {
+                if (requested.imu_rate > max_imu_rate_.load() && !native.enabled) {
                     pty_.send_nack(f.seq, tp::ErrorCode::InvalidParam);
                     return;
                 }
@@ -512,6 +525,7 @@ private:
                     pty_.send_nack(f.seq, tp::ErrorCode::InvalidParam);
                     return;
                 }
+                native.start(requested.imu_rate);
                 stream_config_ = requested;
                 polled_.store(want_polled);
                 streaming_.store(!want_polled);
@@ -740,6 +754,11 @@ private:
         tp::ExchangeRequestHeader h{};
         if (f.payload.size() < sizeof(h)) { pty_.send_nack(f.seq, tp::ErrorCode::LengthMismatch); return; }
         std::memcpy(&h, f.payload.data(), sizeof(h));
+        const bool v2 = h.version == tp::EXCHANGE_VERSION_V2;
+        if (v2 && !exchange_v2) {
+            pty_.send_nack(f.seq, tp::ErrorCode::InvalidParam);
+            return;
+        }
         ++exchanges_;
         const bool telemetry = h.flags & tp::ExchangeFlag::Telemetry;
         if (telemetry) ++telemetry_exchanges_;
@@ -766,22 +785,36 @@ private:
         while (drop && !drop_replies_.compare_exchange_weak(drop, drop - 1)) {}
         if (drop) return;
         tp::ExchangeResponseHeader r{};
-        r.version = tp::EXCHANGE_VERSION;
+        r.version = h.version;
         r.target_result = result;
         std::vector<uint8_t> out(sizeof(r));
+        if (v2 && !(corrupt_probe && !telemetry)) {
+            out.resize(sizeof(r) + sizeof(tp::ExchangeDiagnosticsWire));
+            if (!telemetry && stale_probe) out[sizeof(r)] = 1;
+        }
         if (telemetry) {
             std::lock_guard<std::mutex> lk(mu_);
-            if (stream_config_.source_mask & tp::StreamSrc::MotorStatus) {
+            const bool alert = v2 && exchange_alert.load();
+            const uint8_t token = alert ? 1 : 0;
+            if (v2 && (h.flags & tp::ExchangeFlag::OmitMotor) && h.reserved == token) ++omitted_motor;
+            else if (stream_config_.source_mask & tp::StreamSrc::MotorStatus) {
                 r.flags |= tp::ExchangeRespFlag::Motor;
+                if (alert) {
+                    r.flags |= tp::ExchangeRespFlag::Alert;
+                    r.reserved[0] = token;
+                }
                 auto s = pod_bytes(&status_, sizeof(status_));
                 s.resize(tp::MOTOR_STATUS_V2_SIZE, 0);
                 out.insert(out.end(), s.begin(), s.end());
             }
-            if (stream_config_.source_mask & tp::StreamSrc::ImuV2) {
-                r.imu_cmd = static_cast<uint8_t>(tp::Cmd::GetImuV2);
-                r.imu_count = static_cast<uint8_t>(exchange_imu_count_.load());
+            const bool v3 = stream_config_.source_mask & tp::StreamSrc::ImuV3;
+            if (v3 || (stream_config_.source_mask & tp::StreamSrc::ImuV2)) {
+                r.imu_cmd = static_cast<uint8_t>(v3 ? tp::Cmd::GetImuV3 : tp::Cmd::GetImuV2);
+                r.imu_count = native.sealed() ? 0 : static_cast<uint8_t>(exchange_imu_count_.load());
                 for (unsigned i = 0; i < r.imu_count; ++i) {
+                    if (native.skip_seq.exchange(false)) ++imu_seq_;
                     auto imu = imu_v2_packet_();
+                    if (v3) imu = native.extended(imu.data());
                     out.insert(out.end(), imu.begin(), imu.end());
                 }
             } else if (stream_config_.source_mask & tp::StreamSrc::Imu) {
@@ -798,6 +831,13 @@ private:
             }
         }
         std::memcpy(out.data(), &r, sizeof(r));
+        if (v2 && telemetry) {
+            tp::ExchangeDiagnosticsWire diag{};
+            diag.pending = native.sealed() ? 0 : static_cast<uint16_t>(exchange_pending.load());
+            diag.high_water = static_cast<uint16_t>(diag.pending + r.imu_count);
+            diag.prepare_us = 17;
+            std::memcpy(out.data() + sizeof(r), &diag, sizeof(diag));
+        }
         last_exchange_reply_ = out;
         if (drop_after_build_) { --drop_after_build_; return; }   // reply lost on the wire
         pty_.send_response(f.seq, f.cmd, out);
@@ -817,7 +857,7 @@ private:
     std::vector<xense::taccap::bus::Frame> deferred_;
 
     Pty& pty_;
-    uint8_t fw_major_, fw_minor_, fw_patch_;
+    uint8_t fw_major_, fw_minor_, fw_patch_, fw_build_;
     std::thread thread_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> streaming_{false};
@@ -830,6 +870,11 @@ private:
     std::vector<uint8_t> imu_v2_packet_() {
         imu_time_ += imu_grid_steps_.load() ? (imu_seq_ % 64 == 63 ? 1750 : 875) : 10000;
         tp::ImuData raw{};raw.accel_z=1000;raw.timestamp_us=uint32_t(imu_time_);raw.seq=imu_seq_++;
+        if (native.s.divisor) {
+            raw.valid_flag = 3;
+            if (native.change_session.exchange(false)) ++imu_session_;
+            native.observe(raw.seq, imu_time_, imu_session_);
+        }
         auto p=pod_bytes(&raw,sizeof(raw));
         for(auto value:{imu_time_,imu_session_})
             for(unsigned i=0;i<8;i++)p.push_back(uint8_t(value>>(i*8)));

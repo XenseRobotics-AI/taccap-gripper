@@ -16,6 +16,9 @@ classifiers = [
   "Operating System :: POSIX :: Linux",
 ]
 
+[project.optional-dependencies]
+fusion = ["numpy>=1.23"]
+
 [project.urls]
 Homepage = "https://github.com/XenseRobotics-AI/TacCap-Gripper"
 

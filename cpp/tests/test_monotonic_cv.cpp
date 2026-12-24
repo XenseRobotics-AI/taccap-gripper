@@ -72,3 +72,29 @@ TEST(MonotonicTimedLock, ExcludesTimesOutAndHandsOver) {
     EXPECT_TRUE(lock.try_lock_for(0ms));
     lock.unlock();
 }
+
+TEST(MonotonicTimedLock, AnExpiredWaiterCannotBlockTheNextTurn) {
+    td::MonotonicTimedLock lock;
+    ASSERT_TRUE(lock.try_lock_for(0ms));
+    std::atomic<bool> entered{false}, succeeded{false};
+    std::thread timed([&] {
+        entered = true;
+        if (lock.try_lock_for(40ms)) {
+            lock.unlock();
+            ADD_FAILURE() << "acquired an occupied turn";
+        }
+    });
+    while (!entered) std::this_thread::yield();
+    std::thread next([&] {
+        if (lock.try_lock_for(2s)) {
+            succeeded = true;
+            lock.unlock();
+        }
+    });
+    timed.join();
+    lock.unlock();
+    next.join();
+    EXPECT_TRUE(succeeded.load());
+    EXPECT_TRUE(lock.try_lock_for(0ms));
+    lock.unlock();
+}
