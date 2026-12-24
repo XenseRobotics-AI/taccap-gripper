@@ -155,6 +155,10 @@ MCU capture times and sequence numbers to assess actual new accel/gyro sample ra
 > removed suit high-rate `start_streaming()`; the SDK cannot tell them apart and logs
 > a warning for pushed IMU above 100 Hz.
 
+> **Frames**: the model's IMU reference frames are `<side>_imu_link` (leader) and
+> `taccap_imu_link` (RS00 follower), defined in
+> [XTac-UMI-Description](https://github.com/XenseRobotics-AI/xtac-umi-description) v0.4.2.
+
 ### 1.3 Normalized opening (0 = closed, 1 = open)
 
 The raw encoder reads in radians, while policies and datasets usually want `[0, 1]`.
@@ -581,7 +585,8 @@ off unless asked to enable it.
 
 The wrist camera is an ordinary UVC device, and this SDK reads it with the `Camera`
 class (`cv::VideoCapture` underneath). **Nothing opens it for you by default** — there
-are two ways to open it:
+are two ways to open it. Camera extrinsics and frame definitions are in
+[XTac-UMI-Description](https://github.com/XenseRobotics-AI/xtac-umi-description) v0.4.2; the wrist camera viewpoint is `*_camera_optical_link`:
 
 ### 2.1 Standalone (recommended, decoupled from the gripper)
 
