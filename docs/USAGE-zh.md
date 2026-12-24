@@ -136,6 +136,9 @@ IMU >100 Hz 需要配套高频固件，真机验收前为 experimental；高频 
 > 高频（>100 Hz）请用 `start_exchange()`（主从爪都支持）。只有拆除该电阻的新硬件适合高频
 > `start_streaming()`；SDK 无法识别硬件版本，主动上报 >100 Hz 时会打印警告。
 
+> **坐标系**：模型中的 IMU 参考坐标系为主爪 `<side>_imu_link`、RS00 从爪 `taccap_imu_link`，见
+> [XTac-UMI-Description](https://github.com/XenseRobotics-AI/xtac-umi-description) v0.4.2。
+
 ### 1.3 归一化开口度(0 = 闭合,1 = 张开)
 
 原始编码器是弧度,策略/数据集通常要 `[0, 1]`。打开 `normalize_position=True`
@@ -493,7 +496,8 @@ g.set_auto_cal_config(cfg)        # 闭合与张开止点
 ## 2. 视觉:腕部相机
 
 腕相机是普通 UVC 设备,本 SDK 用 `Camera` 类(底层 `cv::VideoCapture`)读它。
-**默认没人替你打开它** —— 两种开法:
+**默认没人替你打开它** —— 两种开法。相机外参与坐标系定义见
+[XTac-UMI-Description](https://github.com/XenseRobotics-AI/xtac-umi-description) v0.4.2，腕部相机视点为 `*_camera_optical_link`:
 
 ### 2.1 独立开(推荐,和夹爪解耦)
 

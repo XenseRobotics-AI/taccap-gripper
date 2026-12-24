@@ -389,6 +389,7 @@ Logs: every process writes a DEBUG log to `~/.taccaplogs/session_*.log`
 ## Documentation
 
 - [docs/USAGE.md](docs/USAGE.md) ([中文](docs/USAGE-zh.md)) — end-to-end bring-up of gripper, wrist camera and tactile sensor
+- [XTac-UMI-Description](https://github.com/XenseRobotics-AI/xtac-umi-description) — URDF, Xacro, MJCF and USD models and frame definitions of the XTac-UMI G1 leader and follower grippers (v0.4.2), including the IMU and wrist camera frames
 - [docs/INSTALL.md](docs/INSTALL.md) — build options, C++-only builds, environment traps
 - [docs/MOTOR_OTA.md](docs/MOTOR_OTA.md) ([中文](docs/MOTOR_OTA-zh.md)) — updating the follower's motor firmware over USB-C
 - [docs/CALIBRATION.md](docs/CALIBRATION.md) — encoder zero, travel span, fisheye intrinsics
