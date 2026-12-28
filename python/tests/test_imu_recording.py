@@ -173,6 +173,57 @@ def test_export(tmp_path):
         rec.export_wrist(tmp_path, output, c)
 
 
+def test_export_accepts_skipped_grid_tick_and_rejects_beyond_fault_bound(tmp_path):
+    c = make_run(tmp_path)
+    p = tmp_path / "raw_master.csv"
+    template = list(csv.reader(p.open()))
+    header = template[0]
+    body = template[1]
+    n = 50
+    us = 1000
+    grid_rows = []
+    for k in range(n):
+        if k:
+            # One skipped grid tick at index 25 (~2 nominal periods).
+            us += (1778 if k == 25 else (888 if (k - 1) % 9 < 4 else 889))
+        row = list(body)
+        row[header.index("seq")] = str((65534 + k) % 65536)
+        row[header.index("mcu_us")] = str(us)
+        row[header.index("sample_index")] = str(k)
+        grid_rows.append(row)
+    with p.open("w") as f:
+        w = csv.writer(f)
+        w.writerows([header, *grid_rows])
+    for key, value in (
+        ("first_us", 1000),
+        ("last_us", us),
+        ("first_seq", 65534),
+        ("last_seq", (65534 + n - 1) % 65536),
+        ("valid_records", n),
+        ("published", n),
+    ):
+        c["master"]["finish"][key] = value
+    c["master"]["trace"]["drdy_events"] = n
+    c["counts"]["master"] = n
+    c["master"]["start"].update(first_us=1000, last_us=us, valid_records=n, published=n)
+    c["master"]["during"] = [probes(100000)]
+    c["master"]["post"] = probes(300000)
+    rec.export_wrist(tmp_path, tmp_path / "skip", c)
+    # 2101 us exceeds the 2.1 nominal period limit at divisor 1.
+    bad_rows = [list(r) for r in grid_rows]
+    bad_rows[25][header.index("mcu_us")] = str(int(grid_rows[24][header.index("mcu_us")]) + 2101)
+    for i in range(25, n):
+        bad_rows[i][header.index("mcu_us")] = str(
+            int(bad_rows[i][header.index("mcu_us")]) + 323
+        )
+    c["master"]["finish"]["last_us"] = int(bad_rows[-1][header.index("mcu_us")])
+    with p.open("w") as f:
+        w = csv.writer(f)
+        w.writerows([header, *bad_rows])
+    with pytest.raises(ValueError, match="Time discontinuity"):
+        rec.export_wrist(tmp_path, tmp_path / "bad", c)
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -543,6 +594,37 @@ def test_master_capture_matches_sealed_fifo_and_per_device_build(tmp_path):
         with pytest.raises(ValueError, match="hardware capture"):
             rec.export_wrist(tmp_path, tmp_path / key, c)
         hw[key] = saved
+
+
+def test_hardware_pairing_above_published_grid_frames(tmp_path):
+    c = make_run(tmp_path)
+    master = c["master"]
+    master["finish"]["warmup"] = 1
+    master["trace"].update(model_records=0, drdy_events=6)
+    master["capture_trace"] = dict(
+        version=1,
+        source=1,
+        generation=4,
+        session=SID,
+        flags=3,
+        arms=1,
+        edges=7,
+        paired=6,
+        peak_pending=2,
+        max_age_us=1600,
+        overcaptures=0,
+        dma_errors=0,
+        overruns=0,
+        time_errors=0,
+        pair_errors=0,
+    )
+    # valid_records=4 + warmup=1 <= paired=6: one raw record was skipped by
+    # the grid selector when the chip ran fast.
+    rec._verify_hardware(master)
+    master["capture_trace"]["paired"] = 4
+    master["trace"]["drdy_events"] = 4
+    with pytest.raises(ValueError, match="hardware capture"):
+        rec._verify_hardware(master)
 
 
 def test_pair_evidence_and_partial_readback(tmp_path):
@@ -950,11 +1032,15 @@ def test_strict_dual_capture_and_guard(tmp_path):
 def test_model_cannot_hide_unmatched_edge(tmp_path):
     c = make_run(tmp_path)
     slave = c["slave"]
-    slave["trace"].update(model_records=3, drdy_events=6)
+    slave["trace"].update(model_records=3, drdy_events=4)
     slave["finish"]["warmup"] = 1
     with pytest.raises(ValueError, match="DRDY"):
         rec._verify_segment(c, "slave")
     slave["trace"]["drdy_events"] = 5
+    rec._verify_segment(c, "slave")
+    # Firmware 1.3.4.13 native grid can skip extra raw FIFO records when the
+    # chip is fast: DRDY/raw pairing may exceed emitted frames + warmup.
+    slave["trace"]["drdy_events"] = 6
     rec._verify_segment(c, "slave")
     slave["trace"]["drdy_missed"] = 1
     with pytest.raises(ValueError, match="DRDY"):
@@ -1338,6 +1424,57 @@ def test_pair_kalibr_yaml_and_unshifted_utc(tmp_path):
         }
 
 
+def test_export_accepts_skipped_grid_tick_and_rejects_beyond_fault_bound(tmp_path):
+    c = make_run(tmp_path)
+    p = tmp_path / "raw_master.csv"
+    template = list(csv.reader(p.open()))
+    header = template[0]
+    body = template[1]
+    n = 50
+    us = 1000
+    grid_rows = []
+    for k in range(n):
+        if k:
+            # One skipped grid tick at index 25 (~2 nominal periods).
+            us += (1778 if k == 25 else (888 if (k - 1) % 9 < 4 else 889))
+        row = list(body)
+        row[header.index("seq")] = str((65534 + k) % 65536)
+        row[header.index("mcu_us")] = str(us)
+        row[header.index("sample_index")] = str(k)
+        grid_rows.append(row)
+    with p.open("w") as f:
+        w = csv.writer(f)
+        w.writerows([header, *grid_rows])
+    for key, value in (
+        ("first_us", 1000),
+        ("last_us", us),
+        ("first_seq", 65534),
+        ("last_seq", (65534 + n - 1) % 65536),
+        ("valid_records", n),
+        ("published", n),
+    ):
+        c["master"]["finish"][key] = value
+    c["master"]["trace"]["drdy_events"] = n
+    c["counts"]["master"] = n
+    c["master"]["start"].update(first_us=1000, last_us=us, valid_records=n, published=n)
+    c["master"]["during"] = [probes(100000)]
+    c["master"]["post"] = probes(300000)
+    rec.export_wrist(tmp_path, tmp_path / "skip", c)
+    # 2101 us exceeds the 2.1 nominal period limit at divisor 1.
+    bad_rows = [list(r) for r in grid_rows]
+    bad_rows[25][header.index("mcu_us")] = str(int(grid_rows[24][header.index("mcu_us")]) + 2101)
+    for i in range(25, n):
+        bad_rows[i][header.index("mcu_us")] = str(
+            int(bad_rows[i][header.index("mcu_us")]) + 323
+        )
+    c["master"]["finish"]["last_us"] = int(bad_rows[-1][header.index("mcu_us")])
+    with p.open("w") as f:
+        w = csv.writer(f)
+        w.writerows([header, *bad_rows])
+    with pytest.raises(ValueError, match="Time discontinuity"):
+        rec.export_wrist(tmp_path, tmp_path / "bad", c)
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -1429,6 +1566,38 @@ def test_repeat_trace_keeps_dense_equal_window_and_rejects_stale_evidence():
             rec.verify_repeat_trace(
                 dict(info, repeat_trace=dict(info["repeat_trace"], **{key: bad}))
             )
+
+
+def test_repeat_trace_raw_records_may_exceed_published_grid_frames():
+    epoch = dict(session=42, generation=19, flags=3, divisor=1)
+    info = dict(
+        finish=dict(epoch, published=896, warmup=128, last_us=1600000),
+        capture_trace=dict(version=1, source=1, arms=1, paired=1088),
+        trace=dict(drdy_events=1088),
+        repeat_trace=dict(
+            epoch,
+            version=1,
+            reason=0,
+            fault_us=0,
+            fifo_records=0,
+            pending_edges=0,
+            records=1088,
+            duplicates=207,
+            max_run=5,
+            window_records=64,
+            window_duplicates=10,
+            warnings=1,
+            warning_records=1024,
+            warning_duplicates=207,
+            warning_us=1600000,
+        ),
+    )
+    rec.verify_repeat_trace(info)
+    for key, bad in (("trace", 1087), ("capture_trace", 1087)):
+        mutated = dict(info)
+        mutated[key] = dict(info[key], **{"drdy_events" if key == "trace" else "paired": bad})
+        with pytest.raises(ValueError, match="repeat evidence"):
+            rec.verify_repeat_trace(mutated)
 
 
 def test_optional_repeat_trace_does_not_obscure_start_failure(monkeypatch):

@@ -6,6 +6,7 @@ from typing import NamedTuple
 from .imu_bias import DynamicGyroBias
 from .imu_fusion import (
     SessionGyroBias,
+    _grid_period_ok,
     _interval,
     _require,
     _sample,
@@ -127,7 +128,8 @@ class GyroCompensator:
         if self._last is not None:
             dt = _interval(self._last, sample)
             _require(
-                abs(dt - self._period) < 0.5 * self._period, "discontinuous V3 period"
+                _grid_period_ok(dt, trace.accel_div + 1),
+                "discontinuous V3 period",
             )
         self._last = sample.mcu_timestamp_us, sample.seq
         if confirmed is not True:

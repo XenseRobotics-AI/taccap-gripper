@@ -775,6 +775,9 @@ IMU::SubId IMU::on_data(Callback cb) {
                     throw ProtocolError("IMU stream format mismatch");
                 // Legacy devices may send the identical cache at 1000 Hz
                 // although acquisition is 100 Hz. Do not integrate it twice.
+                // The payload includes seq, timestamp and session, so equal
+                // at-rest sensor values with new metadata still pass. Native
+                // V3 on_data_v3 performs no payload deduplication at all.
                 if (f.payload == state->last_payload) return;
                 auto sample = state->timeline.decode(f.payload.data(), f.payload.size(), f.receive_time);
                 state->last_payload = f.payload;

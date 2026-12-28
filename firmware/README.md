@@ -5,8 +5,8 @@ part of this SDK.
 
 | Image | Role | Version | Protocol | Size | CRC32 |
 | --- | --- | --- | --- | --- | --- |
-| `tc-gu-01-master-1.3.3.bin` | leader (SN ends **`m`**) | **1.3.3** | V2.12 | 132,228 B | `0x013d263c` |
-| `tc-gu-01-slave-1.3.3.bin` | follower (SN ends **`s`**) | **1.3.3** | V2.12 | 188,856 B | `0x6fd44057` |
+| `tc-gu-01-master-1.3.4.13.bin` | leader (SN ends **`m`**) | **1.3.4.13** | V2.12 | 170,072 B | `0x563f767b` |
+| `tc-gu-01-slave-1.3.4.13.bin` | follower (SN ends **`s`**) | **1.3.4.13** | V2.12 | 227,448 B | `0x3802f91d` |
 
 The follower's RobStride motor runs its own firmware; its images are listed
 under `motors` in the manifest (see [Motor firmware](#motor-firmware)):
@@ -19,9 +19,17 @@ Only the current release is kept here; older images are in git history.
 [`manifest.json`](manifest.json) carries the same data machine-readably —
 `ota_update.py` picks the file through it and verifies the image by CRC32.
 
-Leader and follower firmware are **versioned independently** (1.3.3 happens to be
+Leader and follower firmware are **versioned independently** (1.3.4.13 happens to be
 shared); different numbers on the two halves of a pair are normal. The SDK refuses to drive a follower
 below **1.2.5**.
+
+> **1.3.4.13** (development preview, TIM1 capture build from local working tree on `e65308c`; SHA-256 leader `4747891e…`, follower `9daeeddb…`)
+> outputs native V3 frames on the MCU clock grid (1125/divisor Hz; divisor 1 alternates 888/889 µs).
+> Each grid point uses the latest fresh raw FIFO sample; extra raw records are skipped when the chip
+> runs fast, and grid ticks without a fresh sample are skipped instead of repeating a sample.
+> `valid_records` counts emitted grid frames, while raw pairing/DRDY counters count raw valid FIFO
+> records plus warmup. Not hardware-accepted as a release. Requires the matching SDK branch for
+> native V3 grid semantics; the 1.3.3 release remains available in git history.
 
 > **1.3.3** (tc-gu-01 `release/1.3.3` `c476cc4`, PR #39 / tag `v1.3.3`; SHA-256 leader `33c045eb…`,
 > follower `840d1ec9…`) fixes the 1125 Hz IMU sampling gaps: the ~9 ms gap after every stream start
@@ -75,8 +83,8 @@ To verify an image file before flashing:
 
 ```bash
 python -c "from xense.taccap import crc32_iso_hdlc
-print(hex(crc32_iso_hdlc(open('firmware/tc-gu-01-master-1.3.3.bin','rb').read())))"
-# -> 0x350393b5
+print(hex(crc32_iso_hdlc(open('firmware/tc-gu-01-master-1.3.4.13.bin','rb').read())))"
+# -> 0x563f767b
 ```
 
 ### Power-cycle after every flash

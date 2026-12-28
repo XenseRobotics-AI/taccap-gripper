@@ -9,6 +9,7 @@ import numpy as np
 from .imu_fusion import (
     GyroModel,
     SessionGyroBias,
+    _grid_period_ok,
     _interval,
     _require,
     _sample,
@@ -1114,7 +1115,7 @@ class DynamicGyroBias:
             temp = _temp(sample)
             dt = _interval(self._last, sample)
             _require(
-                abs(dt - self._period) < 0.5 * self._period
+                _grid_period_ok(dt, trace.accel_div + 1)
                 and s.session == trace.session
                 and s.generation == trace.generation
                 and binding(self._id, trace) == s.identity,

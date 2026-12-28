@@ -15,7 +15,12 @@ void bind_gripper(py::module_& m) {
     using namespace xense::taccap;
 
     using Native = protocol::NativeImuStatus;
-    py::class_<Native>(m, "NativeImuStatus", "Native IMU FIFO interval and counters.")
+    py::class_<Native>(m, "NativeImuStatus",
+        "Native IMU FIFO interval and counters.\n\n"
+        "From firmware 1.3.4.13 valid_records counts emitted MCU-grid frames\n"
+        "(1125/divisor Hz; divisor 1 alternates 888/889 us and may skip ticks\n"
+        "when the chip has no fresh sample), so it can be below the raw valid\n"
+        "FIFO records whose counts appear in native/capture traces plus warmup.")
         .def_readonly("version", &Native::version)
         .def_readonly("divisor", &Native::divisor)
         .def_readonly("flags", &Native::flags)
@@ -360,7 +365,10 @@ void bind_gripper(py::module_& m) {
         .def("start_native_imu_v3", &LeaderGripper::start_native_imu_v3,
              py::arg("divisor") = 1u, py::arg("encoder_hz") = 100u,
              py::call_guard<py::gil_scoped_release>(),
-             "Require full-range V3 native FIFO, divisor 1..11. No fallback.")
+             "Require full-range V3 native FIFO, divisor 1..11. No fallback.\n\n"
+             "Firmware 1.3.4.13 emits frames on the MCU grid (1125/divisor Hz):\n"
+             "divisor 1 steps are 888/889 us, and ticks without a fresh raw sample\n"
+             "are skipped rather than repeated. valid_records counts emitted frames.")
         .def("start_configured_imu_v3", &LeaderGripper::start_configured_imu_v3,
              py::arg("profile"), py::arg("divisor") = 1u, py::arg("encoder_hz") = 100u,
              py::call_guard<py::gil_scoped_release>(),
@@ -696,7 +704,10 @@ void bind_gripper(py::module_& m) {
         .def("start_native_imu_v3", &FollowerGripper::start_native_imu_v3,
              py::arg("divisor") = 1u, py::arg("motor_hz") = 100u,
              py::call_guard<py::gil_scoped_release>(),
-             "Require full-range V3 native FIFO, divisor 1..11. No fallback.")
+             "Require full-range V3 native FIFO, divisor 1..11. No fallback.\n\n"
+             "Firmware 1.3.4.13 emits frames on the MCU grid (1125/divisor Hz):\n"
+             "divisor 1 steps are 888/889 us, and ticks without a fresh raw sample\n"
+             "are skipped rather than repeated. valid_records counts emitted frames.")
         .def("start_configured_imu_v3", &FollowerGripper::start_configured_imu_v3,
              py::arg("profile"), py::arg("divisor") = 1u, py::arg("motor_hz") = 100u,
              py::call_guard<py::gil_scoped_release>(),

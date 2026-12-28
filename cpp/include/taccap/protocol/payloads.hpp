@@ -1210,6 +1210,8 @@ struct NativeImuTrace {
     char build_id[40];
     uint8_t accel_cfg, gyro_cfg, accel_div, gyro_div, odr_align, clock_locked, last_reason, reserved;
     uint16_t offset_words[6];
+    // drdy_events counts raw valid FIFO records plus warmup; firmware 1.3.4.13
+    // counts emitted grid frames separately in NativeImuStatus.valid_records.
     uint32_t period_q8, drdy_events, drdy_late, drdy_missed, clock_bounds, spi_errors;
     uint32_t fifo_restarts, event_overflows, reinit_count, model_records, temperature_age_us;
     uint32_t queue_high_water, queue_capacity, queue_pending;
@@ -1300,6 +1302,8 @@ struct ImuGuardTrace {
 static_assert(sizeof(ImuGuardTrace) == 48);
 
 // 0x1A op 4, optional hardware timestamps. Counts include settling.
+// paired counts raw valid FIFO records plus warmup; from firmware 1.3.4.13
+// emitted grid frames (valid_records) can be fewer when the chip runs fast.
 struct ImuCaptureTrace {
     uint8_t version, source;
     uint16_t flags;
@@ -1324,6 +1328,8 @@ struct ImuPairTrace {
 static_assert(sizeof(ImuPairTrace) == 104);
 
 struct NativeImuStatus {
+    // Firmware 1.3.4.13+: valid_records counts emitted MCU-grid frames
+    // (1125/divisor Hz, skipped ticks without fresh samples omitted).
     uint8_t version, divisor;
     uint16_t flags;
     uint32_t generation;

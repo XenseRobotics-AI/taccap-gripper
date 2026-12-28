@@ -105,7 +105,8 @@ private:
         imu.timestamp_us = 10000u * imu.seq + 1u;
         if (native.s.divisor) {
             if (native.sealed()) return;
-            const uint64_t stamp = imu.timestamp_us, session = 42;
+            const uint64_t stamp = native.next_grid_us(), session = 42;
+            imu.timestamp_us = uint32_t(stamp);
             uint8_t payload[44];
             std::memcpy(payload, &imu, 28);
             std::memcpy(payload+28, &stamp, 8);

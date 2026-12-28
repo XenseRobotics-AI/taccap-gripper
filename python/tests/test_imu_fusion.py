@@ -339,7 +339,7 @@ def test_session_bias_rejects_a_time_gap_even_if_the_sequence_is_contiguous(posi
     if position == 1502:
         pose.feed(sample(1501))
     with pytest.raises(ValueError, match="period"):
-        pose.feed(sample(position, mcu_timestamp_us=(position + 2) * 10000))
+        pose.feed(sample(position, mcu_timestamp_us=(position + 3) * 10000))
     with pytest.raises(ValueError):
         _ = pose.linear_accel_world_mps2
 

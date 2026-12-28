@@ -102,9 +102,10 @@ public:
     FakeNativeImu native;
     void set_max_imu_rate(unsigned hz) { max_imu_rate_.store(hz); }
     void set_exchange_imu_count(unsigned count) { exchange_imu_count_.store(count); }
-    // IMU V2 timestamps as 1.3.0-rc3 publishes 1125 Hz from a +1.6% chip on
-    // the MCU-time grid: 875 us steps with one skipped chip sample (1750 us)
-    // every 64th. Default is a uniform 10 ms step.
+    // Ordinary high-rate V2 selection keeps real chip sample times: a +1.6%
+    // chip at 1125 Hz gives 875 us steps with one skipped chip sample (1750 us)
+    // every 64th. Native mode always uses FakeNativeImu's 1125/d MCU grid.
+    // Default is a uniform 10 ms step outside native mode.
     void set_imu_exact_grid_steps(bool on) { imu_grid_steps_.store(on); }
     unsigned stream_start_attempts() const { return stream_start_attempts_.load(); }
     unsigned imu_queries() const { return imu_queries_.load(); }
@@ -868,7 +869,11 @@ private:
     uint16_t imu_seq_{0};
     std::atomic<bool> imu_grid_steps_{false};
     std::vector<uint8_t> imu_v2_packet_() {
-        imu_time_ += imu_grid_steps_.load() ? (imu_seq_ % 64 == 63 ? 1750 : 875) : 10000;
+        if (native.s.divisor) {
+            imu_time_ = native.next_grid_us();
+        } else {
+            imu_time_ += imu_grid_steps_.load() ? (imu_seq_ % 64 == 63 ? 1750 : 875) : 10000;
+        }
         tp::ImuData raw{};raw.accel_z=1000;raw.timestamp_us=uint32_t(imu_time_);raw.seq=imu_seq_++;
         if (native.s.divisor) {
             raw.valid_flag = 3;
