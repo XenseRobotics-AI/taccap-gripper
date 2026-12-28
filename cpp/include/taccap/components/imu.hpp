@@ -13,6 +13,7 @@
 #include <taccap/protocol/payloads.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -71,6 +72,7 @@ struct ImuReadback {
     std::array<int16_t,3> mag_raw{}; // device axes before compensation
     std::array<float,3> mag_uT{};    // full field, compensated
     uint8_t mag_status{};
+    uint8_t saturation_mask{}; // 0x61 sample, not the cached magnetic reading
     // Cached validity for 0x61 compatibility. Not a new-conversion indicator.
     bool mag_valid() const { return mag_us != 0 && !(mag_status & 8); }
     bool mag_fresh(uint64_t max_age_us = 30000) const {
@@ -287,12 +289,21 @@ public:
     // Decode a wire-format ImuData payload into an ImuSample. Public so
     // tests (and curious users) can exercise the unit conversion.
     static ImuSampleV3 decode_v3(const std::uint8_t* payload, std::size_t len);
+    // Pass true when feature bit 10 is set. An all-zero mask is then authoritative.
+    static ImuSampleV3 decode_v3(const std::uint8_t* payload, std::size_t len, bool chip_mask);
     static ImuSample decode(const std::uint8_t* payload, std::size_t len);
 
 private:
     void calibration_step(uint8_t action, std::chrono::milliseconds timeout);
     friend class LeaderGripper;
     friend class FollowerGripper;
+    // The dispatcher may finish a callback after IMU destruction.
+    std::shared_ptr<std::atomic<bool>> chip_mask_ = std::make_shared<std::atomic<bool>>(false);
+    void set_version_hint_(const protocol::FirmwareVersion& v) {
+        // Known builds only. Explicit capability readback supersedes this hint.
+        *chip_mask_ = v.major == 1 && v.minor == 3 && v.patch == 4 &&
+                      v.build >= 9 && v.build <= 11;
+    }
     struct Capture;
     std::shared_ptr<Capture> capture_;
     protocol::NativeImuStatus query_native_(bool seal, uint32_t generation);

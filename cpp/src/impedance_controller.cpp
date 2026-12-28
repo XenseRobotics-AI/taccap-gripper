@@ -560,10 +560,6 @@ void ImpedanceController::stop() {
         have = have_sample_;
         observation_.valid = false;   // nothing maintains it once we are stopped
     }
-    if (have) {
-        try { g_.motor().submit_impedance(last.actual_pos, 0.0f, 0.0f, 0.0f); }
-        catch (...) {}
-    }
     // Leave the motor DISABLED, not merely commanded to zero -- a zero-stiffness
     // frame de-energizes nothing, and the firmware's host watchdog then fires
     // T1 within 300 ms and switches the run mode out from under the next
@@ -573,7 +569,7 @@ void ImpedanceController::stop() {
         logger()->debug("ImpedanceController: gripper already closed; "
                         "skipping motor disable on stop");
     } else {
-        try { g_.motor().disable(); }
+        try { g_.motor().disable_(have ? &last.actual_pos : nullptr); }
         catch (const std::exception& e) {
             logger()->warn("ImpedanceController: motor disable on stop failed: {}", e.what());
         }

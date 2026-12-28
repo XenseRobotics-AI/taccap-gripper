@@ -406,6 +406,9 @@ private:
                 pty_.send_response(f.seq, f.cmd, pod_bytes(&c, sizeof(c)));
                 return;
             }
+            case tp::Cmd::MotorEnable:
+                pty_.send_response(f.seq, f.cmd, {});
+                return;
             case tp::Cmd::MotorDisable:
                 ++disables_;
                 pty_.send_response(f.seq, f.cmd, {});

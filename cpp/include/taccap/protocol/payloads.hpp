@@ -1196,7 +1196,8 @@ struct ImuProfileSnapshot {
     uint32_t generation;
     uint64_t session, sample_us, mag_us;
     int16_t mag_raw[3];
-    uint8_t mag_status, reserved;
+    uint8_t mag_status;
+    union { uint8_t saturation; uint8_t reserved; }; // 0x61 byte 39, zero before RC9
     float mag_ut[3];
 };
 static_assert(sizeof(ImuProfileSnapshot) == 52, "IMU config/field wire size");

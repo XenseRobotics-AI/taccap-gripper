@@ -269,6 +269,30 @@ TEST(FollowerExchangePty, OldFirmwareNacksAndNothingIsLeftRunning) {
     EXPECT_TRUE(wait_for([&] { return fw.submit_count() == 1; }, kSecond));
 }
 
+TEST(FollowerExchangePty, DisableCancelsPendingAndInFlightTargets) {
+    Pty pty;
+    ASSERT_GE(pty.master(), 0);
+    FakeFollower fw(pty);
+    auto g = open_follower(pty);
+    g->start_exchange(100);
+    ASSERT_TRUE(wait_for([&] { return fw.exchanges() > 0; }, kSecond));
+    fw.drop_exchange_replies(2);
+    g->motor().submit_impedance(0.5f, 2.0f, 0.1f, 0.0f);
+    ASSERT_TRUE(wait_for([&] { return fw.exchange_targets() > 0; }, kSecond));
+    g->motor().submit_impedance(0.6f, 2.0f, 0.1f, 0.0f);
+    g->motor().disable();
+    const auto targets = fw.exchange_targets();
+    const auto streams = fw.telemetry_exchanges();
+    ASSERT_TRUE(wait_for([&] { return fw.telemetry_exchanges() >= streams + 5; }, kSecond));
+    EXPECT_EQ(fw.exchange_targets(), targets);
+    EXPECT_EQ(fw.disable_count(), 1u);
+    g->motor().enable();
+    g->motor().submit_impedance(0.4f, 2.0f, 0.1f, 0.0f);
+    ASSERT_TRUE(wait_for([&] { return fw.exchange_targets() > targets; }, kSecond));
+    g->motor().disable();
+    g->stop_streaming();
+}
+
 TEST(FollowerExchangePty, ArgumentsAndStateAreValidated) {
     Pty pty;
     ASSERT_GE(pty.master(), 0);
@@ -306,6 +330,14 @@ TEST(FollowerExchangePty, ForcePositionControllerRunsUnmodifiedOverTheExchange) 
     EXPECT_TRUE(c.snapshot().observation.valid);
     EXPECT_LE(fw.overlaps(), g->exchange_stats().timeouts);
     c.stop();
+    const auto stopped = fw.exchange_targets();
+    const auto streaming = fw.exchanges();
+    ASSERT_TRUE(wait_for([&] { return fw.exchanges() >= streaming + 4; }, kSecond));
+    EXPECT_EQ(fw.exchange_targets(), stopped);
+    EXPECT_EQ(fw.disable_count(), 1u);
+    ASSERT_TRUE(fw.last_submit().has_value());
+    EXPECT_FLOAT_EQ(fw.last_submit()->kp, 0.0f);
+    EXPECT_FLOAT_EQ(fw.last_submit()->kd, 0.0f);
     EXPECT_TRUE(g->is_exchanging()) << "controller must not stop a stream it did not start";
     g->stop_streaming();
 }

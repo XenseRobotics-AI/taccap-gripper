@@ -853,6 +853,12 @@ TEST(NativeImuV3, ConfiguredLeaderFullMagAndRestore) {
     EXPECT_TRUE(scaled.load());
     EXPECT_EQ(r.profile.accel_g,16u);
     EXPECT_EQ(r.profile.gyro_dps,500u);
+    EXPECT_EQ(r.saturation_mask, 0);
+    fw.native.saturation = 0x21;
+    EXPECT_EQ(g->imu().read_config(s.generation).saturation_mask, 0x21);
+    fw.native.saturation = 0x40;
+    EXPECT_THROW(g->imu().read_config(s.generation), tx::ProtocolError);
+    fw.native.saturation = 0;
     EXPECT_EQ(r.mag_raw[1],-32000);
     EXPECT_FLOAT_EQ(r.mag_uT[0],4800.f);
     EXPECT_FLOAT_EQ(r.mag_uT[1],-4800.f);
@@ -896,6 +902,33 @@ TEST(NativeImuV3, ConfiguredFollowerRejectsInvalidOrWrongFilter) {
     EXPECT_EQ(r.profile.gyro_dps,250u);
     EXPECT_THROW(g->start_configured_imu_v3(p), tx::IoError);
     EXPECT_TRUE(g->finish_native_imu().published);
+}
+
+TEST(NativeImuV3, ChipMaskDisambiguatesNegatedX) {
+    uint8_t bytes[58]{};
+    bytes[36] = 1;
+    bytes[44] = bytes[50] = 0xff;
+    bytes[45] = bytes[51] = 0x7f;
+    EXPECT_EQ(tx::IMU::decode_v3(bytes, 58).saturation_mask, 9);
+    EXPECT_EQ(tx::IMU::decode_v3(bytes, 58, true).saturation_mask, 0);
+    bytes[5] = 8;
+    EXPECT_EQ(tx::IMU::decode_v3(bytes, 58, true).saturation_mask, 8);
+    tx::ImuPaired pair{};
+    pair.version = pair.value.session = pair.value.timestamp = 1;
+    pair.value.valid = 3;
+    pair.reason = tx::ImuReason::NoModel;
+    pair.raw[0] = pair.raw[3] = INT16_MAX;
+    auto decode = [&] {
+        const auto* p = reinterpret_cast<const uint8_t*>(&pair);
+        return tx::IMU::decode_paired(std::vector<uint8_t>(p, p + sizeof(pair)));
+    };
+    EXPECT_EQ(decode().value.saturation, 0);
+    pair.value.saturation = 8;
+    EXPECT_EQ(decode().value.saturation, 8);
+    pair.raw[1] = INT16_MAX;
+    EXPECT_THROW(decode(), tx::ProtocolError);
+    pair.raw[1] = pair.raw[3] = 0;
+    EXPECT_THROW(decode(), tx::ProtocolError);
 }
 
 TEST(NativeImuV3, FullScaleCodesRailsAndInvalidLengths) {

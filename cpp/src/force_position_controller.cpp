@@ -1472,10 +1472,6 @@ void ForcePositionController::stop() {
         last = latest_;
         have = have_sample_;
     }
-    if (have) {
-        try { g_.motor().submit_impedance(last.actual_pos, 0.0f, 0.0f, 0.0f); }
-        catch (...) {}
-    }
     // LEAVE THE MOTOR DISABLED, not merely commanded to zero.
     //
     // A zero-stiffness frame de-energizes nothing: the motor stays enabled and
@@ -1498,7 +1494,7 @@ void ForcePositionController::stop() {
         logger()->debug("ForcePositionController: gripper already closed; "
                         "skipping motor disable on stop");
     } else {
-        try { g_.motor().disable(); }
+        try { g_.motor().disable_(have ? &last.actual_pos : nullptr); }
         catch (const std::exception& e) {
             logger()->warn("ForcePositionController: motor disable on stop failed: {}", e.what());
         }

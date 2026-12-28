@@ -435,6 +435,7 @@ void bind_sensors(py::module_& m) {
         .def_readonly("sample_us", &ImuReadback::sample_us)
         .def_readonly("mag_us", &ImuReadback::mag_us)
         .def_readonly("mag_status", &ImuReadback::mag_status)
+        .def_readonly("saturation_mask", &ImuReadback::saturation_mask)
         .def_readonly("mag_raw", &ImuReadback::mag_raw)
         .def_readonly("mag_uT", &ImuReadback::mag_uT)
         .def("mag_fresh", &ImuReadback::mag_fresh, py::arg("max_age_us") = 30000)

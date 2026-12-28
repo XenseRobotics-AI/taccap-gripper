@@ -78,6 +78,7 @@ FollowerGripper::FollowerGripper(const Config& cfg)
             auto v = protocol::decode_version(ack.data.data(),
                                               ack.data.size());
             fw_version_    = v;
+            imu_.set_version_hint_(v);
             fw_version_str = protocol::version_string(v);
         }
     } catch (...) {}
@@ -526,8 +527,11 @@ void FollowerGripper::start_exchange_(unsigned motor_hz, unsigned imu_hz, unsign
     exchange_ = std::make_shared<detail::FollowerExchange>(t_, period, timeout, motor_period, version,
         fifo && version == protocol::EXCHANGE_VERSION_V2 && !divisor && imu_hz < 100 ? imu_hz : 0);
     std::weak_ptr<detail::FollowerExchange> weak = exchange_;
-    motor_.set_target_router_([weak](protocol::Cmd cmd, std::vector<uint8_t> payload) {
-        if (auto ex = weak.lock()) ex->submit(cmd, std::move(payload));
+    motor_.set_target_router_({
+        [weak](protocol::Cmd cmd, std::vector<uint8_t> payload) {
+            if (auto ex = weak.lock()) ex->submit(cmd, std::move(payload));
+        },
+        [weak] { if (auto ex = weak.lock()) ex->cancel_targets(); }
     });
     streaming_sources_ = logical_sources;
     streaming_ = true;
@@ -543,8 +547,8 @@ ExchangeStats FollowerGripper::exchange_stats() const {
 
 void FollowerGripper::stop_exchange_() noexcept {
     if (!exchange_) return;
-    motor_.set_target_router_({});
     exchange_->stop();
+    motor_.set_target_router_({});
     exchange_.reset();
     t_.set_half_duplex(false);
 }

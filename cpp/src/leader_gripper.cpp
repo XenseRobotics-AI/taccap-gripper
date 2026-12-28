@@ -117,6 +117,7 @@ LeaderGripper::LeaderGripper(const Config& cfg)
             auto v = protocol::decode_version(ack.data.data(),
                                               ack.data.size());
             fw_version_    = v;
+            imu_.set_version_hint_(v);
             fw_version_str = protocol::version_string(v);
         }
     } catch (...) {

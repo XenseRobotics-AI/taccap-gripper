@@ -66,7 +66,25 @@ MotorStatusSample Motor::decode(const std::uint8_t* payload, std::size_t len) {
 }
 
 void Motor::enable()       { send_or_throw(t_, protocol::Cmd::MotorEnable,     {}, "enable"); }
-void Motor::disable()      { send_or_throw(t_, protocol::Cmd::MotorDisable,    {}, "disable"); }
+void Motor::disable() { disable_(nullptr); }
+
+void Motor::disable_(const float* stop_pos) {
+    // Serialize with submissions through the disable ACK. A queued 0x5D
+    // target sent afterwards would restart the firmware control loop.
+    std::lock_guard<std::mutex> lk(router_mu_);
+    if (router_) router_->cancel();
+    if (stop_pos) {
+        // Controller shutdown only. Write its last zero directly under the
+        // transport's half-duplex turn so it cannot be queued or retried.
+        try {
+            t_.send_cmd_no_ack(protocol::Cmd::MotorImpedanceCtrl,
+                protocol::encode(protocol::MotorImpedanceCtrl{*stop_pos, 0, 0, 0, 0}));
+        } catch (...) {
+            // Still attempt the acknowledged disable if the zero write failed.
+        }
+    }
+    send_or_throw(t_, protocol::Cmd::MotorDisable, {}, "disable");
+}
 void Motor::clear_fault()  { send_or_throw(t_, protocol::Cmd::MotorClearFault, {}, "clear_fault"); }
 
 void Motor::set_position(float pos, float max_vel, float max_torque) {
@@ -109,18 +127,14 @@ void Motor::submit(const protocol::MotorTorqueCtrl& c) {
 
 void Motor::set_target_router_(TargetRouter router) {
     std::shared_ptr<const TargetRouter> next;
-    if (router) next = std::make_shared<const TargetRouter>(std::move(router));
+    if (router.submit) next = std::make_shared<const TargetRouter>(std::move(router));
     std::lock_guard<std::mutex> lk(router_mu_);
     router_ = std::move(next);
 }
 
 void Motor::submit_(protocol::Cmd cmd, std::vector<uint8_t> payload) {
-    std::shared_ptr<const TargetRouter> router;
-    {
-        std::lock_guard<std::mutex> lk(router_mu_);
-        router = router_;
-    }
-    if (router) (*router)(cmd, std::move(payload));
+    std::lock_guard<std::mutex> lk(router_mu_);
+    if (router_) router_->submit(cmd, std::move(payload));
     else t_.send_cmd_no_ack(cmd, payload);
 }
 

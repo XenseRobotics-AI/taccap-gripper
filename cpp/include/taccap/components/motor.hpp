@@ -535,7 +535,11 @@ private:
     SubId subscribe_status_(Callback cb, bool control);
     // While FollowerGripper runs the half-duplex exchange, submit() hands the
     // encoded target to it instead of writing a no-ACK frame. Empty = direct.
-    using TargetRouter = std::function<void(protocol::Cmd, std::vector<uint8_t>)>;
+    struct TargetRouter {
+        std::function<void(protocol::Cmd, std::vector<uint8_t>)> submit;
+        std::function<void()> cancel;
+    };
+    void disable_(const float* stop_pos);
     void set_target_router_(TargetRouter router);
     void submit_(protocol::Cmd cmd, std::vector<uint8_t> payload);
     bus::Transport& t_;

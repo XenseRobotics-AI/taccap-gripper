@@ -434,7 +434,7 @@ ImuReadback IMU::read_config(uint32_t generation) {
     if (ack.is_nack || ack.data.size() != sizeof(w))
         throw ProtocolError("IMU configuration unavailable or malformed");
     std::memcpy(&w, ack.data.data(), sizeof(w));
-    if (w.version != 1 || w.reserved || w.generation != generation || !w.session ||
+    if (w.version != 1 || (w.saturation & ~0x3f) || w.generation != generation || !w.session ||
         !w.sample_us || w.mag_us > w.sample_us || (w.mag_status & ~0x0B) ||
         (w.accel_cfg & 0xc1) != 1 || (w.gyro_cfg & 0xc1) != 1)
         throw ProtocolError("IMU configuration snapshot mismatch");
@@ -449,6 +449,7 @@ ImuReadback IMU::read_config(uint32_t generation) {
     out.sample_us = w.sample_us;
     out.mag_us = w.mag_us;
     out.mag_status = w.mag_status;
+    out.saturation_mask = w.saturation;
     for (unsigned i=0; i<3; ++i) {
         out.mag_raw[i] = w.mag_raw[i];
         out.mag_uT[i] = w.mag_ut[i];
@@ -634,6 +635,10 @@ ImuSample IMU::decode(const std::uint8_t* payload, std::size_t len) {
 }
 
 ImuSampleV3 IMU::decode_v3(const uint8_t* p, std::size_t n) {
+    return decode_v3(p, n, false);
+}
+
+ImuSampleV3 IMU::decode_v3(const uint8_t* p, std::size_t n, bool chip_mask) {
     if (!p || n != sizeof(protocol::ImuDataV3) || p[56] > 3 || p[57] > 3)
         throw ProtocolError("Invalid IMU V3 size or full-scale code");
     ImuSampleV3 s{};
@@ -656,6 +661,8 @@ ImuSampleV3 IMU::decode_v3(const uint8_t* p, std::size_t n) {
         if (endpoint(s.accel_raw[i])) s.saturation_mask |= uint8_t(1u << i);
         if (endpoint(s.gyro_raw[i])) s.saturation_mask |= uint8_t(8u << i);
     }
+    const auto reported = uint8_t((s.valid_flag >> 8) & 0x3f);
+    if (chip_mask || reported) s.saturation_mask = reported;
     return s;
 }
 
@@ -742,16 +749,16 @@ ImuSampleV3 IMU::read_once_v3(std::chrono::milliseconds timeout) {
         throw ProtocolError("IMU V3 requires a boot session");
     auto ack = t_.send_cmd(protocol::Cmd::GetImuV3, {}, timeout);
     if (ack.is_nack) throw ProtocolError("IMU V3 read refused");
-    auto sample = decode_v3(ack.data.data(), ack.data.size());
+    auto sample = decode_v3(ack.data.data(), ack.data.size(), chip_mask_->load());
     polling_time_.stamp(sample, ack.receive_time);
     return sample;
 }
 
 IMU::SubId IMU::on_data_v3(std::function<void(const ImuSampleV3&)> cb) {
     auto timeline = std::make_shared<Timeline>();
-    return t_.subscribe(protocol::Cmd::GetImuV3, [cb = std::move(cb), timeline](const bus::Frame& f) {
+    return t_.subscribe(protocol::Cmd::GetImuV3, [cb = std::move(cb), timeline, mask = chip_mask_](const bus::Frame& f) {
         try {
-            auto sample = IMU::decode_v3(f.payload.data(), f.payload.size());
+            auto sample = IMU::decode_v3(f.payload.data(), f.payload.size(), mask->load());
             timeline->stamp(sample, f.receive_time);
             cb(sample);
         } catch (...) {} // Same dispatcher isolation as on_data().
@@ -853,7 +860,9 @@ std::optional<ImuCapabilities> IMU::capabilities() {
         auto code = bus::ack_error_code(ack);
         if (code == ErrorCode::InvalidCmd || code == ErrorCode::InvalidParam) return std::nullopt;
         if (code != ErrorCode::Ok) throw NackError("IMU capabilities refused", uint8_t(code));
-        return decode_capabilities(ack.data);
+        auto caps = decode_capabilities(ack.data);
+        *chip_mask_ = (caps.features & (1u << 10)) != 0;
+        return caps;
     } catch (const NackError& e) {
         if (e.code() == uint8_t(ErrorCode::InvalidCmd) || e.code() == uint8_t(ErrorCode::InvalidParam))
             return std::nullopt;
@@ -879,10 +888,13 @@ ImuPaired IMU::decode_paired(const std::vector<uint8_t>& payload) {
         throw ProtocolError("Invalid paired IMU evidence");
     for (auto b : p.value.reserved)
         if (b) throw ProtocolError("Unknown paired IMU layout");
-    unsigned saturation = 0;
-    for (int i = 0; i < 6; ++i)
-        if (p.raw[i] == INT16_MIN || p.raw[i] == INT16_MAX) saturation |= 1u << i;
-    if (saturation != p.value.saturation) throw ProtocolError("Paired IMU saturation mismatch");
+    for (int i = 0; i < 6; ++i) {
+        // Only X is negated. Both -32768 and -32767 can produce +32767.
+        if (i % 3 == 0 && p.raw[i] == INT16_MAX) continue;
+        const bool rail = p.raw[i] == INT16_MIN || p.raw[i] == INT16_MAX;
+        if (rail != bool(p.value.saturation & (1u << i)))
+            throw ProtocolError("Paired IMU saturation mismatch");
+    }
     return p;
 }
 

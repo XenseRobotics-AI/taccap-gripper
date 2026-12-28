@@ -436,15 +436,27 @@ def struct_map(firmware: Path):
 
 
 def constant_map(firmware: Path):
+    header = firmware / "App" / "protocol" / "protocol_data.h"
+    constants = CONSTANT_MAP
+    if "IMU_VALID_SAT_MASK" in header.read_text():
+        constants = [
+            (
+                "offsetof(imu_profile_snapshot_t, saturation)"
+                if c == "offsetof(imu_profile_snapshot_t, reserved)"
+                else c,
+                cpp,
+            )
+            for c, cpp in constants
+        ]
     if not repeat_supported(firmware):
-        return CONSTANT_MAP
+        return constants
     fields = (
         "version reason flags generation session fault_us warning_us records "
         "duplicates warnings equal_mask window_records window_duplicates max_run "
         "fifo_records pending_edges divisor warning_records warning_duplicates"
     )
     return [
-        *CONSTANT_MAP,
+        *constants,
         *[
             (f"offsetof(imu_repeat_trace_t, {k})", f"offsetof(tp::ImuRepeatTrace, {k})")
             for k in fields.split()

@@ -61,6 +61,16 @@ void FollowerExchange::stop() noexcept {
     if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) worker_.join();
 }
 
+void FollowerExchange::cancel_targets() {
+    // The caller owns the motor router. Discard the pending target, fence
+    // retries and wait only for an already selected target's wire turn.
+    std::lock_guard<std::mutex> lk(mu_);
+    ++target_epoch_;
+    if (pending_) ++stats_.targets_superseded;
+    pending_.reset();
+    std::lock_guard<std::mutex> drain(target_tx_);
+}
+
 void FollowerExchange::submit(protocol::Cmd cmd, std::vector<uint8_t> payload) {
     const auto kind = target_kind(cmd);
     if (!kind) throw IoError("FollowerExchange: not a motor target command", EINVAL);
@@ -104,6 +114,9 @@ void FollowerExchange::run_() {
             (!motor_period_.count() || (next_motor_due_ && now + period_ / 2 < *next_motor_due_));
         std::optional<Target> target = std::move(pending_);
         pending_.reset();
+        const auto epoch = target_epoch_;
+        std::unique_lock<std::mutex> wire(target_tx_, std::defer_lock);
+        if (target) wire.lock();
         lk.unlock();
 
         protocol::ExchangeRequestHeader head{};
@@ -133,6 +146,7 @@ void FollowerExchange::run_() {
         } catch (const std::exception&) {
             link_down = !t_.is_running();
         }
+        if (wire.owns_lock()) wire.unlock();
         const auto rtt_us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - started).count());
 
@@ -154,7 +168,7 @@ void FollowerExchange::run_() {
                 ++stats_.timeouts;
             }
             // Not acknowledged: resend unless a newer target replaced it.
-            if (target && !pending_) {
+            if (target && !pending_ && epoch == target_epoch_) {
                 pending_ = std::move(target);
                 ++stats_.targets_resent;
             }

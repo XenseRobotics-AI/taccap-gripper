@@ -62,6 +62,7 @@ public:
 
     // Latest target wins. Only the four Motor*Ctrl commands are accepted;
     // anything else throws IoError(EINVAL). After stop() it is ignored.
+    void cancel_targets();
     void submit(protocol::Cmd cmd, std::vector<uint8_t> payload);
 
     // Idempotent; joins the worker.
@@ -98,6 +99,8 @@ private:
     mutable std::mutex       mu_;
     detail::MonotonicCondition cv_;   // monotonic even on old-sysroot toolchains
     std::optional<Target>    pending_;
+    std::mutex               target_tx_;  // acquired under mu_, released before reply dispatch
+    uint64_t                 target_epoch_ = 0;
     bool                     stop_ = false;
     ExchangeStats            stats_{};
     // Only the worker thread touches this (handle_reply_ runs on it).
