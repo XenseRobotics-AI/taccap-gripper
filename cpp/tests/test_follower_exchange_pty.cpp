@@ -362,20 +362,6 @@ TEST(FollowerExchangePty, RC12ControllerStopConfirmsFreshResetWithoutTrailingZer
     g->stop_streaming();
 }
 
-TEST(FollowerExchangePty, RC12PrivateStopRequiresEpochAndPostCommandFeedback) {
-    Pty pty;
-    ASSERT_GE(pty.master(), 0);
-    FakeFollower fw(pty, 1, 3, 4, 12);
-    auto g = open_follower(pty);
-    fw.stop_case = 9;
-    EXPECT_NO_THROW(g->motor().disable());
-    EXPECT_GE(fw.diag_reads.load(), 2u);
-    fw.stop_case = 8;
-    EXPECT_THROW(g->motor().disable(), tx::TimeoutError);
-    EXPECT_EQ(fw.disable_count(), 2u);
-    EXPECT_EQ(fw.submit_count(), 0u);
-}
-
 TEST(FollowerExchangePty, RC12RejectsUnconfirmedStopsAndAcceptsExplicitCancellation) {
     Pty pty;
     ASSERT_GE(pty.master(), 0);

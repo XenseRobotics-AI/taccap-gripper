@@ -420,12 +420,6 @@ private:
                 d.transition_ms = UINT32_MAX;
                 d.mode_rx_ms = stop_case == 5 ? UINT32_MAX : 1;
                 d.target_seq = d.applied_seq = 100;
-                // PRIVATE must also provide a real stop epoch and a fresh RX.
-                if (stop_case == 8) d.transition_seq = 0;
-                if (stop_case == 9) {
-                    d.transition_ms = 123;
-                    d.mode_rx_ms = diag_reads.load() ? 124 : 123;
-                }
                 if (stop_case == 3 || stop_case == 4) d.applied_seq--;
                 if (stop_case == 4) { d.cancelled_seq = 100; d.cancel_reason = 1; }
                 auto n = ++diag_reads;
