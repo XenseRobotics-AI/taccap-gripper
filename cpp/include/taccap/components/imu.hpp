@@ -133,7 +133,18 @@ struct ImuPaired {
     ImuReason reason;
     uint8_t accel_fs, gyro_fs, divisor, reserved[3];
 };
-static_assert(sizeof(ImuCapabilities)==40 && sizeof(ImuPaired)==80);
+// 0x6B {01 0B}: read-only model nominal IMU -> camera optical frame.
+// Schema 2 stores the optical origin in the IMU/body frame and the optical
+// orientation in the IMU frame (x y z w). Schema 1 was the older B->S reply
+// and is rejected rather than mislabeled as optical.
+struct ImuMount {
+    uint8_t schema, role, side, axes;   // role 1 master/2 follower, side 1 L/2 R
+    uint8_t model_version[3], source;   // source 1 nominal, not measured
+    float t_imu_optical_m[3];
+    float q_imu_from_optical[4];
+};
+static_assert(sizeof(ImuCapabilities)==40 && sizeof(ImuPaired)==80 &&
+              sizeof(ImuMount)==36);
 struct ImuCalibrationRecord {
     int16_t gyro[3], accel[3];
     uint8_t valid;
@@ -175,6 +186,11 @@ public:
     ImuCorrected read_corrected();
     // Missing descriptor on older firmware is explicit. Transport errors propagate.
     std::optional<ImuCapabilities> capabilities();
+    // Read-only 0x6B {01 0B} nominal IMU -> camera optical extrinsic.
+    // Older firmware without the query returns nullopt. No Flash write and
+    // no transform is applied to samples.
+    std::optional<ImuMount> read_mount();
+    static ImuMount decode_mount(const std::vector<uint8_t>& payload);
     ImuPaired read_paired(); // atomic latest snapshot, not a stream
     static ImuPaired decode_paired(const std::vector<uint8_t>& payload);
     static ImuCapabilities decode_capabilities(const std::vector<uint8_t>& payload);

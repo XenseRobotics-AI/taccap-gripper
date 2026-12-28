@@ -484,6 +484,24 @@ void bind_sensors(py::module_& m) {
         .def_property_readonly("gyro_dlpf", [](const ImuCapabilities& c) {
             return std::vector<uint8_t>(c.gyro_dlpf, c.gyro_dlpf + 11);
         });
+    py::class_<ImuMount>(m, "ImuMount",
+        "Read-only nominal IMU -> camera optical extrinsic from 0x6B {01 0B}.\n"
+        "schema 2: t_imu_optical_m is the optical origin in the IMU/body frame,\n"
+        "q_imu_from_optical is xyzw. source 1 means model nominal, not measured.")
+        .def_readonly("schema", &ImuMount::schema)
+        .def_readonly("role", &ImuMount::role)
+        .def_readonly("side", &ImuMount::side)
+        .def_readonly("axes", &ImuMount::axes)
+        .def_readonly("source", &ImuMount::source)
+        .def_property_readonly("model_version", [](const ImuMount& m) {
+            return std::vector<uint8_t>(m.model_version, m.model_version + 3);
+        })
+        .def_property_readonly("t_imu_optical_m", [](const ImuMount& m) {
+            return std::vector<float>(m.t_imu_optical_m, m.t_imu_optical_m + 3);
+        })
+        .def_property_readonly("q_imu_from_optical", [](const ImuMount& m) {
+            return std::vector<float>(m.q_imu_from_optical, m.q_imu_from_optical + 4);
+        });
     py::class_<ImuPaired>(m, "ImuPaired")
         .def_readonly("version", &ImuPaired::version)
         .def_readonly("revision", &ImuPaired::revision)
@@ -512,6 +530,15 @@ void bind_sensors(py::module_& m) {
         .def("capabilities", [](IMU& self) {
             py::gil_scoped_release release;
             return self.capabilities();
+        })
+        .def("read_mount", [](IMU& self) {
+            py::gil_scoped_release release;
+            return self.read_mount();
+        }, "Read the model nominal IMU -> camera optical extrinsic (0x6B 01 0B).\n"
+           "Returns ImuMount, or None on older firmware without the query.")
+        .def_static("decode_mount", [](py::bytes raw) {
+            std::string s = raw;
+            return IMU::decode_mount({s.begin(), s.end()});
         })
         .def("read_paired", [](IMU& self) {
             py::gil_scoped_release release;

@@ -1102,8 +1102,40 @@ TEST(ImuEvidence, OldLeaderLacksCapabilitiesButStaysUsable) {
     FakeLeader fw(pty);
     auto g = leader(pty);
     EXPECT_FALSE(g->imu().capabilities());
+    EXPECT_FALSE(g->imu().read_mount());
     EXPECT_THROW(g->imu().read_paired(), tx::NackError);
     EXPECT_FALSE(g->imu().capabilities());
+}
+
+TEST(ImuEvidence, DecodeMountChecksSchemaAndQuaternion) {
+    tx::ImuMount m{};
+    m.schema = 2; m.role = 1; m.side = 1; m.axes = 1; m.source = 1;
+    m.model_version[0] = 0; m.model_version[1] = 4; m.model_version[2] = 2;
+    m.t_imu_optical_m[0] = -0.02145f;
+    m.t_imu_optical_m[1] = -0.02990f;
+    m.t_imu_optical_m[2] = 0.04420f;
+    m.q_imu_from_optical[0] = 0.0f;
+    m.q_imu_from_optical[1] = 0.0f;
+    m.q_imu_from_optical[2] = -0.70710678f;
+    m.q_imu_from_optical[3] = 0.70710678f;
+    auto message = [&]() {
+        auto raw = reinterpret_cast<const uint8_t*>(&m);
+        return std::vector<uint8_t>(raw, raw + sizeof(m));
+    };
+    auto got = tx::IMU::decode_mount(message());
+    EXPECT_EQ(got.schema, 2u);
+    EXPECT_EQ(got.side, 1u);
+    EXPECT_FLOAT_EQ(got.t_imu_optical_m[1], -0.02990f);
+    EXPECT_FLOAT_EQ(got.q_imu_from_optical[2], -0.70710678f);
+
+    m.schema = 1;
+    EXPECT_THROW(tx::IMU::decode_mount(message()), tx::ProtocolError);
+    m.schema = 2; m.role = 0;
+    EXPECT_THROW(tx::IMU::decode_mount(message()), tx::ProtocolError);
+    m.role = 1; m.axes = 0;
+    EXPECT_THROW(tx::IMU::decode_mount(message()), tx::ProtocolError);
+    m.axes = 1; m.q_imu_from_optical[3] = 2.0f;
+    EXPECT_THROW(tx::IMU::decode_mount(message()), tx::ProtocolError);
 }
 
 TEST(ImuEvidence, RejectMalformedRuntimeDescriptors) {

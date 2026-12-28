@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Read the model nominal IMU -> camera optical extrinsic with
+  `IMU.read_mount()` (`0x6B {01 0B}`, schema 2): optical origin in the
+  IMU/body frame and `q_imu_from_optical` xyzw. Old firmware without the query
+  returns `None`; schema 1 B->S replies are rejected. The bundled leader
+  and follower 1.3.4.13 preview images (`v1.3.4-rc13`, `f63b5c0`) now return
+  schema 2.
 - Measure overlapping Allan variance per SI axis in Python. Reject white
   noise and bias random walk fits that lack support in the measured band.
 - Track gyro bias per session with `DynamicGyroBias`. External rest

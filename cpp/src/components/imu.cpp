@@ -864,6 +864,42 @@ std::optional<ImuCapabilities> IMU::capabilities() {
     }
 }
 
+ImuMount IMU::decode_mount(const std::vector<uint8_t>& payload) {
+    ImuMount m{};
+    if (payload.size() != sizeof(m)) throw ProtocolError("IMU mount size");
+    std::memcpy(&m, payload.data(), sizeof(m));
+    if (m.schema != 2) throw ProtocolError("IMU mount schema unsupported");
+    if ((m.role != 1 && m.role != 2) || (m.side != 1 && m.side != 2) ||
+        m.axes != 1 || m.source != 1)
+        throw ProtocolError("Invalid IMU mount header");
+    for (float v : m.t_imu_optical_m)
+        if (!std::isfinite(v)) throw ProtocolError("Nonfinite IMU mount translation");
+    double norm2 = 0.0;
+    for (float v : m.q_imu_from_optical) {
+        if (!std::isfinite(v)) throw ProtocolError("Nonfinite IMU mount rotation");
+        norm2 += static_cast<double>(v) * static_cast<double>(v);
+    }
+    if (std::abs(norm2 - 1.0) > 1e-3)
+        throw ProtocolError("Invalid IMU mount rotation");
+    return m;
+}
+
+std::optional<ImuMount> IMU::read_mount() {
+    using protocol::ErrorCode;
+    try {
+        auto ack = t_.send_cmd(protocol::Cmd::ImuCalibration, {1,11}, std::chrono::milliseconds(250),
+                               bus::RetryMode::Once);
+        auto code = bus::ack_error_code(ack);
+        if (code == ErrorCode::InvalidCmd || code == ErrorCode::InvalidParam) return std::nullopt;
+        if (code != ErrorCode::Ok) throw NackError("IMU mount refused", uint8_t(code));
+        return decode_mount(ack.data);
+    } catch (const NackError& e) {
+        if (e.code() == uint8_t(ErrorCode::InvalidCmd) || e.code() == uint8_t(ErrorCode::InvalidParam))
+            return std::nullopt;
+        throw;
+    }
+}
+
 ImuPaired IMU::decode_paired(const std::vector<uint8_t>& payload) {
     ImuPaired p{};
     if (payload.size() != sizeof(p)) throw ProtocolError("IMU paired size");
