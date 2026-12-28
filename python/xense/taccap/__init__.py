@@ -35,7 +35,7 @@ from .nine_axis import NineAxisStream
 
 # ---- Versioning -------------------------------------------------------------
 # Derived, never written here. The one hand-written copy is [project].version in
-# pyproject.toml; CMake reads it into PROJECT_VERSION, version.hpp.in bakes it
+# pyproject.toml; CMake reads it into TACCAP_VERSION_STRING, version.hpp.in bakes it
 # into the extension, and we take it from there.
 #
 # This was a hand-maintained _version.py until 0.2.1, and it had drifted: the

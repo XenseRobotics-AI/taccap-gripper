@@ -28,6 +28,13 @@ string(REGEX REPLACE "^version[ \t]*=[ \t]*\"([^\"]+)\".*$" "\\1"
 unset(_taccap_version_lines)
 unset(_taccap_version_count)
 
+# Keep the PEP 440 suffix for the API. CMake project() and ELF VERSION
+# accept only the numeric release components.
+set(TACCAP_VERSION_STRING "${TACCAP_VERSION}")
+if(NOT TACCAP_VERSION_STRING MATCHES "^([0-9]+[.][0-9]+[.][0-9]+)(rc[1-9][0-9]*)?$")
+    message(FATAL_ERROR "Expected X.Y.Z or X.Y.ZrcN in pyproject.toml")
+endif()
+set(TACCAP_VERSION "${CMAKE_MATCH_1}")
 project(taccap_gripper VERSION ${TACCAP_VERSION} LANGUAGES CXX)
 
 # ==============================================================================
@@ -77,7 +84,7 @@ endif()
 # ==============================================================================
 message(STATUS "")
 message(STATUS "taccap-gripper configuration:")
-message(STATUS "  Version:           ${PROJECT_VERSION}")
+message(STATUS "  Version:           ${TACCAP_VERSION_STRING}")
 message(STATUS "  Build type:        ${CMAKE_BUILD_TYPE}")
 message(STATUS "  C++ standard:      ${CMAKE_CXX_STANDARD}")
 message(STATUS "  Python bindings:   ${TACCAP_BUILD_PYTHON}")

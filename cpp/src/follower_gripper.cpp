@@ -79,6 +79,8 @@ FollowerGripper::FollowerGripper(const Config& cfg)
                                               ack.data.size());
             fw_version_    = v;
             imu_.set_version_hint_(v);
+            motor_.confirm_stop_ = v.major == 1 && v.minor == 3 &&
+                                   v.patch == 4 && v.build >= 12;
             fw_version_str = protocol::version_string(v);
         }
     } catch (...) {}

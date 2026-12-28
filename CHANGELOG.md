@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3-rc4] - 2026-12-28
+
 ### Added
+
+- Follower firmware 1.3.4-rc12 exposes read-only stop and control-loop
+  diagnostics. Use C++ or Python `motor.control_diagnostics(age)` for current
+  transition state and up to 16 retained timing events, newest first.
 
 - Measure overlapping Allan variance per SI axis in Python. Reject white
   noise and bias random walk fits that lack support in the measured band.
@@ -106,6 +112,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   12,312,635 valid samples verified.
 
 ### Fixed
+
+- On a detected 1.3.4 build 12 or later in that line, controller shutdown
+  cancels queued targets, sends one acknowledged disable and checks fresh
+  Reset feedback. Explicit stop reports confirmation errors after cleanup.
+  Older firmware retains its original shutdown sequence.
+- Keep the historical protocol comparisons in CI. Check command 0x5F and
+  its payload together whenever present. Use `--require-motor-diag` to
+  require both on the RC12 baseline.
 
 - On excessive uncertainty, retain a valid stable bias and pause magnetic
   fusion. Reacquire after qualified rest instead of permanently losing the

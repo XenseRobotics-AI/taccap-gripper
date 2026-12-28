@@ -263,3 +263,21 @@ bash tools/timebase_test/run.sh
 ```
 
 将实际命令、退出码、原始日志、通过/失败/跳过项和环境写入本次运行证据。软件 PASS 与硬件 PASS 分开，CI 未查询时不声称 CI 通过；完整性结论必须列出尚未具备的电机型号、负载、故障场景和长期运行覆盖。
+
+## 9. v0.5.3-rc4 与 RC12 停机复核
+
+通过 `FollowerGripper` 的版本握手识别 1.3.4 系列 build ≥ 12。确认连接仍在后再调用控制器的 `stop()`。SDK 清理在途交换，直接发送 `0x31`，然后读取 `0x5F`。失能应答、控制停止、电机 Reset 的新反馈和末条目标的处理结果均须核验。出现异常时保存原始记录并检查现场，避免自动重启。旧版本仍保留原停机流程。
+
+- `motor.control_diagnostics(0)` 在 Python 返回字典，在 C++ 返回 `protocol::MotorControlDiag`。索引 0 到 15 只选择事件，当前状态始终随本次查询返回。没有记录时 `event_id` 为 0。
+- `phase` 取 0 表示切换结束，1、2、3 分别表示使能、失能、切模式中，4 表示确认超时。`raw_diag` 保留最后的 CAN 模式。检查 `running == 0`、`raw_diag & 0xf0 == 0x80` 和严格晚于命令的新反馈。仅看到 Reset 不能确认控制已经停止。
+- 独立记录 `target_seq == applied_seq`。如果存在差值，检查 `cancel_reason` 和 `cancelled_seq`，确认目标在本次停机时被取消。检查下一次使能前序号是否静止。保留严格相等的原始统计。
+- 按同一开机会话计算增量。`equal_count` 与 `late_count` 相加对应 `0x51` 超期增量。比较事件的唤醒延迟、执行时间、命令重叠和相邻 MIT 帧入队间隔。相邻入队间隔达到 4 ms 的次数与超期次数分列。
+
+MIT 与 PRIVATE 都要检查停机命令之后的 Reset。分开记录上电回零和测试窗口内的超时计数。实机报告注明电机协议，模拟反馈的结果另列。
+
+从 SDK 根目录执行协议检查。历史版本保留对应的命令、结构和常量比对。RC12 还要强制检查 `0x5F` 及其 172 字节响应。
+
+```bash
+python3 scripts/check_protocol_drift.py --require --firmware "$FW_LEGACY"
+python3 scripts/check_protocol_drift.py --require --require-motor-diag --firmware "$FW_RC12"
+```

@@ -853,6 +853,62 @@ void bind_motor(py::module_& m) {
             return self.delivery_snapshot(std::chrono::milliseconds(timeout_ms));
         }, py::arg("timeout_ms") = 100,
            "One control-stats query bracketed by host target-write counters.")
+        .def("control_diagnostics", [](Motor& self, unsigned age, unsigned timeout_ms) {
+            protocol::MotorControlDiag d;
+            {
+                py::gil_scoped_release release;
+                d = self.control_diagnostics(age, std::chrono::milliseconds(timeout_ms));
+            }
+            py::dict out;
+            out["version"] = uint8_t(d.version);
+            out["running"] = uint8_t(d.running);
+            out["phase"] = uint8_t(d.phase);
+            out["raw_diag"] = uint8_t(d.raw_diag);
+            out["transition_seq"] = uint32_t(d.transition_seq);
+            out["transition_ms"] = uint32_t(d.transition_ms);
+            out["mode_rx_ms"] = uint32_t(d.mode_rx_ms);
+            out["transition_timeouts"] = uint32_t(d.transition_timeouts);
+            out["stop_generation"] = uint32_t(d.stop_generation);
+            out["cancelled_seq"] = uint32_t(d.cancelled_seq);
+            out["cancel_reason"] = uint32_t(d.cancel_reason);
+            out["target_seq"] = uint32_t(d.target_seq);
+            out["applied_seq"] = uint32_t(d.applied_seq);
+            out["equal_count"] = uint32_t(d.equal_count);
+            out["late_count"] = uint32_t(d.late_count);
+            out["max_wake_us"] = uint32_t(d.max_wake_us);
+            out["max_lock_us"] = uint32_t(d.max_lock_us);
+            out["max_exec_us"] = uint32_t(d.max_exec_us);
+            out["max_can_gap_us"] = uint32_t(d.max_can_gap_us);
+            out["gap_4ms_count"] = uint32_t(d.gap_4ms_count);
+            out["event_count"] = uint32_t(d.event_count);
+            out["event_id"] = uint32_t(d.event_id);
+            out["loop_count"] = uint32_t(d.loop_count);
+            out["event_target"] = uint32_t(d.event_target);
+            out["event_tick"] = uint32_t(d.event_tick);
+            out["wake_us"] = uint32_t(d.wake_us);
+            out["lock_us"] = uint32_t(d.lock_us);
+            out["exec_us"] = uint32_t(d.exec_us);
+            out["finish_us"] = uint32_t(d.finish_us);
+            out["late_ticks"] = int32_t(d.late_ticks);
+            out["can_us"] = uint32_t(d.can_us);
+            out["can_gap_us"] = uint32_t(d.can_gap_us);
+            out["cmd_id"] = uint32_t(d.cmd_id);
+            out["cmd_start_us"] = uint32_t(d.cmd_start_us);
+            out["cmd_end_us"] = uint32_t(d.cmd_end_us);
+            out["cmd_overlap_us"] = uint32_t(d.cmd_overlap_us);
+            out["uart_tx_us"] = uint32_t(d.uart_tx_us);
+            out["cmd_count"] = uint32_t(d.cmd_count);
+            out["can_tx_us"] = uint32_t(d.can_tx_us);
+            out["hold_count"] = uint32_t(d.hold_count);
+            out["hold_late_count"] = uint32_t(d.hold_late_count);
+            out["sleep_enter_us"] = uint32_t(d.sleep_enter_us);
+            out["sleep_ticks"] = uint32_t(d.sleep_ticks);
+            out["can_free"] = uint32_t(d.can_free);
+            out["prev_can_gap_us"] = uint32_t(d.prev_can_gap_us);
+            out["next_can_gap_us"] = uint32_t(d.next_can_gap_us);
+            return out;
+        }, py::arg("age") = 0, py::arg("timeout_ms") = 100,
+           "RC12 stop status and a retained control timing event. Age 0 is newest.")
         .def("control_stats", [](Motor& self, unsigned timeout_ms) {
             py::gil_scoped_release g;
             return self.control_stats(std::chrono::milliseconds(timeout_ms));

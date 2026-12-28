@@ -342,6 +342,57 @@ TEST(FollowerExchangePty, ForcePositionControllerRunsUnmodifiedOverTheExchange) 
     g->stop_streaming();
 }
 
+TEST(FollowerExchangePty, RC12ControllerStopConfirmsFreshResetWithoutTrailingZero) {
+    Pty pty;
+    ASSERT_GE(pty.master(), 0);
+    FakeFollower fw(pty, 1, 3, 4, 12);
+    fw.stop_case = 1;
+    auto g = open_follower(pty);
+    g->start_exchange(100);
+    tx::ForcePositionController c(*g, tx::ForcePositionConfig{});
+    c.start();
+    ASSERT_TRUE(wait_for([&] { return fw.exchange_targets() >= 10; }, 2 * kSecond));
+    c.stop();
+    auto targets = fw.exchange_targets();
+    EXPECT_EQ(fw.submit_count(), 0u);
+    EXPECT_EQ(fw.disable_count(), 1u);
+    EXPECT_GE(fw.diag_reads.load(), 3u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(fw.exchange_targets(), targets);
+    g->stop_streaming();
+}
+
+TEST(FollowerExchangePty, RC12PrivateStopRequiresEpochAndPostCommandFeedback) {
+    Pty pty;
+    ASSERT_GE(pty.master(), 0);
+    FakeFollower fw(pty, 1, 3, 4, 12);
+    auto g = open_follower(pty);
+    fw.stop_case = 9;
+    EXPECT_NO_THROW(g->motor().disable());
+    EXPECT_GE(fw.diag_reads.load(), 2u);
+    fw.stop_case = 8;
+    EXPECT_THROW(g->motor().disable(), tx::TimeoutError);
+    EXPECT_EQ(fw.disable_count(), 2u);
+    EXPECT_EQ(fw.submit_count(), 0u);
+}
+
+TEST(FollowerExchangePty, RC12RejectsUnconfirmedStopsAndAcceptsExplicitCancellation) {
+    Pty pty;
+    ASSERT_GE(pty.master(), 0);
+    FakeFollower fw(pty, 1, 3, 4, 12);
+    auto g = open_follower(pty);
+    for (auto i : {2,3,5,7}) {
+        fw.stop_case = i;
+        EXPECT_THROW(g->motor().disable(), tx::TimeoutError);
+    }
+    fw.stop_case = 4;
+    EXPECT_NO_THROW(g->motor().disable());
+    fw.stop_case = 6;
+    EXPECT_THROW(g->motor().disable(), tx::ProtocolError);
+    EXPECT_THROW(g->motor().control_diagnostics(16), std::out_of_range);
+    EXPECT_EQ(fw.submit_count(), 0u);
+}
+
 TEST(FollowerExchangePty, WaitingForTheLinkCountsAgainstTheRequestTimeout) {
     Pty pty;
     ASSERT_GE(pty.master(), 0);

@@ -96,6 +96,9 @@ public:
         return last_submit_;
     }
     unsigned submit_count() const { return submits_.load(); }
+    // 0 Normal, 1 delayed Reset, 2 no Reset, 3 unresolved sequence, 4 cancelled,
+    // 5 stale Reset in the same ms, 6 malformed version, 7 lost disable ACK.
+    std::atomic<unsigned> stop_case{0}, diag_reads{0};
     unsigned disable_count() const { return disables_.load(); }
     void set_imu_supported(bool on) { imu_supported_.store(on); }
     void set_imu_v2_supported(bool on) { imu_v2_supported_.store(on); imu_supported_.store(on); }
@@ -409,8 +412,31 @@ private:
             case tp::Cmd::MotorEnable:
                 pty_.send_response(f.seq, f.cmd, {});
                 return;
+            case tp::Cmd::GetMotorControlDiag: {
+                tp::MotorControlDiag d{};
+                d.version = stop_case == 6 ? 2 : 1;
+                d.raw_diag = 0x8d;
+                d.stop_generation = d.transition_seq = disables_.load();
+                d.transition_ms = UINT32_MAX;
+                d.mode_rx_ms = stop_case == 5 ? UINT32_MAX : 1;
+                d.target_seq = d.applied_seq = 100;
+                // PRIVATE must also provide a real stop epoch and a fresh RX.
+                if (stop_case == 8) d.transition_seq = 0;
+                if (stop_case == 9) {
+                    d.transition_ms = 123;
+                    d.mode_rx_ms = diag_reads.load() ? 124 : 123;
+                }
+                if (stop_case == 3 || stop_case == 4) d.applied_seq--;
+                if (stop_case == 4) { d.cancelled_seq = 100; d.cancel_reason = 1; }
+                auto n = ++diag_reads;
+                if (stop_case == 1 && n < 3) { d.phase = 2; d.raw_diag = 0xcd; }
+                if (stop_case == 2) { d.phase = 4; d.raw_diag = 0xcd; }
+                pty_.send_response(f.seq, f.cmd, pod_bytes(&d, sizeof(d)));
+                return;
+            }
             case tp::Cmd::MotorDisable:
                 ++disables_;
+                if (stop_case == 7) return;
                 pty_.send_response(f.seq, f.cmd, {});
                 return;
             case tp::Cmd::MotorSetStartupLimitTorque:

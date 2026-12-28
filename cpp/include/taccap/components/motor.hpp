@@ -498,6 +498,9 @@ public:
         std::chrono::milliseconds timeout = std::chrono::milliseconds{100});
     bus::Transport::TargetWrites target_writes() { return t_.target_writes(); }
 
+    // 0x5F, RC12. Current stop/feedback plus a retained event (0 newest).
+    protocol::MotorControlDiag control_diagnostics(
+        unsigned age = 0, std::chrono::milliseconds timeout = std::chrono::milliseconds{100});
     protocol::MotorControlStats control_stats(                 // Cmd 0x51
         std::chrono::milliseconds timeout = std::chrono::milliseconds{100});
 
@@ -543,6 +546,7 @@ private:
     void set_target_router_(TargetRouter router);
     void submit_(protocol::Cmd cmd, std::vector<uint8_t> payload);
     bus::Transport& t_;
+    bool confirm_stop_ = false; // set once during the follower handshake
     std::mutex router_mu_;
     std::shared_ptr<const TargetRouter> router_;
 };

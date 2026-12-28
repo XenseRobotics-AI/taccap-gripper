@@ -5,10 +5,12 @@
 #include <taccap/error.hpp>
 #include <taccap/protocol/codec.hpp>
 
+#include <cerrno>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace xense::taccap {
 
@@ -73,7 +75,7 @@ void Motor::disable_(const float* stop_pos) {
     // target sent afterwards would restart the firmware control loop.
     std::lock_guard<std::mutex> lk(router_mu_);
     if (router_) router_->cancel();
-    if (stop_pos) {
+    if (stop_pos && !confirm_stop_) {
         // Controller shutdown only. Write its last zero directly under the
         // transport's half-duplex turn so it cannot be queued or retried.
         try {
@@ -84,6 +86,24 @@ void Motor::disable_(const float* stop_pos) {
         }
     }
     send_or_throw(t_, protocol::Cmd::MotorDisable, {}, "disable");
+    if (!confirm_stop_) return;
+
+    // 0x31 ACK means enqueued. Require fresh Reset feedback and the actual
+    // disposition of the last target. Never replay a target to close a gap.
+    using namespace std::chrono;
+    const auto until = steady_clock::now() + milliseconds(180);
+    while (steady_clock::now() < until) {
+        auto state = control_diagnostics(0, milliseconds(50));
+        const bool reset = (state.raw_diag & 0xf0U) == protocol::MotorMonitorDiag::ModeValid;
+        const bool fresh = int32_t(state.mode_rx_ms - state.transition_ms) > 0;
+        const bool retired = state.target_seq == state.applied_seq ||
+            (state.cancel_reason && state.cancelled_seq == state.target_seq);
+        if (state.phase == 0 && !state.running && reset && fresh && retired &&
+            state.stop_generation && state.transition_seq) return;
+        if (state.phase == 4) break;
+        std::this_thread::sleep_for(milliseconds(4));
+    }
+    throw TimeoutError("Motor::disable: no confirmed Reset after stop barrier (0x5F)", ETIMEDOUT);
 }
 void Motor::clear_fault()  { send_or_throw(t_, protocol::Cmd::MotorClearFault, {}, "clear_fault"); }
 
@@ -469,6 +489,19 @@ MotorDeliverySnapshot Motor::delivery_snapshot(std::chrono::milliseconds timeout
     out.before = t_.target_writes();
     out.firmware = control_stats(timeout);
     out.after = t_.target_writes();
+    return out;
+}
+
+protocol::MotorControlDiag Motor::control_diagnostics(unsigned age, std::chrono::milliseconds timeout) {
+    if (age >= 16) throw std::out_of_range("diagnostic age must be 0..15");
+    auto ack = t_.send_cmd(protocol::Cmd::GetMotorControlDiag, {uint8_t(age)}, timeout);
+    if (ack.is_nack)
+        throw ProtocolError(std::string("Motor::control_diagnostics NACK: ") +
+                            protocol::to_string(ack.error_code));
+    protocol::MotorControlDiag out{};
+    if (ack.data.size() != sizeof(out) || ack.data[0] != 1)
+        throw ProtocolError("Motor::control_diagnostics invalid length/version");
+    std::memcpy(&out, ack.data.data(), sizeof(out));
     return out;
 }
 

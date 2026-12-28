@@ -78,6 +78,6 @@ def test_cmake_does_not_hard_code_the_version():
 
 
 @pytest.mark.parametrize("attr", ["__version__"])
-def test_version_is_a_three_part_string(attr):
+def test_version_has_three_parts_and_optional_rc(attr):
     value = getattr(t, attr)
-    assert re.fullmatch(r"\d+\.\d+\.\d+", value), value
+    assert re.fullmatch(r"\d+\.\d+\.\d+(?:rc[1-9]\d*)?", value), value
