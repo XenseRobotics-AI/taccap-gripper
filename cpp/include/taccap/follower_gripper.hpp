@@ -32,6 +32,7 @@
 #pragma once
 
 #include <taccap/bus/transport.hpp>
+#include <taccap/exchange_diagnostics.hpp>
 #include <taccap/components/calibration.hpp>
 #include <taccap/components/diagnostics.hpp>
 #include <taccap/components/device.hpp>
@@ -545,14 +546,25 @@ public:
     // the same frames as with start_streaming(); is_streaming() is true and
     // stop_streaming() ends the exchange. At <=100 Hz IMU, exchange_hz=0 means
     // max(motor_hz, imu_hz, 1). Above 100 it is min(500, max(motor_hz,
-    // ceil(imu_hz*4/9))). Explicit rates must satisfy 3*exchange_hz >= imu_hz
-    // at high rates, because 0x5D still carries at most three IMU packets.
+    // ceil(imu_hz*4/9))). Explicit high rates require capacity*exchange_hz
+    // >= imu_hz. Negotiated capacity is 3 for V1, 6 for V2.
     // Firmware without the polled mode NACKs: ProtocolError, and
     // nothing is left running.
     void start_exchange(unsigned motor_hz = 100, unsigned imu_hz = 0,
                         unsigned exchange_hz = 0);
+    // Native V2 FIFO, hardware divisor 1..11. Register callbacks first.
+    // No fallback. finish seals the last batch, drains and verifies it,
+    // then stops. stop_streaming() alone aborts without validating.
+    // Prefer V3 counts on capable firmware. The strict variant refuses legacy data.
+    protocol::NativeImuStatus start_native_imu(unsigned divisor = 1, unsigned motor_hz = 100);
+    protocol::NativeImuStatus start_native_imu_v3(unsigned divisor = 1, unsigned motor_hz = 100);
+    protocol::NativeImuStatus start_configured_imu_v3(const ImuProfile& profile,
+        unsigned divisor = 1, unsigned motor_hz = 100);
+    protocol::NativeImuStatus native_imu_status();
+    protocol::NativeImuStatus finish_native_imu(unsigned timeout_ms = 2000);
     bool is_exchanging() const noexcept { return exchange_ != nullptr; }
     ExchangeStats exchange_stats() const;
+    ExchangeDiagnostics exchange_diagnostics() const;
 
     const Config& config() const noexcept { return cfg_; }
 
@@ -593,6 +605,8 @@ private:
     bool                            streaming_ = false;
     uint16_t                        streaming_sources_ = 0;
     std::shared_ptr<detail::FollowerExchange> exchange_;
+    protocol::NativeImuStatus start_native_imu_(unsigned divisor, unsigned motor_hz, bool require_v3, const ImuProfile* profile = nullptr);
+    void start_exchange_(unsigned motor_hz, unsigned imu_hz, unsigned exchange_hz, unsigned divisor);
     void stop_exchange_() noexcept;
     GripperPosition                 pos_map_;             // raw<->position, cached
     bool                            pos_map_loaded_ = false;

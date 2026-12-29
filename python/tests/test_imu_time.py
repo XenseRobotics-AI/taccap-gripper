@@ -1,4 +1,4 @@
-"""Native V2 timestamp width and boot identity survive the Python boundary."""
+"""Native V2 timestamps and full-scale V3 values survive the Python boundary."""
 
 import os
 import pty
@@ -31,7 +31,7 @@ def test_native_64bit_time_and_boot_session_over_pty():
                     elif frame.cmd == t.Cmd.TimeSession:
                         assert len(frame.payload) == 8
                         payload = struct.pack("<QQ", capture, 123)
-                    elif frame.cmd == t.Cmd.GetImuV2:
+                    elif frame.cmd in (t.Cmd.GetImuV2, t.Cmd.GetImuV3):
                         raw = struct.pack(
                             "<IH10hH",
                             capture & 0xFFFFFFFF,
@@ -49,6 +49,10 @@ def test_native_64bit_time_and_boot_session_over_pty():
                             7,
                         )
                         payload = raw + struct.pack("<QQ", capture, 123)
+                        if frame.cmd == t.Cmd.GetImuV3:
+                            payload += struct.pack(
+                                "<6hBB", 0, 0, 4096, -8192, 0, 16384, 2, 3
+                            )
                     os.write(
                         master,
                         t.pack_frame(
@@ -73,6 +77,11 @@ def test_native_64bit_time_and_boot_session_over_pty():
         assert sample.timestamp_is_64bit and sample.timestamp_valid
         assert not sample.timestamp_discontinuity
         assert abs(sample.accel_mps2[2] - 9.80665) < 0.0001
+        full = gripper.imu.read_once_v3(timeout_ms=500)
+        assert full.mcu_timestamp_us == capture and full.boot_session_id == 123
+        assert full.accel_raw == [0, 0, 4096] and full.gyro_raw == [-8192, 0, 16384]
+        assert (full.accel_fs, full.gyro_fs, full.saturation_mask) == (2, 3, 0)
+        assert abs(full.gyro_radps[2] - 17.45329252) < 0.00001
     finally:
         if gripper is not None:
             gripper.close()

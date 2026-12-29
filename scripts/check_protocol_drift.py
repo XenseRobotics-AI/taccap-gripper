@@ -53,6 +53,7 @@ DEFAULT_FIRMWARE = REPO / "third_party" / "firmware" / "tc-gu-01"
 # Title-case conversion does not already produce the right name. Keep this as
 # short as possible: every entry is a place the two sides disagree on wording.
 NAME_ALIASES = {
+    "ImuTransaction": "ImuCalibration",
     "LenMismatch": "LengthMismatch",
 }
 
@@ -63,6 +64,20 @@ STRUCT_MAP = {
     "firmware_version_t": "FirmwareVersion",
     "sn_info_t": "SnInfo",
     "imu_data_packet_t": "ImuData",
+    "imu_data_v3_t": "ImuDataV3",
+    "imu_profile_snapshot_t": "ImuProfileSnapshot",
+    "imu_mag_request_t": "MagRequest",
+    "imu_mag_header_t": "MagHeader",
+    "imu_mag_record_t": "MagRecord",
+    "native_imu_status_t": "NativeImuStatus",
+    "imu_ag_startup_t": "ImuAgStartup",
+    "imu_mag_io_t": "ImuMagIo",
+    "imu_mag_startup_t": "ImuMagStartup",
+    "imu_mag_trace_t": "ImuMagTrace",
+    "imu_guard_trace_t": "ImuGuardTrace",
+    "imu_pair_trace_t": "ImuPairTrace",
+    "imu_capture_trace_t": "ImuCaptureTrace",
+    "native_imu_trace_t": "NativeImuTrace",
     "imu_config_t": "ImuConfig",
     "imu_mag_cal_t": "ImuMagCal",
     "encoder_data_packet_t": "EncoderData",
@@ -91,6 +106,7 @@ STRUCT_MAP = {
     "stream_config_t": "StreamConfig",
     "exchange_request_header_t": "ExchangeRequestHeader",
     "exchange_response_header_t": "ExchangeResponseHeader",
+    "exchange_diagnostics_t": "ExchangeDiagnosticsWire",
     "leader_exchange_request_t": "LeaderExchangeRequest",
     "leader_exchange_response_header_t": "LeaderExchangeResponseHeader",
     "key_status_payload_t": "KeyStatusPayload",
@@ -125,6 +141,165 @@ WIRE_SIZE_MACRO = {
 # firmware that lacks a listed macro fails the probe build, which is the point:
 # the SDK then speaks an op the firmware does not define.
 CONSTANT_MAP = [
+    ("IMU_MAG_CAPACITY", "tp::MAG_CAPACITY"),
+    ("IMU_MAG_PAGE", "tp::MAG_PAGE_SIZE"),
+    *[
+        (f"offsetof({fw}, {field})", f"offsetof(tp::{sdk}, {field})")
+        for fw, sdk, fields in (
+            ("imu_mag_request_t", "MagRequest", "generation cursor session"),
+            (
+                "imu_mag_header_t",
+                "MagHeader",
+                "version count flags divisor generation session poll_us latest_us published first "
+                "observations dor hofl bus_errors incomplete polls age_count age_over_20ms "
+                "max_age_us mode slv0_ctrl delay_ctrl status",
+            ),
+            ("imu_mag_record_t", "MagRecord", "time_us raw status reserved"),
+        )
+        for field in fields.split()
+    ],
+    ("EXCHANGE_VERSION", "tp::EXCHANGE_VERSION"),
+    ("EXCHANGE_VERSION_V2", "tp::EXCHANGE_VERSION_V2"),
+    ("EXCHANGE_IMU_MAX", "tp::EXCHANGE_IMU_MAX"),
+    ("EXCHANGE_IMU_MAX_V2", "tp::EXCHANGE_IMU_MAX_V2"),
+    ("EXCHANGE_FLAG_TELEMETRY", "tp::ExchangeFlag::Telemetry"),
+    ("EXCHANGE_FLAG_OMIT_MOTOR", "tp::ExchangeFlag::OmitMotor"),
+    ("EXCHANGE_RESP_MOTOR", "tp::ExchangeRespFlag::Motor"),
+    ("EXCHANGE_RESP_ALERT", "tp::ExchangeRespFlag::Alert"),
+    *[
+        (
+            f"offsetof(exchange_diagnostics_t, {field})",
+            f"offsetof(tp::ExchangeDiagnosticsWire, {field})",
+        )
+        for field in ("pending", "high_water", "prepare_us")
+    ],
+    ("STREAM_SRC_IMU_V3", "tp::StreamSrc::ImuV3"),
+    ("sizeof(imu_profile_start_t)", "sizeof(tp::StreamConfig) + 5"),
+    ("offsetof(imu_profile_start_t, version)", "sizeof(tp::StreamConfig)"),
+    ("IMU_DLPF_AUTO", "255"),
+    *[
+        (
+            f"offsetof(imu_profile_start_t, profile) + offsetof(imu_profile_t, {field})",
+            f"sizeof(tp::StreamConfig) + {index}",
+        )
+        for index, field in enumerate(
+            ("accel_fs", "gyro_fs", "accel_dlpf", "gyro_dlpf"), 1
+        )
+    ],
+    *[
+        (
+            f"offsetof(imu_profile_snapshot_t, {field})",
+            f"offsetof(tp::ImuProfileSnapshot, {field})",
+        )
+        for field in (
+            "version divisor accel_cfg gyro_cfg generation session sample_us mag_us "
+            "mag_raw mag_status reserved mag_ut"
+        ).split()
+    ],
+    *[
+        (f"offsetof(imu_data_v3_t, {field})", f"offsetof(tp::ImuDataV3, {field})")
+        for field in ("accel_raw", "gyro_raw", "accel_fs", "gyro_fs")
+    ],
+    *[
+        (
+            f"offsetof(native_imu_trace_t, {field})",
+            f"offsetof(tp::NativeImuTrace, {field})",
+        )
+        for field in (
+            "generation",
+            "session",
+            "build_id",
+            "accel_cfg",
+            "offset_words",
+            "period_q8",
+            "drdy_missed",
+            "temperature_age_us",
+            "queue_pending",
+        )
+    ],
+    *[
+        (
+            f"offsetof(imu_capture_trace_t, {field})",
+            f"offsetof(tp::ImuCaptureTrace, {field})",
+        )
+        for field in (
+            "version source flags generation session edges paired overcaptures dma_errors "
+            "overruns time_errors pair_errors peak_pending max_age_us arms"
+        ).split()
+    ],
+    *[
+        (
+            f"offsetof(imu_pair_trace_t, {field})",
+            f"offsetof(tp::ImuPairTrace, {field})",
+        )
+        for field in (
+            "version first_error flags generation session waits recovered early late after_count "
+            "extra missing stalled gap_slots max_dt_us prior_us edge_us next_us count_us "
+            "records before after cursor ccr raw_edge count_span_us index"
+        ).split()
+    ],
+    *[
+        (
+            f"offsetof(imu_guard_trace_t, {field})",
+            f"offsetof(tp::ImuGuardTrace, {field})",
+        )
+        for field in "version source flags generation session checks sweeps edge_faults bank reg expected actual fault_us mag_ambiguous mag_fifo mag_pending config_fault reserved".split()
+    ],
+    *[
+        (f"offsetof(imu_mag_trace_t, {field})", f"offsetof(tp::ImuMagTrace, {field})")
+        for field in (
+            "version path flags generation session start_us first_fault_us window_us previous_us "
+            "request_us first_sample_us max_poll_gap_us max_request_us records flush_reads "
+            "flush_status first_reason first_status window_reason flush_elapsed_us max_records "
+            "window_status pending_status"
+        ).split()
+    ],
+    *[
+        (f"offsetof(imu_ag_startup_t, {field})", f"offsetof(tp::ImuAgStartup, {field})")
+        for field in (
+            "version state flags generation session start_us ready_us first_fault_us "
+            "recovery_us discarded fifo_errors warmup records edges duplicates "
+            "attempts first_reason last_reason reserved"
+        ).split()
+    ],
+    *[
+        (
+            f"offsetof(imu_mag_startup_t, {field})",
+            f"offsetof(tp::ImuMagStartup, {field})",
+        )
+        for field in (
+            "version path flags generation session start_us clear_us ready_us failed_us "
+            "startup_polls dor_polls dor_events dor_recoveries live_events live_recoveries "
+            "state reason startup_status retries"
+        ).split()
+    ],
+    *[
+        (f"offsetof(imu_mag_io_t, {field})", f"offsetof(tp::ImuMagIo, {field})")
+        for field in (
+            "version path flags generation session begin_us "
+            "mode_us flush_us event_us full_reads empty_reads accepted "
+            "detail step checks writes mst_status slv4_ctrl "
+            "slv4_di slv4_reg st1 st2 slv0_ctrl mode "
+            "first_mode second_mode cross_mode who poll_status valid "
+            "divisor reserved "
+        ).split()
+    ],
+    # 0x1A Native IMU v1. Include offsets to catch same-size field changes.
+    ("IMU_NATIVE_FLAG", "tp::NATIVE_IMU_FLAG"),
+    ("IMU_NATIVE_MAX_DIVISOR", "tp::NATIVE_IMU_MAX_DIVISOR"),
+    ("IMU_NATIVE_READY", "tp::NativeImuFlag::Ready"),
+    ("IMU_NATIVE_SEALED", "tp::NativeImuFlag::Sealed"),
+    ("IMU_NATIVE_FAULT", "tp::NativeImuFlag::Fault"),
+    *[
+        (
+            f"offsetof(native_imu_status_t, {field})",
+            f"offsetof(tp::NativeImuStatus, {field})",
+        )
+        for field in (
+            "version divisor flags generation valid_records published warmup read_errors "
+            "fifo_overflows queue_drops first_seq last_seq first_us last_us session"
+        ).split()
+    ],
     # 0x2B CameraFisheyeCal -- legacy (V2.0) ops and lengths.
     ("CAMERA_FISHEYE_CAL_OP_READ", "(unsigned)tp::CalOp::Read"),
     ("CAMERA_FISHEYE_CAL_OP_WRITE", "(unsigned)tp::CalOp::Write"),
@@ -248,9 +423,39 @@ def _emit_sizes(
     return sizes, None
 
 
+def repeat_supported(firmware: Path) -> bool:
+    # 0x1A/12 is optional. Old V3 releases have no corresponding wire type.
+    header = firmware / "App" / "drivers" / "imu_rate.h"
+    return header.is_file() and "imu_repeat_trace_t" in header.read_text()
+
+
+def struct_map(firmware: Path):
+    if repeat_supported(firmware):
+        return {**STRUCT_MAP, "imu_repeat_trace_t": "ImuRepeatTrace"}
+    return STRUCT_MAP
+
+
+def constant_map(firmware: Path):
+    if not repeat_supported(firmware):
+        return CONSTANT_MAP
+    fields = (
+        "version reason flags generation session fault_us warning_us records "
+        "duplicates warnings equal_mask window_records window_duplicates max_run "
+        "fifo_records pending_edges divisor warning_records warning_duplicates"
+    )
+    return [
+        *CONSTANT_MAP,
+        *[
+            (f"offsetof(imu_repeat_trace_t, {k})", f"offsetof(tp::ImuRepeatTrace, {k})")
+            for k in fields.split()
+        ],
+    ]
+
+
 def check_sizes(firmware: Path, cc: str, cxx: str) -> list[str]:
     """Compare sizeof() for every STRUCT_MAP pair, as the compiler sees it."""
-    c_names = sorted(STRUCT_MAP)
+    structs = struct_map(firmware)
+    c_names = sorted(structs)
 
     def fw_expr(name: str) -> str:
         macro = WIRE_SIZE_MACRO.get(name)
@@ -269,7 +474,7 @@ def check_sizes(firmware: Path, cc: str, cxx: str) -> list[str]:
             "int main() {",
         ]
         + [
-            f'  std::printf("{STRUCT_MAP[n]}=%zu\\n", sizeof(tp::{STRUCT_MAP[n]}));'
+            f'  std::printf("{structs[n]}=%zu\\n", sizeof(tp::{structs[n]}));'
             for n in c_names
         ]
         + ["  return 0;", "}", ""]
@@ -302,23 +507,29 @@ def check_sizes(firmware: Path, cc: str, cxx: str) -> list[str]:
 
     errors = []
     for n in c_names:
-        if fw_sizes[n] == sdk_sizes[STRUCT_MAP[n]]:
+        if fw_sizes[n] == sdk_sizes[structs[n]]:
             continue
         via = f" ({WIRE_SIZE_MACRO[n]})" if n in WIRE_SIZE_MACRO else ""
         errors.append(
             f"wire size mismatch: firmware {n}{via} = {fw_sizes[n]} B, "
-            f"SDK {STRUCT_MAP[n]} = {sdk_sizes[STRUCT_MAP[n]]} B"
+            f"SDK {structs[n]} = {sdk_sizes[structs[n]]} B"
         )
     return errors
 
 
 def check_constants(firmware: Path, cc: str, cxx: str) -> list[str]:
     """Compare every CONSTANT_MAP row's value, as the compiler sees it."""
+    constants = constant_map(firmware)
     c_src = "\n".join(
-        ["#include <stdio.h>", '#include "protocol_data.h"', "int main(void) {"]
+        [
+            "#include <stddef.h>",
+            "#include <stdio.h>",
+            '#include "protocol_data.h"',
+            "int main(void) {",
+        ]
         + [
             f'  printf("c{i}=%lu\\n", (unsigned long)({fw}));'
-            for i, (fw, _) in enumerate(CONSTANT_MAP)
+            for i, (fw, _) in enumerate(constants)
         ]
         + ["  return 0;", "}", ""]
     )
@@ -331,7 +542,7 @@ def check_constants(firmware: Path, cc: str, cxx: str) -> list[str]:
         ]
         + [
             f'  std::printf("c{i}=%lu\\n", (unsigned long)({sdk}));'
-            for i, (_, sdk) in enumerate(CONSTANT_MAP)
+            for i, (_, sdk) in enumerate(constants)
         ]
         + ["  return 0;", "}", ""]
     )
@@ -360,7 +571,7 @@ def check_constants(firmware: Path, cc: str, cxx: str) -> list[str]:
         if err:
             return [err.replace("STRUCT_MAP", "CONSTANT_MAP")]
     errors = []
-    for i, (label, sdk) in enumerate(CONSTANT_MAP):
+    for i, (label, sdk) in enumerate(constants):
         fw, have = fw_vals[f"c{i}"], sdk_vals[f"c{i}"]
         if fw != have:
             errors.append(
@@ -463,11 +674,11 @@ def main() -> int:
     errors += compare_tables("stop reason", fw_stops, sdk_stops)
 
     print(
-        f"payloads:    {len(STRUCT_MAP)} structs size-checked ({args.cc} / {args.cxx})"
+        f"payloads:    {len(struct_map(fw_dir))} structs size-checked ({args.cc} / {args.cxx})"
     )
     errors += check_sizes(fw_dir, args.cc, args.cxx)
 
-    print(f"constants:   {len(CONSTANT_MAP)} wire constants compared")
+    print(f"constants:   {len(constant_map(fw_dir))} wire constants compared")
     errors += check_constants(fw_dir, args.cc, args.cxx)
 
     print()

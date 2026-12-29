@@ -230,9 +230,9 @@ TEST(ImuMagCalEnd2End, WireBytesMatchInputs) {
 
     std::array<float, 3> hard = {1.0f, 2.0f, 3.0f};
     std::array<float, 9> soft = {
-        0.1f, 0.2f, 0.3f,
-        0.4f, 0.5f, 0.6f,
-        0.7f, 0.8f, 0.9f,
+        1.1f, 0.2f, 0.3f,
+        0.4f, 1.5f, 0.6f,
+        0.7f, 0.8f, 1.9f,
     };
     imu.set_mag_calibration(hard, soft);
     fw.join();

@@ -75,7 +75,12 @@ AckResponse Transport::send_cmd(protocol::Cmd cmd,
         reserved_seqs_[seq] = false;
         reserved = false;
     };
-    const unsigned max_retries = retry == RetryMode::Once ? 0u : cfg_.max_retries;
+    unsigned max_retries = retry == RetryMode::Once ? 0u : cfg_.max_retries;
+    // Readout of the polled leader queue consumes the batch. Only an
+    // identical 0x5E while we retain the half-duplex turn can replay it.
+    if (!max_retries && cfg_.retry_leader_exchange && cmd == protocol::Cmd::LeaderExchange &&
+        retry == RetryMode::SameSeq && half_duplex_.load())
+        max_retries = 1;
     // A SameSeq retry is only safe if nothing else reaches the device between
     // the attempts: the firmware keeps ONE cached reply (for the last frame it
     // received) and replays it for a byte-identical repeat. Let another command

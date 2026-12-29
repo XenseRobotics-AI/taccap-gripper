@@ -5,8 +5,8 @@ part of this SDK.
 
 | Image | Role | Version | Protocol | Size | CRC32 |
 | --- | --- | --- | --- | --- | --- |
-| `tc-gu-01-master-1.3.3.bin` | leader (SN ends **`m`**) | **1.3.3** | V2.12 | 132,228 B | `0x013d263c` |
-| `tc-gu-01-slave-1.3.3.bin` | follower (SN ends **`s`**) | **1.3.3** | V2.12 | 188,856 B | `0x6fd44057` |
+| `tc-gu-01-master-1.3.5.bin` | leader (SN ends **`m`**) | **1.3.5** | V2.12 | 169,160 B | `0x033affda` |
+| `tc-gu-01-slave-1.3.5.bin` | follower (SN ends **`s`**) | **1.3.5** | V2.12 | 226,532 B | `0xf933516d` |
 
 The follower's RobStride motor runs its own firmware; its images are listed
 under `motors` in the manifest (see [Motor firmware](#motor-firmware)):
@@ -19,9 +19,24 @@ Only the current release is kept here; older images are in git history.
 [`manifest.json`](manifest.json) carries the same data machine-readably —
 `ota_update.py` picks the file through it and verifies the image by CRC32.
 
-Leader and follower firmware are **versioned independently** (1.3.3 happens to be
+Leader and follower firmware are **versioned independently** (1.3.5.0 happens to be
 shared); different numbers on the two halves of a pair are normal. The SDK refuses to drive a follower
 below **1.2.5**.
+
+> **1.3.5** (official release, `v1.3.5` tag commit `eb15173`; SHA-256 leader `bd7b1862…`,
+> follower `8ad9f418…`) reports `1.3.5.0`. This is the 1.3.5 build after the tag was moved: the
+> 1.3.5 released on 2026-12-29 with `db5465d` used the native IMU MCU grid and was withdrawn.
+> Native FIFO now publishes every chip sample with the sample's own timestamp; the MCU
+> 1125/divisor grid is gone. The grid skipped ticks on slow chips and dropped records on fast
+> chips, leaving adjacent timestamps up to two periods apart while `seq` stayed contiguous, so
+> collectors that count missing samples by a 1.5-period gap falsely reported `imu_lost_samples`.
+> The native rate follows the chip ODR (about 1120–1136 Hz); channel metadata `rate_hz` stays
+> the nominal value. Every raw sample is published once, never repeated or interpolated.
+> Both images' `0x6B {01 0B}` query returns schema 2 nominal `t_imu_optical` (optical origin in
+> the IMU/body frame) and `q_imu_from_optical` (xyzw, Rz(-90°)). The version was raised from
+> 1.3.4.0 to 1.3.5.0 because collectors gate body-axis IMU handling on firmware >= 1.3.4.6 and
+> would otherwise misclassify 1.3.4.0 as chip-axis firmware. TIM1 capture build. Requires SDK
+> 0.5.4 or newer (SDK 0.5.3 also reads these images).
 
 > **1.3.3** (tc-gu-01 `release/1.3.3` `c476cc4`, PR #39 / tag `v1.3.3`; SHA-256 leader `33c045eb…`,
 > follower `840d1ec9…`) fixes the 1125 Hz IMU sampling gaps: the ~9 ms gap after every stream start
@@ -75,8 +90,8 @@ To verify an image file before flashing:
 
 ```bash
 python -c "from xense.taccap import crc32_iso_hdlc
-print(hex(crc32_iso_hdlc(open('firmware/tc-gu-01-master-1.3.3.bin','rb').read())))"
-# -> 0x350393b5
+print(hex(crc32_iso_hdlc(open('firmware/tc-gu-01-master-1.3.5.bin','rb').read())))"
+# -> 0x033affda
 ```
 
 ### Power-cycle after every flash

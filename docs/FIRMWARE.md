@@ -15,10 +15,10 @@ V2，并只发送新缓存样本；旧固件请求 1000 Hz 不代表 1000 Hz 独
 
 高频 IMU 候选 SDK（基于正式版 0.4.6 与力位控制修改，未定版本号）将现有 `imu_hz` 范围扩大至 1..1125，
 >100 需要固件 1.3.1 或更高（主从同号；1.3.0-rc2 起的候选版也支持；1.3.1 起按 MCU 时钟精确交付请求频率），最高档位在真机验收前为 experimental。命令、28/44 B 包、
-0x5D 每批最多 3 样本、0x5E 记录、单位和时间字段不变；旧固件的高频 NACK 明确报错，
+0x5D V1 每批最多 3 样本，开发扩展 V2 最多 6 样本。0x5E 记录、单位和时间字段不变。旧固件的高频开流 NACK 明确报错，
 不静默回退频率。<=100 默认行为和电机状态/控制器最高 100 Hz 不变。
 从爪高频默认交换率为 `min(500, max(motor_hz, ceil(imu_hz*4/9)))`；
-显式率须满足 `3*exchange_hz >= imu_hz`。主爪保留最高 200 Hz 默认交换率，
+显式率须满足 `单包容量 × exchange_hz ≥ imu_hz`，参见[交换能力探测](NATIVE_IMU.md)。主爪保留最高 200 Hz 默认交换率，
 利用原 504 B 记录批量接收；显式交换率仍最高 500 Hz。
 已发货夹爪大多保留 CH342 控制串口下拉电阻，主机下发与主动上报重叠会撞坏帧，高频必须用
 `start_exchange()`；只有拆掉该电阻的新硬件才适合高频 `start_streaming()`。协议无硬件版本字段，
@@ -56,9 +56,11 @@ V2 使用 source_mask=0x0020，保持电机与编码器 source 位和速率不�
 旧 DWT 固件仍会再次回退，根治需要升级固件。旧包无法排除所有重启歧义。
 `IMU::decode` 是无状态解码；`read_once` 与每个 `on_data` 订阅分别维护时间线。
 
-`on_data` 现在过滤连续字节完全相同的 IMU DATA 载荷，减少缓存重复引起的重复积分；
+`on_data` 过滤与上一条连续字节完全相同的 IMU DATA 载荷，减少缓存重复引起的重复积分；
+载荷包含序号、时标与会话，因此静止时六轴数值相同但序号/时标更新的帧不会被去重。
+原生 V3 的 `on_data_v3` 不做载荷去重（固件保证同一原始样本不重复发射）。
 原始传输订阅与 `read_once` 不过滤。多个订阅者各自保有去重及时间线状态。
-回调频率因此可能由约 1000 Hz 降至约 100 Hz；不要把回调次数当成串口接收帧数。
+回调频率可能因旧设备约 1000 Hz 重复缓存而降低；不要把回调次数当成串口接收帧数。
 使用者必须检查 `timestamp_valid`，无效样本不能用于积分；这不是坐标系或精度修正。
 
 **集成限制：**这是 C++ `ImuSample` 布局变更，所有链接消费者必须重编译，不能仅替换共享库。
@@ -144,7 +146,7 @@ python python/examples/ota_update.py \
 ```
 
 **The two roles have independent version numbers** — at the time of writing the
-leader and follower are both 1.3.3 (1.3.3 was released for both roles together), but
+leader and follower are both 1.3.5 (official release; both roles share the number), but
 the two lines stay independent and neither is ever "behind" the other. Both
 carry the same control-UART receive fix, which lives in shared code.
 The roles were briefly forced onto one number; that was dropped on 2026-09-24.
@@ -163,7 +165,7 @@ Compare versions only within one role.
 
 Note the build output keeps the Makefile's unversioned name
 (`build/master/tc-gu-01-master.bin`), while the images released under
-`firmware/` carry the version (`tc-gu-01-master-1.3.3.bin`). That is deliberate:
+`firmware/` carry the version (`tc-gu-01-master-1.3.5.bin`). That is deliberate:
 a build artifact is whatever you just compiled, a release is a specific version
 someone may still be holding a copy of months later. **If you promote a local
 build into `firmware/`, rename it and update `firmware/manifest.json` in the

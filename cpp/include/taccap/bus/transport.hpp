@@ -159,6 +159,7 @@ public:
         // Overflow latches the lane closed until transport recreation: a
         // dropped fault cannot be replaced silently with a healthy sample.
         std::size_t               control_queue_frames = 8;
+        bool                      retry_leader_exchange = false;
     };
 
     struct Stats {

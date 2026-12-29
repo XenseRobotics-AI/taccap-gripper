@@ -28,6 +28,7 @@ bus::Transport::Config make_transport_config(const LeaderGripper::Config& cfg) {
     out.peer                    = protocol::Address::MCU;
     out.ack_timeout             = std::chrono::milliseconds(cfg.ack_timeout_ms);
     out.max_retries             = cfg.max_retries;
+    out.retry_leader_exchange   = cfg.retry_leader_exchange;
     return out;
 }
 
@@ -198,6 +199,7 @@ std::unique_ptr<LeaderGripper> LeaderGripper::open() {
 void LeaderGripper::start_streaming(unsigned imu_hz, unsigned encoder_hz, bool imu_v2_time) {
     if (imu_hz > detail::kImuMaxRateHz)
         throw IoError("Leader IMU rate must be 0..1125 Hz", EINVAL);
+    if (imu_.capture_) throw IoError("Finish native IMU before switching modes", EBUSY);
     if (streaming_) return;
 
     // Best-effort reset of the firmware streaming state. If a previous host
@@ -229,6 +231,70 @@ void LeaderGripper::start_streaming(unsigned imu_hz, unsigned encoder_hz, bool i
 
 bool LeaderGripper::start_exchange(unsigned imu_hz, unsigned encoder_hz,
                                    unsigned exchange_hz, bool fallback_to_streaming) {
+    if (imu_.capture_) throw IoError("Finish native IMU before switching modes", EBUSY);
+    return start_exchange_(imu_hz, encoder_hz, exchange_hz, fallback_to_streaming, 0);
+}
+
+protocol::NativeImuStatus LeaderGripper::start_native_imu(unsigned divisor, unsigned encoder_hz) {
+    return start_native_imu_(divisor, encoder_hz, false);
+}
+
+protocol::NativeImuStatus LeaderGripper::start_native_imu_v3(unsigned divisor, unsigned encoder_hz) {
+    return start_native_imu_(divisor, encoder_hz, true);
+}
+
+protocol::NativeImuStatus LeaderGripper::start_configured_imu_v3(const ImuProfile& profile,
+        unsigned divisor, unsigned encoder_hz) {
+    return start_native_imu_(divisor, encoder_hz, true, &profile);
+}
+
+protocol::NativeImuStatus LeaderGripper::start_fast_poll_imu_v3(const ImuProfile& profile) {
+    return start_native_imu_(1, 0, true, &profile, 500);
+}
+
+protocol::NativeImuStatus LeaderGripper::start_native_imu_(unsigned divisor, unsigned encoder_hz,
+        bool require_v3, const ImuProfile* profile, unsigned poll_hz) {
+    if (streaming_ || exchange_) throw IoError("Stop the active stream before native IMU", EBUSY);
+    if (encoder_hz > 500) throw IoError("Invalid native IMU companion rate", EINVAL);
+    imu_.prepare_native_(divisor, require_v3, profile);
+    try {
+        start_exchange_(1125, encoder_hz, poll_hz, false, divisor);
+        return imu_.await_native_(false, require_v3 ? 3000 : 1500);
+    } catch (...) {
+        streaming_ = true;
+        stop_streaming();
+        throw;
+    }
+}
+
+protocol::NativeImuStatus LeaderGripper::native_imu_status() {
+    return imu_.query_native_(false, 0);
+}
+
+protocol::NativeImuStatus LeaderGripper::finish_native_imu(unsigned timeout_ms) {
+    if (!exchange_ || !imu_.capture_) throw ProtocolError("Native IMU capture not running");
+    try {
+        auto result = imu_.await_native_(true, timeout_ms);
+        // Join before sampling exchange counters: the dispatcher may have
+        // seen the last record before the worker updated its statistics.
+        exchange_->stop();
+        auto stats = exchange_stats();
+        if (stats.imu_samples != result.published || stats.records_dropped ||
+            stats.not_polled || stats.malformed)
+            throw ProtocolError("Native IMU exchange loss");
+        stop_exchange_();
+        t_.send_cmd(protocol::Cmd::StopStream, {}, std::chrono::milliseconds(500));
+        streaming_ = false;
+        imu_.cancel_native_();
+        return result;
+    } catch (...) {
+        stop_streaming();
+        throw;
+    }
+}
+
+bool LeaderGripper::start_exchange_(unsigned imu_hz, unsigned encoder_hz, unsigned exchange_hz,
+                                    bool fallback_to_streaming, unsigned divisor) {
     if (imu_hz > detail::kImuMaxRateHz)
         throw IoError("Leader IMU rate must be 0..1125 Hz", EINVAL);
     if (exchange_) return true;
@@ -264,10 +330,17 @@ bool LeaderGripper::start_exchange(unsigned imu_hz, unsigned encoder_hz,
         return unsupported("firmware without the leader exchange (0x5E)");
     }
 
-    const auto sc = leader_stream_config("start_exchange", imu_, imu_hz, encoder_hz,
-                                         protocol::StreamMode::Polled);
+    auto sc = leader_stream_config("start_exchange", imu_, imu_hz, encoder_hz,
+                                   protocol::StreamMode::Polled);
+    if (divisor) {
+        if (!(sc.source_mask & protocol::StreamSrc::ImuV2))
+            throw ProtocolError("Native IMU needs V2 timestamps");
+        if (imu_.native_v3_())
+            sc.source_mask = (sc.source_mask & ~protocol::StreamSrc::ImuV2) | protocol::StreamSrc::ImuV3;
+        sc.imu_rate = uint16_t(protocol::NATIVE_IMU_FLAG | divisor);
+    }
     try {
-        t_.send_cmd(protocol::Cmd::StartStream, protocol::encode(sc));
+        imu_.start_polled_(sc);
     } catch (const NackError& e) {
         // A high-rate rejection is not evidence that only polled mode is
         // missing. Preserve its NACK instead of retrying a different mode.
@@ -282,12 +355,17 @@ bool LeaderGripper::start_exchange(unsigned imu_hz, unsigned encoder_hz,
         5, std::chrono::duration_cast<std::chrono::milliseconds>(2 * period).count()));
     // Re-enter the exchange after the firmware's lease fallback with the same
     // configuration (sources, rates and the negotiated IMU format).
-    auto rearm = [this, wire = protocol::encode(sc)] {
+    std::function<void()> rearm;
+    if (!divisor) rearm = [this, wire = protocol::encode(sc)] {
         t_.send_cmd(protocol::Cmd::StartStream, wire, std::chrono::milliseconds(200));
     };
     exchange_ = std::make_shared<detail::LeaderExchange>(t_, period, timeout, std::move(rearm));
     streaming_ = true;
     return true;
+}
+
+ExchangeDiagnostics LeaderGripper::exchange_diagnostics() const {
+    return exchange_ ? exchange_->diagnostics() : ExchangeDiagnostics{};
 }
 
 LeaderExchangeStats LeaderGripper::exchange_stats() const {
@@ -302,6 +380,7 @@ void LeaderGripper::stop_exchange_() noexcept {
 }
 
 void LeaderGripper::stop_streaming() {
+    imu_.cancel_native_();
     if (!streaming_) return;
     streaming_ = false;
     stop_exchange_();
