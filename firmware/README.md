@@ -5,8 +5,8 @@ part of this SDK.
 
 | Image | Role | Version | Protocol | Size | CRC32 |
 | --- | --- | --- | --- | --- | --- |
-| `tc-gu-01-master-1.3.4.13.bin` | leader (SN ends **`m`**) | **1.3.4.13** | V2.12 | 170,064 B | `0xff511faa` |
-| `tc-gu-01-slave-1.3.4.13.bin` | follower (SN ends **`s`**) | **1.3.4.13** | V2.12 | 227,432 B | `0xc4bf4898` |
+| `tc-gu-01-master-1.3.5.bin` | leader (SN ends **`m`**) | **1.3.5** | V2.12 | 170,056 B | `0x2200453e` |
+| `tc-gu-01-slave-1.3.5.bin` | follower (SN ends **`s`**) | **1.3.5** | V2.12 | 227,428 B | `0xe5b354c5` |
 
 The follower's RobStride motor runs its own firmware; its images are listed
 under `motors` in the manifest (see [Motor firmware](#motor-firmware)):
@@ -19,20 +19,23 @@ Only the current release is kept here; older images are in git history.
 [`manifest.json`](manifest.json) carries the same data machine-readably —
 `ota_update.py` picks the file through it and verifies the image by CRC32.
 
-Leader and follower firmware are **versioned independently** (1.3.4.13 happens to be
+Leader and follower firmware are **versioned independently** (1.3.5.0 happens to be
 shared); different numbers on the two halves of a pair are normal. The SDK refuses to drive a follower
 below **1.2.5**.
 
-> **1.3.4.13** (development preview, TIM1 capture build from `v1.3.4-rc13` commit `f63b5c0`; SHA-256 leader `23872b04…`, follower `c6f66190…`)
-> outputs native V3 frames on the MCU clock grid (1125/divisor Hz; divisor 1 alternates 888/889 µs).
-> Each grid point uses the latest fresh raw FIFO sample; extra raw records are skipped when the chip
-> runs fast, and grid ticks without a fresh sample are skipped instead of repeating a sample.
-> `valid_records` counts emitted grid frames, while raw pairing/DRDY counters count raw valid FIFO
-> records plus warmup. Both images admit completed magnetometer observations on grid-empty
-> (count == 0) batches for all divisors, preventing false `IMU_MAG_FAULT` at divisor 1–3.
-> Both images' `0x6B {01 0B}` query returns schema 2 nominal `t_imu_optical` (optical origin in
-> the IMU/body frame) and `q_imu_from_optical` (xyzw, Rz(-90°)). Not hardware-accepted as a release. Requires the matching SDK branch for
-> native V3 grid semantics; the 1.3.3 release remains available in git history.
+> **1.3.5** (official release, `v1.3.5` commit `db5465d`; SHA-256 leader `34be17af…`,
+> follower `a1d4876b…`) reports `1.3.5.0`. Firmware behavior is identical to the 1.3.4 official
+> (RC13) images; the version was raised from 1.3.4.0 to 1.3.5.0 because collectors gate
+> body-axis IMU handling on firmware >= 1.3.4.6 and would otherwise misclassify 1.3.4.0 as
+> chip-axis firmware. Native V3 frames follow the MCU clock grid (1125/divisor Hz; divisor 1
+> alternates 888/889 µs). Each grid point uses the latest fresh raw FIFO sample; extra raw
+> records are skipped when the chip runs fast, and grid ticks without a fresh sample are skipped
+> instead of repeating a sample. `valid_records` counts emitted grid frames, while raw
+> pairing/DRDY counters count raw valid FIFO records plus warmup. Both images admit completed
+> magnetometer observations on grid-empty (count == 0) batches for all divisors, preventing false
+> `IMU_MAG_FAULT` at divisor 1–3. Both images' `0x6B {01 0B}` query returns schema 2 nominal
+> `t_imu_optical` (optical origin in the IMU/body frame) and `q_imu_from_optical` (xyzw,
+> Rz(-90°)). TIM1 capture build. Requires SDK 0.5.3 or newer.
 
 > **1.3.3** (tc-gu-01 `release/1.3.3` `c476cc4`, PR #39 / tag `v1.3.3`; SHA-256 leader `33c045eb…`,
 > follower `840d1ec9…`) fixes the 1125 Hz IMU sampling gaps: the ~9 ms gap after every stream start
@@ -86,8 +89,8 @@ To verify an image file before flashing:
 
 ```bash
 python -c "from xense.taccap import crc32_iso_hdlc
-print(hex(crc32_iso_hdlc(open('firmware/tc-gu-01-master-1.3.4.13.bin','rb').read())))"
-# -> 0xff511faa
+print(hex(crc32_iso_hdlc(open('firmware/tc-gu-01-master-1.3.5.bin','rb').read())))"
+# -> 0x2200453e
 ```
 
 ### Power-cycle after every flash

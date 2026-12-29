@@ -1,30 +1,30 @@
 {
   "images": {
     "master": {
-      "file": "tc-gu-01-master-1.3.4.13.bin",
-      "version": "1.3.4.13",
-      "source_commit": "f63b5c0 (v1.3.4-rc13)",
-      "size_bytes": 170064,
-      "crc32": "0xff511faa",
+      "file": "tc-gu-01-master-1.3.5.bin",
+      "version": "1.3.5",
+      "source_commit": "db5465d (v1.3.5)",
+      "size_bytes": 170056,
+      "crc32": "0x2200453e",
       "sn_suffix": "m",
       "protocol": "V2.12",
       "build": "local",
-      "toolchain": "arm-none-eabi-gcc 13.3.1 20240614 (GNU Tools for STM32 13.3.rel1, STM32CubeIDE 1.19.0)",
-      "sha256": "23872b04af4575e3c6e969f0b8caac6bd324439bd090230651d9b8cb7c1cc7ae",
-      "note": "Firmware 1.3.4.13 development preview (TIM1 capture, v1.3.4-rc13 build f63b5c0): native V3 frames follow the MCU clock grid (1125/divisor Hz; divisor 1 alternates 888/889 us). Each grid point uses the latest fresh raw FIFO sample; extra raw records are skipped when the chip runs fast, and grid ticks without a fresh sample are skipped instead of repeating a sample. valid_records counts emitted grid frames; raw pairing/DRDY counters still count raw valid FIFO records plus warmup. Admits completed magnetometer observations on grid-empty (count == 0) batches for all divisors, preventing false IMU_MAG_FAULT on divisor 1..3. 0x6B {01 0B} returns schema 2 IMU->camera-optical nominal extrinsic (optical origin in IMU/body frame and Rz(-90) xyzw quaternion). Not hardware-accepted as a release. AFTER FLASHING, unplug and replug the leader's USB cable."
+      "toolchain": "arm-none-eabi-gcc 13.2.1 20231009 (Ubuntu 15:13.2.rel1-2)",
+      "sha256": "34be17af2a88f35b9d3072aa6cbbcae93370c59f119dbf2f7b2e59294cb44b82",
+      "note": "Firmware 1.3.5.0 official release (TIM1 capture, v1.3.5 build db5465d; behavior identical to v1.3.4 RC13): native V3 frames follow the MCU clock grid (1125/divisor Hz; divisor 1 alternates 888/889 us). Each grid point uses the latest fresh raw FIFO sample; extra raw records are skipped when the chip runs fast, and grid ticks without a fresh sample are skipped instead of repeating a sample. valid_records counts emitted grid frames; raw pairing/DRDY counters still count raw valid FIFO records plus warmup. Admits completed magnetometer observations on grid-empty (count == 0) batches for all divisors, preventing false IMU_MAG_FAULT on divisor 1..3. 0x6B {01 0B} returns schema 2 IMU->camera-optical nominal extrinsic (optical origin in IMU/body frame and Rz(-90) xyzw quaternion). Version 1.3.5 avoids collectors that gate body-axis IMU handling on firmware >= 1.3.4.6 misclassifying 1.3.4.0 as chip-axis firmware. AFTER FLASHING, unplug and replug the leader's USB cable."
     },
     "slave": {
-      "file": "tc-gu-01-slave-1.3.4.13.bin",
-      "version": "1.3.4.13",
-      "source_commit": "f63b5c0 (v1.3.4-rc13)",
-      "size_bytes": 227432,
-      "crc32": "0xc4bf4898",
+      "file": "tc-gu-01-slave-1.3.5.bin",
+      "version": "1.3.5",
+      "source_commit": "db5465d (v1.3.5)",
+      "size_bytes": 227428,
+      "crc32": "0xe5b354c5",
       "sn_suffix": "s",
       "protocol": "V2.12 + motion envelope",
       "build": "local",
-      "toolchain": "arm-none-eabi-gcc 13.3.1 20240614 (GNU Tools for STM32 13.3.rel1, STM32CubeIDE 1.19.0)",
-      "sha256": "c6f661905e895a1d6f5232b1f021e31e6dd95ca99f3980089bfe66bb4cbe899d",
-      "note": "Firmware 1.3.4.13 development preview (TIM1 capture, v1.3.4-rc13 build f63b5c0): same native V3 MCU-grid output as the master build (1125/divisor Hz, no repeated raw samples, skipped ticks when no fresh sample). valid_records counts emitted grid frames; raw pairing/DRDY counters count raw valid FIFO records plus warmup. Also admits completed magnetometer observations on grid-empty (count == 0) batches for all divisors. 0x6B {01 0B} returns schema 2 IMU->camera-optical nominal extrinsic. Not hardware-accepted as a release. AFTER FLASHING, unplug the 24 V power cable for ~2 s and plug it back; the USB cable can stay in."
+      "toolchain": "arm-none-eabi-gcc 13.2.1 20231009 (Ubuntu 15:13.2.rel1-2)",
+      "sha256": "a1d4876b0edfa702214af0292454e08792ad1ecee290dc27d0a4ca60ff6e2c61",
+      "note": "Firmware 1.3.5.0 official release (TIM1 capture, v1.3.5 build db5465d; behavior identical to v1.3.4 RC13): same native V3 MCU-grid output as the master build (1125/divisor Hz, no repeated raw samples, skipped ticks when no fresh sample). valid_records counts emitted grid frames; raw pairing/DRDY counters count raw valid FIFO records plus warmup. Also admits completed magnetometer observations on grid-empty (count == 0) batches for all divisors. 0x6B {01 0B} returns schema 2 IMU->camera-optical nominal extrinsic. Version 1.3.5 avoids collectors that gate body-axis IMU handling on firmware >= 1.3.4.6 misclassifying 1.3.4.0 as chip-axis firmware. AFTER FLASHING, unplug the 24 V power cable for ~2 s and plug it back; the USB cable can stay in."
     }
   },
   "motors": {

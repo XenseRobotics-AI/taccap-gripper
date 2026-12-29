@@ -5,16 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.3] - 2026-12-29
 
 ### Added
 
+- **SDK 0.5.3 official release.** Ship TC-GU-01 firmware 1.3.5.0
+  (`v1.3.5`, `db5465d`) for leader and follower. Behavior matches the 1.3.4
+  official (RC13) images; the version was raised from 1.3.4.0 to 1.3.5.0
+  because collectors gate body-axis IMU handling on firmware >= 1.3.4.6.
 - Read the model nominal IMU -> camera optical extrinsic with
   `IMU.read_mount()` (`0x6B {01 0B}`, schema 2): optical origin in the
   IMU/body frame and `q_imu_from_optical` xyzw. Old firmware without the query
   returns `None`; schema 1 B->S replies are rejected. The bundled leader
-  and follower 1.3.4.13 preview images (`v1.3.4-rc13`, `f63b5c0`) now return
-  schema 2.
+  and follower 1.3.5.0 official images (`v1.3.5`, `db5465d`) return schema 2.
 - Measure overlapping Allan variance per SI axis in Python. Reject white
   noise and bias random walk fits that lack support in the measured band.
 - Track gyro bias per session with `DynamicGyroBias`. External rest
