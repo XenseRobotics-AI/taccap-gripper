@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4] - 2026-12-29
+
+### Changed
+
+- **Bundled firmware 1.3.5 rebuilt after the `v1.3.5` tag moved** (`db5465d` ->
+  `eb15173`; the version still reports `1.3.5.0`). SDK 0.5.3 shipped the first
+  1.3.5 images, which emitted native V3 frames on the MCU 1125/divisor grid.
+  The rebuilt images publish every chip sample with its own sample timestamp;
+  the grid is gone. On slow chips the grid skipped ticks and on fast chips it
+  dropped records, so adjacent timestamps could be two periods apart although
+  `seq` stayed contiguous, and collectors that count missing samples by a
+  1.5-period gap falsely reported `imu_lost_samples`. The native rate follows
+  the chip ODR (about 1120-1136 Hz); `rate_hz` metadata stays nominal. No SDK
+  API change. Anyone holding the 0.5.3 images should reflash from 0.5.4.
+
 ## [0.5.3] - 2026-12-29
 
 ### Added

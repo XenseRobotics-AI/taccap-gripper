@@ -1,6 +1,6 @@
 # 主爪和从爪的原生六轴 FIFO 采集
 
-本接口基于 SDK 0.5.3 正式版，配套固件 1.3.5。需要固件支持 0x1A v1、V2 采样时标和轮询交换。请用分支源码重新构建 C++ 调用程序或 Python 扩展。原发行版和随包固件不包含本扩展。按协议探测能力，缺少支持会报错，不自动升级或退回定频。
+本接口基于 SDK 0.5.4 正式版，配套固件 1.3.5（`eb15173`）。需要固件支持 0x1A v1、V2 采样时标和轮询交换。请用分支源码重新构建 C++ 调用程序或 Python 扩展。原发行版和随包固件不包含本扩展。按协议探测能力，缺少支持会报错，不自动升级或退回定频。
 
 ## 全量程与兼容性
 
@@ -17,7 +17,7 @@ V3 载荷为 58 字节。前 44 字节与 V2 相同，C++ 的 `raw` 字段仍是
 
 ## 频率选择
 
-`start_streaming` 和 `start_exchange` 仍请求固定的输出频率。在高频模式下，固件可以从更密的 FIFO 记录中选样。要按硬件实际产出逐条交付，验收时使用 `start_native_imu_v3(divisor=1)`。加速度和角速度共用一条六轴记录，保留重力分量。固件调整硬件分频及低通滤波。固件 1.3.4.13 起，原生 V3 帧按 MCU 时钟网格 `timestamp_us(k) = t0 + floor(k × 1,000,000 × divisor / 1125)` 发出，`t0` 为首条稳定原始样本时间，`divisor=1` 时相邻间隔交替为 888/889 µs（精确 1125.000 Hz），与 `TIME_SESSION.time_us` 共用同一 MCU 微秒时基。每个网格点取该时刻最新的新鲜原始样本；芯片更快时跳过多余原始记录，芯片较慢或出现长空档时可跳过没有新样本的网格点，不重复上一帧、不插值，相邻间隔可能接近两个名义周期（`divisor=1` 约 1777/1778 µs）。相邻发射帧间隔超出名义周期 0.5 至 2.1 倍按故障处理。同一原始样本不会发射两次，已发射帧的序号连续、时标严格递增且唯一。`valid_records` 统计实际发射的网格帧，可少于原始有效 FIFO 记录数。
+`start_streaming` 和 `start_exchange` 仍请求固定的输出频率。在高频模式下，固件可以从更密的 FIFO 记录中选样。要按硬件实际产出逐条交付，验收时使用 `start_native_imu_v3(divisor=1)`。加速度和角速度共用一条六轴记录，保留重力分量。固件调整硬件分频及低通滤波。固件 1.3.5（`eb15173`）起，原生 V3 逐条发布芯片的每个样本，`timestamp_us` 是该样本自己的采样时间，与 `TIME_SESSION.time_us` 共用同一 MCU 微秒时基。帧率跟随芯片实际 ODR（实测约 1120–1136 Hz），不插值、不重复；相邻时标约等于芯片样本间隔（`divisor=1` 约 0.79–0.99 ms），不再按 1125/divisor 精确限频。相邻发射帧间隔超出名义周期 0.5 至 2.1 倍按故障处理。已发射帧的序号连续、时标严格递增且唯一。`valid_records` 等于发布的有效原始样本数。（1.3.4.11–1.3.4.13 及旧版 1.3.5 `db5465d` 按 MCU 1125/divisor 网格出帧，相邻间隔可为两个周期，已撤回。）
 
 | 分频因子 | 名义频率 | 用途 |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ V3 载荷为 58 字节。前 44 字节与 V2 相同，C++ 的 `raw` 字段仍是
 | 10 | 112.5 Hz | 接近 100 Hz 且降低串口负载 |
 | 11 | 约 102.27 Hz | 最低档，需留意实际时钟偏差 |
 
-可选整数 1 至 11。原生 V3 的网格频率精确为 1125 / divisor，按每段 `measured_hz` 统计实际发射频率；芯片较慢时可能有少量网格点被跳过。V2 报文保留原有定点精度和陀螺仪每轴约 ±327.67 °/s 的表示范围。磁力计和温度沿用最近值；磁力计独立按标称 100 Hz 更新，不能按六轴帧重复填充。
+可选整数 1 至 11。原生 V3 的分频后标称频率为 1125 / divisor，实际发射频率跟随芯片 ODR，按每段 `measured_hz` 统计。V2 报文保留原有定点精度和陀螺仪每轴约 ±327.67 °/s 的表示范围。磁力计和温度沿用最近值；磁力计独立按标称 100 Hz 更新，不能按六轴帧重复填充。
 
 ### 按目标频率选择
 
@@ -270,7 +270,7 @@ python scripts/imu_trace/capture.py --replay /data/soak --output /data/replayed
 1. 启动时核对每爪的设备会话、代次、READY 和 TIM1 来源。采集中读取原生状态、捕获、配对和巡检快照，失败时尽量保存诊断。
 2. 封口后核对同一代次和会话的三份证据。要求时钟已锁定、无时间替代、无配对和硬件错误、无配置或边沿故障、至少一轮完整寄存器巡检。quality.json 保留每爪证据，metadata.json 记录 strict_imu 及各自的时间来源。只按固件提交号无法区分同一提交的不同编译选项。
 3. `g.imu.guard_trace(generation)` 查询 48 字节版本 1 快照。source 为 1 表示 TIM1，0 表示 EXTI。每 17 次成功比对完成一轮。config_fault 时保留 bank、reg、expected、actual 和 fault_us。edge_faults 统计持续多余的 DRDY 边沿。查询旧代次、旧固件或畸形响应会报错。
-4. 兼容模式复读带模型计数与预热数的旧段时，发现漏沿或边沿数与原始记录（含预热）不符仍拒绝；原始记录数可以大于发射的网格帧数。两种模式均检查六轴相邻时标的间隔在名义周期的 0.5 至 2.1 倍内（允许芯片较慢时跳过一个网格点）。严格模式无法代替相机外参和曝光同步标定。
+4. 兼容模式复读带模型计数与预热数的旧段时，发现漏沿或边沿数与原始记录（含预热）不符仍拒绝；1.3.5（`eb15173`）起发布帧数与原始有效记录数相等。两种模式均检查六轴相邻时标的间隔在名义周期的 0.5 至 2.1 倍内。严格模式无法代替相机外参和曝光同步标定。
 
 ## 兼容模式的主爪 TIM1 验证
 
@@ -278,7 +278,7 @@ python scripts/imu_trace/capture.py --replay /data/soak --output /data/replayed
 
 主爪 g.imu.capture_trace(generation) 读取可选的 0x1A/4。旧固件不支持时抛出 ProtocolError，不会返回全零。诊断与 58 字节 V3 样本、0x5E V1 和从爪 0x5D V2 独立。启用 require_tim1 时，启动后、定期和封口后均读取硬件快照。在 capture.json、传感器日志和 quality.json 保存统计，metadata.json 按设备记录构建号和已验证的 TIM1_CH1 时间来源。
 
-硬件模式核对代次、会话、封口状态、一次启动、零硬件错误、零模型替代时间戳，要求 paired 等于原始有效 FIFO 记录数加预热数，且不低于发射的网格帧数加预热数（芯片更快时多余原始记录不进入发布帧）；另核对 FIFO、发布、接收和复读数量。边沿可能比已配对记录超前一小批。max_age_us 表示软件取走捕获值的延迟。DRDY 迟到、估计漏沿或时钟边界修正非零时，严格验证拒收。旧模式仍按原规则记录时钟告警。数据就绪时间不等于相机曝光时刻，绝对误差仍需外部测量。
+硬件模式核对代次、会话、封口状态、一次启动、零硬件错误、零模型替代时间戳，要求 paired 等于原始有效 FIFO 记录数加预热数，且不低于发布帧数加预热数（1.3.5 `eb15173` 起二者相等）；另核对 FIFO、发布、接收和复读数量。边沿可能比已配对记录超前一小批。max_age_us 表示软件取走捕获值的延迟。DRDY 迟到、估计漏沿或时钟边界修正非零时，严格验证拒收。旧模式仍按原规则记录时钟告警。数据就绪时间不等于相机曝光时刻，绝对误差仍需外部测量。
 
 ### 可选的配对诊断
 
@@ -420,9 +420,9 @@ Normal starts retain 200 exchanges per second. Always call `finish_native_imu()`
 discard a failed interval. A shorter reply can reduce missed slots on EXTI hardware,
 but the poll rate cannot guarantee edge capture. A fault response now includes
 the matching native trace when available. DRDY events count raw valid FIFO records plus warmup,
-while valid records count emitted MCU-grid frames; DRDY events can exceed valid records plus
-warmup when the chip runs fast and extra raw records are skipped. Check missed slots and that
-DRDY events are not below valid records plus warmup.
+while valid records count published samples; since firmware 1.3.5 (`eb15173`) every raw record
+is published once, so the two agree up to the warmup count. Check missed slots and that DRDY
+events are not below valid records plus warmup.
 
 ### 主爪只读轮询的单次重试
 
