@@ -594,8 +594,10 @@ void bind_gripper(py::module_& m) {
                          bool undistort_wrist, float fisheye_balance,
                          ColorMode wrist_color_mode,
                          bool allow_outdated_firmware,
-                         int wrist_width, int wrist_height, double wrist_fps) {
+                         int wrist_width, int wrist_height, double wrist_fps,
+                         bool retry_follower_telemetry) {
                 FollowerGripper::Config cfg;
+                cfg.retry_follower_telemetry = retry_follower_telemetry;
                 cfg.mcu_device           = mcu;
                 cfg.wrist_video          = wrist;
                 cfg.baudrate             = baud;
@@ -644,6 +646,7 @@ void bind_gripper(py::module_& m) {
              py::arg("wrist_width")         = 640,
              py::arg("wrist_height")        = 480,
              py::arg("wrist_fps")           = 30.0,
+             py::arg("retry_follower_telemetry") = false,
              "Open a follower by explicit device path -- mcu_device is the\n"
              "/dev/serial/by-id/ path from discovery.\n\n"
              "Blocks: the firmware version and SN are read once here, then the\n"

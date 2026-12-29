@@ -312,6 +312,9 @@ public:
         // goes through LeaderGripper, which is role-agnostic, so the upgrade
         // path is never blocked by this check.
         bool        allow_outdated_firmware = false;
+        // With max_retries=0, permit one same-sequence replay of a V2
+        // telemetry read with no motor target. Requires cached-reply firmware.
+        bool        retry_follower_telemetry = false;
     };
 
     // Minimum FOLLOWER firmware this SDK will drive -- a follower-line

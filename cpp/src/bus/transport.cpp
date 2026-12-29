@@ -2,6 +2,8 @@
 
 #include <taccap/bus/transport.hpp>
 #include <taccap/protocol/codec.hpp>
+#include <taccap/protocol/payloads.hpp>
+#include <cstring>
 
 #include <algorithm>
 #include <cerrno>
@@ -11,6 +13,18 @@ namespace xense::taccap::bus {
 
 namespace {
 using namespace std::chrono_literals;
+
+// Only the V2 polls emitted by FollowerExchange. In particular, neither
+// the capability probe nor a command that carries a target is a read.
+bool follower_telemetry_only(const std::vector<uint8_t>& payload) {
+    if (payload.size() != sizeof(protocol::ExchangeRequestHeader)) return false;
+    protocol::ExchangeRequestHeader h{};
+    std::memcpy(&h, payload.data(), sizeof(h));
+    using namespace protocol::ExchangeFlag;
+    return h.version == protocol::EXCHANGE_VERSION_V2 &&
+           h.target_kind == static_cast<uint8_t>(protocol::ExchangeTarget::None) &&
+           ((h.flags == Telemetry && h.reserved == 0) || h.flags == (Telemetry | OmitMotor));
+}
 }
 
 // ---- ctor / dtor ----------------------------------------------------------
@@ -76,6 +90,10 @@ AckResponse Transport::send_cmd(protocol::Cmd cmd,
         reserved = false;
     };
     unsigned max_retries = retry == RetryMode::Once ? 0u : cfg_.max_retries;
+    const bool follower_read = cmd == protocol::Cmd::SlaveExchange &&
+        retry == RetryMode::SameSeq && half_duplex_.load() && follower_telemetry_only(payload);
+    if (!max_retries && cfg_.retry_follower_telemetry && follower_read)
+        max_retries = 1;
     // Readout of the polled leader queue consumes the batch. Only an
     // identical 0x5E while we retain the half-duplex turn can replay it.
     if (!max_retries && cfg_.retry_leader_exchange && cmd == protocol::Cmd::LeaderExchange &&
@@ -116,7 +134,10 @@ AckResponse Transport::send_cmd(protocol::Cmd cmd,
             if (!held.owns_lock()) turn = half_duplex_turn_(t, cmd);
             write_frame_(pack_frame(cfg_.peer, seq,
                          protocol::FrameType::CMD_NEED_ACK, cmd, payload), cmd);
-            const auto left = t - std::chrono::duration_cast<std::chrono::milliseconds>(
+            // A concurrent status/enable query can consume 13 ms of a 15 ms
+            // poll before TX. RC12 commits the batch on send. Give the ACK
+            // its full budget after writing, keeping the turn wait bounded.
+            const auto left = follower_read ? t : t - std::chrono::duration_cast<std::chrono::milliseconds>(
                                       std::chrono::steady_clock::now() - attempt_start);
             const bool answered =
                 fut.wait_for(std::max(left, std::chrono::milliseconds(1))) == std::future_status::ready;

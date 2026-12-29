@@ -29,6 +29,7 @@ bus::Transport::Config make_transport_config(const FollowerGripper::Config& cfg)
     out.peer                    = protocol::Address::MCU;
     out.ack_timeout             = std::chrono::milliseconds(cfg.ack_timeout_ms);
     out.max_retries             = cfg.max_retries;
+    out.retry_follower_telemetry = cfg.retry_follower_telemetry;
     return out;
 }
 
@@ -513,14 +514,9 @@ void FollowerGripper::start_exchange_(unsigned motor_hz, unsigned imu_hz, unsign
     }
 
     t_.set_half_duplex(true);
-    // Reply budget. It also covers waiting for the half-duplex link behind other
-    // commands, and some of those take the firmware milliseconds (0x50 waits for
-    // a fresh CAN status, ~3.5 ms; enable 0x30 ~2.8 ms). 5 ms was spent by one
-    // such wait on 0096s (2026-11-27) and the exchange timed out with its reply
-    // 0.2 ms away. A late reply costs a SameSeq retry (the turn is held, so the
-    // firmware replays it), never data -- but each retry also costs the
-    // retry_interval, so do not make timeouts routine. The firmware queue holds
-    // 512 IMU samples (~450 ms at 1125 Hz), far beyond this.
+    // On a V2 telemetry-only poll, waiting behind CAN status or enable
+    // gets a separate bounded turn wait. The ACK budget starts after write.
+    // Target-bearing exchanges retain the original combined deadline.
     const auto period = std::chrono::microseconds(1'000'000 / exchange_hz);
     const auto timeout = std::chrono::milliseconds(std::max<long long>(
         15, std::chrono::duration_cast<std::chrono::milliseconds>(4 * period).count()));

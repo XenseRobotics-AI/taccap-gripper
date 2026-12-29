@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <thread>
 
 namespace tx = xense::taccap;
@@ -151,6 +152,98 @@ TEST(FollowerExchangePty, TimedOutTargetIsResentUnlessSuperseded) {
     ASSERT_TRUE(fw.last_submit().has_value());
     EXPECT_FLOAT_EQ(fw.last_submit()->target_pos, 0.5f);
     g->stop_streaming();
+}
+
+TEST(FollowerExchangePty, ReadTurnWaitDoesNotConsumeAckBudget) {
+    using namespace std::chrono_literals;
+    Pty pty;
+    ASSERT_GE(pty.master(), 0);
+    tx::bus::Transport::Config cfg;
+    cfg.serial.device = pty.slave_path();
+    cfg.max_retries = 0;
+    tx::bus::Transport port(cfg);
+    port.set_half_duplex(true);
+    auto busy = std::async(std::launch::async, [&] {
+        port.send_cmd(tp::Cmd::GetMotorStatus, {}, kSecond);
+    });
+    const auto status = pty.expect_frame();
+    ASSERT_TRUE(status);
+    std::promise<void> polling;
+    auto started = polling.get_future();
+    auto read = std::async(std::launch::async, [&] {
+        polling.set_value();
+        port.send_cmd(tp::Cmd::SlaveExchange, {2, 1, 0, 0}, 150ms, tx::bus::RetryMode::SameSeq);
+    });
+    started.wait();
+    // Each leg fits by itself, but the combined wait exceeds 150 ms.
+    std::this_thread::sleep_for(95ms);
+    pty.send_response(status->seq, status->cmd, {});
+    const auto frame = pty.expect_frame();
+    ASSERT_TRUE(frame);
+    std::this_thread::sleep_for(95ms);
+    pty.send_response(frame->seq, frame->cmd, {});
+    busy.get();
+    EXPECT_NO_THROW(read.get());
+    EXPECT_EQ(port.stats().ack_timeouts, 0u);
+    EXPECT_EQ(port.stats().retries, 0u);
+}
+
+TEST(FollowerExchangePty, ReadOnlyReplayRecoversSixSamplesWithGlobalRetriesDisabled) {
+    Pty pty;
+    ASSERT_GE(pty.master(), 0);
+    FakeFollower fw(pty);
+    fw.native.enabled = true;
+    fw.exchange_v2 = true;
+    fw.set_imu_v2_supported(true);
+    fw.set_exchange_imu_count(6);
+    tx::FollowerGripper::Config cfg;
+    cfg.mcu_device = pty.slave_path();
+    cfg.max_retries = 0;
+    cfg.retry_follower_telemetry = true;
+    tx::FollowerGripper g(cfg);
+    g.start_native_imu(1, 100);
+    fw.lose_exchange_replies(1);
+    ASSERT_TRUE(wait_for([&] { return fw.exchange_replays() == 1; }, kSecond));
+    const auto done = g.finish_native_imu();
+    EXPECT_GE(done.published, 6u);
+    EXPECT_EQ(done.valid_records, done.published);
+    EXPECT_EQ(g.transport().stats().retries, 1u);
+    EXPECT_EQ(g.transport().stats().ack_timeouts, 1u);
+    EXPECT_EQ(fw.exchange_targets(), 0u);
+}
+
+TEST(FollowerExchangePty, ReplayExcludesTargetsProbesAndUnrecognizedReads) {
+    using namespace std::chrono_literals;
+    using tx::bus::RetryMode;
+    Pty pty;
+    ASSERT_GE(pty.master(), 0);
+    tx::bus::Transport::Config cfg;
+    cfg.serial.device = pty.slave_path();
+    cfg.max_retries = 0;
+    cfg.retry_follower_telemetry = true;
+    tx::bus::Transport port(cfg);
+    port.set_half_duplex(true);
+    auto drop = [&](std::vector<uint8_t> data, RetryMode mode = RetryMode::SameSeq) {
+        EXPECT_THROW(port.send_cmd(tp::Cmd::SlaveExchange, data, 10ms, mode), tx::TimeoutError);
+    };
+    std::vector<uint8_t> target(4 + sizeof(tp::MotorImpedanceCtrl), 0);
+    target[0] = 2;
+    target[1] = 1;
+    target[2] = 4;
+    drop(target);
+    drop({2, 1, 4, 0});
+    drop({2, 0, 0, 0});
+    drop({1, 1, 0, 0});
+    drop({2, 5, 0, 0});
+    drop({2, 1, 0, 0, 0});
+    drop({2, 1, 0, 0}, RetryMode::Once);
+    drop({2, 1, 0, 0}, RetryMode::NewSeq);
+    port.set_half_duplex(false);
+    drop({2, 1, 0, 0});
+    EXPECT_EQ(port.stats().retries, 0u);
+    port.set_half_duplex(true);
+    drop({2, 3, 0, 42});
+    EXPECT_EQ(port.stats().retries, 1u);
 }
 
 TEST(FollowerExchangePty, LostReplyIsReplayedBySameSeqRetryNotLost) {

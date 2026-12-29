@@ -160,6 +160,7 @@ public:
         // dropped fault cannot be replaced silently with a healthy sample.
         std::size_t               control_queue_frames = 8;
         bool                      retry_leader_exchange = false;
+        bool                      retry_follower_telemetry = false;
     };
 
     struct Stats {
