@@ -8,8 +8,15 @@ import xense.taccap as t
 MOUNT = struct.Struct("<8B3f4f")
 
 
-def pack(schema=2, role=1, side=1, axes=1, source=1, t=(-0.02145, -0.0299, 0.0442),
-         q=(0.0, 0.0, -0.70710678, 0.70710678)):
+def pack(
+    schema=2,
+    role=1,
+    side=1,
+    axes=1,
+    source=1,
+    t=(-0.02145, -0.0299, 0.0442),
+    q=(0.0, 0.0, -0.70710678, 0.70710678),
+):
     return MOUNT.pack(
         schema,
         role,

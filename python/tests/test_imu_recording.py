@@ -185,7 +185,7 @@ def test_export_accepts_skipped_grid_tick_and_rejects_beyond_fault_bound(tmp_pat
     for k in range(n):
         if k:
             # One skipped grid tick at index 25 (~2 nominal periods).
-            us += (1778 if k == 25 else (888 if (k - 1) % 9 < 4 else 889))
+            us += 1778 if k == 25 else (888 if (k - 1) % 9 < 4 else 889)
         row = list(body)
         row[header.index("seq")] = str((65534 + k) % 65536)
         row[header.index("mcu_us")] = str(us)
@@ -211,7 +211,9 @@ def test_export_accepts_skipped_grid_tick_and_rejects_beyond_fault_bound(tmp_pat
     rec.export_wrist(tmp_path, tmp_path / "skip", c)
     # 2101 us exceeds the 2.1 nominal period limit at divisor 1.
     bad_rows = [list(r) for r in grid_rows]
-    bad_rows[25][header.index("mcu_us")] = str(int(grid_rows[24][header.index("mcu_us")]) + 2101)
+    bad_rows[25][header.index("mcu_us")] = str(
+        int(grid_rows[24][header.index("mcu_us")]) + 2101
+    )
     for i in range(25, n):
         bad_rows[i][header.index("mcu_us")] = str(
             int(bad_rows[i][header.index("mcu_us")]) + 323
@@ -1424,57 +1426,6 @@ def test_pair_kalibr_yaml_and_unshifted_utc(tmp_path):
         }
 
 
-def test_export_accepts_skipped_grid_tick_and_rejects_beyond_fault_bound(tmp_path):
-    c = make_run(tmp_path)
-    p = tmp_path / "raw_master.csv"
-    template = list(csv.reader(p.open()))
-    header = template[0]
-    body = template[1]
-    n = 50
-    us = 1000
-    grid_rows = []
-    for k in range(n):
-        if k:
-            # One skipped grid tick at index 25 (~2 nominal periods).
-            us += (1778 if k == 25 else (888 if (k - 1) % 9 < 4 else 889))
-        row = list(body)
-        row[header.index("seq")] = str((65534 + k) % 65536)
-        row[header.index("mcu_us")] = str(us)
-        row[header.index("sample_index")] = str(k)
-        grid_rows.append(row)
-    with p.open("w") as f:
-        w = csv.writer(f)
-        w.writerows([header, *grid_rows])
-    for key, value in (
-        ("first_us", 1000),
-        ("last_us", us),
-        ("first_seq", 65534),
-        ("last_seq", (65534 + n - 1) % 65536),
-        ("valid_records", n),
-        ("published", n),
-    ):
-        c["master"]["finish"][key] = value
-    c["master"]["trace"]["drdy_events"] = n
-    c["counts"]["master"] = n
-    c["master"]["start"].update(first_us=1000, last_us=us, valid_records=n, published=n)
-    c["master"]["during"] = [probes(100000)]
-    c["master"]["post"] = probes(300000)
-    rec.export_wrist(tmp_path, tmp_path / "skip", c)
-    # 2101 us exceeds the 2.1 nominal period limit at divisor 1.
-    bad_rows = [list(r) for r in grid_rows]
-    bad_rows[25][header.index("mcu_us")] = str(int(grid_rows[24][header.index("mcu_us")]) + 2101)
-    for i in range(25, n):
-        bad_rows[i][header.index("mcu_us")] = str(
-            int(bad_rows[i][header.index("mcu_us")]) + 323
-        )
-    c["master"]["finish"]["last_us"] = int(bad_rows[-1][header.index("mcu_us")])
-    with p.open("w") as f:
-        w = csv.writer(f)
-        w.writerows([header, *bad_rows])
-    with pytest.raises(ValueError, match="Time discontinuity"):
-        rec.export_wrist(tmp_path, tmp_path / "bad", c)
-
-
 @pytest.mark.parametrize(
     "bad",
     [
@@ -1595,7 +1546,9 @@ def test_repeat_trace_raw_records_may_exceed_published_grid_frames():
     rec.verify_repeat_trace(info)
     for key, bad in (("trace", 1087), ("capture_trace", 1087)):
         mutated = dict(info)
-        mutated[key] = dict(info[key], **{"drdy_events" if key == "trace" else "paired": bad})
+        mutated[key] = dict(
+            info[key], **{"drdy_events" if key == "trace" else "paired": bad}
+        )
         with pytest.raises(ValueError, match="repeat evidence"):
             rec.verify_repeat_trace(mutated)
 
