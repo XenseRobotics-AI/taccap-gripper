@@ -466,7 +466,7 @@ TEST(FollowerExchangePty, MountAndStopCapabilitiesAcrossFirmwareBranches) {
     struct Case { uint8_t patch, build; bool base, optical, confirm; };
     for (const Case v : {Case{3,0,false,false,false}, Case{4,12,true,false,true},
                          Case{4,13,false,false,false}, Case{5,0,false,true,false},
-                         Case{6,1,true,true,true}}) {
+                         Case{5,1,true,true,true}, Case{6,1,true,true,true}}) {
         SCOPED_TRACE(int(v.patch));
         Pty pty;
         FakeFollower fw(pty, 1, 3, v.patch, v.build);
@@ -484,7 +484,7 @@ TEST(FollowerExchangePty, MountAndStopCapabilitiesAcrossFirmwareBranches) {
 
 TEST(FollowerExchangePty, ConfirmationRequiresAdvertisedBitAndFollowerRole) {
     Pty pty;
-    FakeFollower fw(pty, 1, 3, 6, 1);
+    FakeFollower fw(pty, 1, 3, 5, 1);
     fw.imu_role = 1;
     EXPECT_THROW(open_follower(pty), tx::ProtocolError);
     fw.imu_role = 2;

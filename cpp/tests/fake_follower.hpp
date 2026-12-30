@@ -418,7 +418,8 @@ private:
             case tp::Cmd::ImuCalibration: {
                 if (f.payload.size() == 2 && f.payload[0] == 1) {
                     const uint8_t op = f.payload[1];
-                    if (op == 10 && fw_patch_ == 6) {
+                    const bool dev = fw_patch_ == 6 || (fw_patch_ == 5 && fw_build_ > 0);
+                    if (op == 10 && dev) {
                         tx::ImuCapabilities c{};
                         c.version = c.capture = 1;
                         c.role = imu_role;
@@ -433,7 +434,7 @@ private:
                         pty_.send_response(f.seq, f.cmd, pod_bytes(&c, sizeof(c)));
                         return;
                     }
-                    if ((op == 14 && fw_patch_ == 6) ||
+                    if ((op == 14 && dev) ||
                         (op == 11 && fw_patch_ == 4 && fw_build_ == 12)) {
                         tx::ImuBaseMount b{1,2,2,1,{0,4,2},1,{-0.0152f,0.0325f,0.0489f},{0,0,0,1}};
                         pty_.send_response(f.seq, f.cmd, pod_bytes(&b, sizeof(b)));

@@ -5,12 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.5-rc1] - 2026-12-30
+## [0.5.4+dev1] - 2026-12-30
 
 ### Added
 
 - Support follower stop confirmation and `motor.control_diagnostics(age)`
-  with firmware 1.3.4.12 and capability bit 12 on 1.3.6.1.
+  with firmware 1.3.4.12 and capability bit 12 on 1.3.5.1.
 - Expose Base-to-IMU nominal geometry via `IMU.read_base_mount()`. Keep
   `IMU.read_mount()` for optical geometry. The default bundled images
   remain the official 1.3.5 release.

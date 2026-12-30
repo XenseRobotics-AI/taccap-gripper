@@ -87,7 +87,7 @@ FollowerGripper::FollowerGripper(const Config& cfg)
     } catch (...) {}
     // RC12 predates the capability bit. The 1.3.5 release lacks 0x5F.
     if (fw_version_ && fw_version_->major == 1 && fw_version_->minor == 3 &&
-        fw_version_->patch >= 6) {
+        (fw_version_->patch >= 6 || (fw_version_->patch == 5 && fw_version_->build > 0))) {
         auto caps = imu_.capabilities();
         if (!caps || caps->role != 2)
             throw ProtocolError("Missing or invalid follower capabilities");

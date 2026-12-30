@@ -328,7 +328,7 @@ private:
         // Known builds only. Explicit capability readback supersedes this hint.
         *chip_mask_ = v.major == 1 && v.minor == 3 &&
                       ((v.patch == 4 && v.build >= 9 && v.build <= 12) ||
-                       (v.patch == 6 && v.build == 1));
+                       ((v.patch == 5 || v.patch == 6) && v.build == 1));
     }
     std::optional<std::vector<uint8_t>> query_mount_(uint8_t op);
     struct Capture;
