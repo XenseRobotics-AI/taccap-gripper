@@ -9,7 +9,7 @@ from dataclasses import replace
 import numpy as np
 
 from .imu_calibration import IDENTITY, Model
-from .imu_fusion import _interval, _require, _sample, _temp
+from .imu_fusion import _grid_diff_ok, _interval, _require, _sample, _temp
 
 G = 9.80665
 
@@ -36,8 +36,10 @@ def observation(samples, trace, kind):
         trace.accel_div == trace.gyro_div and 0 <= trace.accel_div <= 10,
         "inconsistent calibration ODR",
     )
-    period = (trace.accel_div + 1) / 1125
-    _require(np.max(np.abs(dt - period)) < period * 0.5, "calibration sample period")
+    _require(
+        _grid_diff_ok(np.rint(dt * 1e6).astype(np.int64), trace.accel_div + 1),
+        "calibration sample period",
+    )
 
     def stable(x):
         _require(

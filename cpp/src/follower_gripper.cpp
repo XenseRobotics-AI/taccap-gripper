@@ -81,10 +81,18 @@ FollowerGripper::FollowerGripper(const Config& cfg)
             fw_version_    = v;
             imu_.set_version_hint_(v);
             motor_.confirm_stop_ = v.major == 1 && v.minor == 3 &&
-                                   v.patch == 4 && v.build >= 12;
+                                   v.patch == 4 && v.build == 12;
             fw_version_str = protocol::version_string(v);
         }
     } catch (...) {}
+    // RC12 predates the capability bit. The 1.3.5 release lacks 0x5F.
+    if (fw_version_ && fw_version_->major == 1 && fw_version_->minor == 3 &&
+        fw_version_->patch >= 6) {
+        auto caps = imu_.capabilities();
+        if (!caps || caps->role != 2)
+            throw ProtocolError("Missing or invalid follower capabilities");
+        motor_.confirm_stop_ = (caps->features & (1u << 12)) != 0;
+    }
     try {
         auto ack = t_.send_cmd(protocol::Cmd::GetSn, {},
                                std::chrono::milliseconds(500));

@@ -339,7 +339,8 @@ TEST(NativeImu, LeaderDrainsTailRejectsReconfigurationAndRestoresFixedMode) {
     EXPECT_EQ(done.flags, tp::NativeImuFlag::Ready | tp::NativeImuFlag::Sealed);
     EXPECT_EQ(done.generation, first.generation);
     EXPECT_EQ(done.published, rows.load());
-    EXPECT_DOUBLE_EQ(done.measured_hz(), 100.);
+    // Divisor 5 is the 1125/5 = 225 Hz MCU grid, not the old 10 ms fixture.
+    EXPECT_NEAR(done.measured_hz(), 225., 0.01);
     EXPECT_FALSE(g->is_exchanging());
     EXPECT_TRUE(g->start_exchange(200, 100));
     EXPECT_EQ(fw.imu_rate(), 200u);
@@ -368,6 +369,72 @@ TEST(NativeImu, FollowerCountsEveryV2RecordAndRepeatedSessions) {
         EXPECT_EQ(done.valid_records, done.published);
         EXPECT_FALSE(g->is_exchanging());
     }
+}
+
+TEST(NativeImu, FollowerGridTimestampsHaveExactStepsAndNoRepeatedRawSamples) {
+    Pty pty; FakeFollower fw(pty); fw.native.enabled = fw.native.v3 = true;
+    fw.set_imu_v2_supported(true); fw.exchange_v2 = true;
+    fw.set_exchange_imu_count(3);
+    std::mutex mu;
+    std::vector<tx::ImuSampleV3> samples;
+    auto g = open_follower(pty);
+    g->imu().on_data_v3([&](const tx::ImuSampleV3& s) {
+        std::lock_guard<std::mutex> lk(mu);
+        samples.push_back(s);
+    });
+    const auto start = g->start_native_imu_v3(1);
+    ASSERT_TRUE(wait_for([&] {
+        std::lock_guard<std::mutex> lk(mu);
+        return samples.size() >= 80;
+    }, std::chrono::milliseconds(1000)));
+    fw.native.skip_grid_tick = true;
+    ASSERT_TRUE(wait_for([&] {
+        std::lock_guard<std::mutex> lk(mu);
+        for (std::size_t i = 1; i < samples.size(); ++i)
+            if (samples[i].mcu_timestamp_us - samples[i - 1].mcu_timestamp_us > 1000) return true;
+        return false;
+    }, std::chrono::milliseconds(1000)));
+    const auto done = g->finish_native_imu();
+    std::lock_guard<std::mutex> lk(mu);
+    ASSERT_GE(samples.size(), 80u);
+    unsigned skipped_ticks = 0;
+    for (std::size_t i = 0; i < samples.size(); ++i) {
+        EXPECT_EQ(samples[i].seq, uint16_t(start.first_seq + i));
+        if (i == 0) {
+            EXPECT_EQ(samples[i].mcu_timestamp_us, start.first_us);
+        } else {
+            EXPECT_EQ(uint16_t(samples[i].seq - samples[i - 1].seq), 1u);
+            const uint64_t step = samples[i].mcu_timestamp_us - samples[i - 1].mcu_timestamp_us;
+            const bool normal = step == 888u || step == 889u;
+            const bool skip = step >= 1777u && step <= 1778u;
+            EXPECT_TRUE(normal || skip) << "step " << step << " at " << i;
+            skipped_ticks += skip;
+        }
+    }
+    EXPECT_GE(skipped_ticks, 1u);
+    EXPECT_EQ(done.valid_records, done.published);
+    EXPECT_EQ(done.valid_records, samples.size());
+    EXPECT_EQ(done.last_us, samples.back().mcu_timestamp_us);
+}
+
+TEST(NativeImuV3, RawPairingCountsSkippedRawRecordsSeparatelyFromPublishedGridFrames) {
+    Pty pty; FakeLeader fw(pty); fw.native.enabled = fw.native.v3 = true;
+    fw.native.trace_enabled = true;
+    auto g = leader(pty);
+    auto start = g->start_native_imu_v3();
+    fw.native.skipped_raw = 2;
+    ASSERT_TRUE(wait_for([&] { return fw.native.raw_count() >= 30; },
+                         std::chrono::milliseconds(500)));
+    fw.native.skipped_raw = 0;
+    auto done = g->finish_native_imu();
+    EXPECT_EQ(done.valid_records, done.published);
+    EXPECT_LT(done.valid_records, fw.native.raw_count() - done.warmup);
+    auto capture = g->imu().capture_trace(start.generation);
+    auto diag = g->imu().native_trace(start.generation);
+    EXPECT_EQ(capture.paired, diag.drdy_events);
+    EXPECT_EQ(capture.paired, fw.native.raw_count());
+    EXPECT_GE(capture.paired, done.valid_records + done.warmup);
+    EXPECT_EQ(diag.drdy_missed, 0u);
 }
 
 TEST(NativeImu, FollowerFailsClosedOnFaultGapWrongGenerationOrMissingTail) {
@@ -639,7 +706,9 @@ TEST(NativeImuV3, FaultSealPreservesRejectionAndScopedTrace) {
             const std::string msg(e.what());
             EXPECT_NE(msg.find("seal rejected: generation=" + std::to_string(start.generation)), std::string::npos);
             EXPECT_NE(msg.find("device_drops=0"), std::string::npos);
-            EXPECT_NE(msg.find(scenario == 1 ? "drdy_events=80000 drdy_missed=0" : "trace=unavailable"),
+            const std::string trace_detail = "drdy_events=" + std::to_string(fw.native.raw_count()) +
+                                             " drdy_missed=0";
+            EXPECT_NE(msg.find(scenario == 1 ? trace_detail : "trace=unavailable"),
                       std::string::npos) << msg;
         }
         EXPECT_FALSE(g->is_exchanging());
@@ -692,7 +761,9 @@ TEST(NativeImuV3, TraceIsOptionalAndGenerationBound) {
     auto done = g->finish_native_imu();
     auto diag = g->imu().native_trace(start.generation);
     EXPECT_EQ(diag.session, done.session);
-    EXPECT_EQ(diag.drdy_events, 80000u);
+    // DRDY events count raw FIFO records plus warmup, not emitted grid frames.
+    EXPECT_EQ(diag.drdy_events, done.valid_records + done.warmup);
+    EXPECT_EQ(diag.drdy_events, fw.native.raw_count());
     EXPECT_THROW(g->imu().native_trace(start.generation + 1), tx::ProtocolError);
     fw.native.bad_trace = true;
     EXPECT_THROW(g->imu().native_trace(start.generation), tx::ProtocolError);
@@ -814,6 +885,65 @@ TEST(NativeImuV3, FollowerMagneticHistoryWithExchange) {
     EXPECT_EQ(page.samples[0].raw[0], 32000);
     EXPECT_EQ(page.next_cursor(), page.published);
     EXPECT_GT(g->finish_native_imu().published, 0u);
+}
+
+TEST(NativeImuV3, OnlyPreCaptureFramesAreExcludedFromContinuityChecks) {
+    for (bool stale : {true, false}) {
+        Pty pty;
+        FakeLeader fw(pty);
+        fw.native.enabled = fw.native.v3 = true;
+        auto g = leader(pty);
+        tx::bus::Frame frame{};
+        frame.cmd = tp::Cmd::GetImuV3;
+        // A previous generation can still have frames waiting for dispatch.
+        // The same malformed frame received during this generation must fail.
+        frame.receive_time = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+        g->start_native_imu_v3();
+        if (!stale) frame.receive_time = std::chrono::steady_clock::now();
+        auto dispatched = std::make_shared<std::atomic<bool>>(false);
+        auto id = g->transport().subscribe(frame.cmd, [dispatched](const tx::bus::Frame& f) {
+            if (f.payload.empty()) dispatched->store(true);
+        });
+        g->transport().inject_data(frame);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!dispatched->load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        g->transport().unsubscribe(id);
+        ASSERT_TRUE(dispatched->load());
+        if (stale) {
+            EXPECT_GT(g->finish_native_imu().published, 0u);
+        } else {
+            EXPECT_THROW(g->finish_native_imu(), tx::ProtocolError);
+        }
+    }
+}
+
+TEST(NativeImuV3, LostFirstBatchIsRejectedOrRecoveredWithSameSequence) {
+    for (bool replay : {false, true}) {
+        Pty pty;
+        FakeLeader fw(pty);
+        fw.native.enabled = fw.native.v3 = fw.native.profiles = true;
+        fw.lose_first_batch = true;
+        tx::LeaderGripper::Config cfg;
+        cfg.mcu_device = pty.slave_path();
+        cfg.max_retries = 0;
+        cfg.retry_leader_exchange = replay;
+        tx::LeaderGripper g(cfg);
+        const tx::ImuProfile p{2,250,6,6};
+        if (!replay) {
+            EXPECT_THROW(g.start_fast_poll_imu_v3(p), tx::ProtocolError);
+            EXPECT_FALSE(g.is_exchanging());
+            EXPECT_EQ(fw.replays(), 0u);
+        } else {
+            const auto start = g.start_fast_poll_imu_v3(p);
+            EXPECT_EQ(start.first_seq, 0u);
+            const auto end = g.finish_native_imu();
+            EXPECT_GT(end.valid_records, 0u);
+            EXPECT_EQ(end.valid_records, end.published);
+            EXPECT_GE(fw.replays(), 1u);
+        }
+        EXPECT_GE(g.transport().stats().ack_timeouts, 1u);
+    }
 }
 
 TEST(NativeImuV3, FastPollIsLeaderImuOnlyStrictAndDoesNotChangeNormalStart) {
@@ -978,13 +1108,16 @@ TEST(NineAxis, IndependentPagesNoCacheDuplicatesAndSealedTail) {
     };
     wait_for(51);
     stream.poll().dispatch(on_imu, on_mag);
-    EXPECT_GE(mag, 51u);
+    EXPECT_GE(ag, 50u);
+    EXPECT_GE(mag, 4u);
+    EXPECT_LT(mag, ag);
     stream.poll().dispatch(on_imu, on_mag);
     const auto before = mag;
-    wait_for(before + 32);
+    const auto imu_before = fw.imu_seq_produced();
+    wait_for(imu_before + 64);
     stream.finish().dispatch(on_imu, on_mag);
-    EXPECT_GE(mag, before + 32);
-    EXPECT_EQ(mag, ag);
+    EXPECT_GT(mag, before);
+    EXPECT_LT(mag, ag);
     EXPECT_EQ(ag, stream.status().published);
     EXPECT_FALSE(g->is_exchanging());
     EXPECT_THROW(stream.poll(), tx::ProtocolError);
@@ -1050,7 +1183,8 @@ TEST(NineAxis, FollowerAndAbandonedReaderReleaseOwnership) {
     EXPECT_FALSE(g->is_exchanging());
     tx::NineAxisReader stream(*g);
     auto rows = stream.finish();
-    EXPECT_EQ(rows.magnetic.size(), rows.imu.size());
+    EXPECT_GT(rows.magnetic.size(), 0u);
+    EXPECT_LE(rows.magnetic.size(), rows.imu.size());
     EXPECT_GT(rows.imu.size(), 0u);
     EXPECT_EQ(rows.imu.size(), stream.status().published);
 }
@@ -1060,8 +1194,40 @@ TEST(ImuEvidence, OldLeaderLacksCapabilitiesButStaysUsable) {
     FakeLeader fw(pty);
     auto g = leader(pty);
     EXPECT_FALSE(g->imu().capabilities());
+    EXPECT_FALSE(g->imu().read_mount());
     EXPECT_THROW(g->imu().read_paired(), tx::NackError);
     EXPECT_FALSE(g->imu().capabilities());
+}
+
+TEST(ImuEvidence, DecodeMountChecksSchemaAndQuaternion) {
+    tx::ImuMount m{};
+    m.schema = 2; m.role = 1; m.side = 1; m.axes = 1; m.source = 1;
+    m.model_version[0] = 0; m.model_version[1] = 4; m.model_version[2] = 2;
+    m.t_imu_optical_m[0] = -0.02145f;
+    m.t_imu_optical_m[1] = -0.02990f;
+    m.t_imu_optical_m[2] = 0.04420f;
+    m.q_imu_from_optical[0] = 0.0f;
+    m.q_imu_from_optical[1] = 0.0f;
+    m.q_imu_from_optical[2] = -0.70710678f;
+    m.q_imu_from_optical[3] = 0.70710678f;
+    auto message = [&]() {
+        auto raw = reinterpret_cast<const uint8_t*>(&m);
+        return std::vector<uint8_t>(raw, raw + sizeof(m));
+    };
+    auto got = tx::IMU::decode_mount(message());
+    EXPECT_EQ(got.schema, 2u);
+    EXPECT_EQ(got.side, 1u);
+    EXPECT_FLOAT_EQ(got.t_imu_optical_m[1], -0.02990f);
+    EXPECT_FLOAT_EQ(got.q_imu_from_optical[2], -0.70710678f);
+
+    m.schema = 1;
+    EXPECT_THROW(tx::IMU::decode_mount(message()), tx::ProtocolError);
+    m.schema = 2; m.role = 0;
+    EXPECT_THROW(tx::IMU::decode_mount(message()), tx::ProtocolError);
+    m.role = 1; m.axes = 0;
+    EXPECT_THROW(tx::IMU::decode_mount(message()), tx::ProtocolError);
+    m.axes = 1; m.q_imu_from_optical[3] = 2.0f;
+    EXPECT_THROW(tx::IMU::decode_mount(message()), tx::ProtocolError);
 }
 
 TEST(ImuEvidence, RejectMalformedRuntimeDescriptors) {

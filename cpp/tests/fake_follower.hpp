@@ -100,14 +100,17 @@ public:
     // 5 stale Reset in the same ms, 6 malformed version, 7 lost disable ACK.
     std::atomic<unsigned> stop_case{0}, diag_reads{0};
     unsigned disable_count() const { return disables_.load(); }
+    std::atomic<uint32_t> imu_features{0x1f7f};
+    std::atomic<uint8_t> imu_role{2};
     void set_imu_supported(bool on) { imu_supported_.store(on); }
     void set_imu_v2_supported(bool on) { imu_v2_supported_.store(on); imu_supported_.store(on); }
     FakeNativeImu native;
     void set_max_imu_rate(unsigned hz) { max_imu_rate_.store(hz); }
     void set_exchange_imu_count(unsigned count) { exchange_imu_count_.store(count); }
-    // IMU V2 timestamps as 1.3.0-rc3 publishes 1125 Hz from a +1.6% chip on
-    // the MCU-time grid: 875 us steps with one skipped chip sample (1750 us)
-    // every 64th. Default is a uniform 10 ms step.
+    // Ordinary high-rate V2 selection keeps real chip sample times: a +1.6%
+    // chip at 1125 Hz gives 875 us steps with one skipped chip sample (1750 us)
+    // every 64th. Native mode always uses FakeNativeImu's 1125/d MCU grid.
+    // Default is a uniform 10 ms step outside native mode.
     void set_imu_exact_grid_steps(bool on) { imu_grid_steps_.store(on); }
     unsigned stream_start_attempts() const { return stream_start_attempts_.load(); }
     unsigned imu_queries() const { return imu_queries_.load(); }
@@ -412,6 +415,40 @@ private:
             case tp::Cmd::MotorEnable:
                 pty_.send_response(f.seq, f.cmd, {});
                 return;
+            case tp::Cmd::ImuCalibration: {
+                if (f.payload.size() == 2 && f.payload[0] == 1) {
+                    const uint8_t op = f.payload[1];
+                    if (op == 10 && fw_patch_ == 6) {
+                        tx::ImuCapabilities c{};
+                        c.version = c.capture = 1;
+                        c.role = imu_role;
+                        c.features = imu_features;
+                        c.frame_bytes = 58;
+                        c.divisors = 11;
+                        c.max_batch = c.role == 1 ? 8 : 6;
+                        c.base_hz = 1125;
+                        c.mag_hz = 100;
+                        c.accel_mask = c.gyro_mask = 15;
+                        for (unsigned d = 0; d < 11; ++d) c.accel_dlpf[d] = c.gyro_dlpf[d] = 64;
+                        pty_.send_response(f.seq, f.cmd, pod_bytes(&c, sizeof(c)));
+                        return;
+                    }
+                    if ((op == 14 && fw_patch_ == 6) ||
+                        (op == 11 && fw_patch_ == 4 && fw_build_ == 12)) {
+                        tx::ImuBaseMount b{1,2,2,1,{0,4,2},1,{-0.0152f,0.0325f,0.0489f},{0,0,0,1}};
+                        pty_.send_response(f.seq, f.cmd, pod_bytes(&b, sizeof(b)));
+                        return;
+                    }
+                    if (op == 11 && fw_patch_ >= 5) {
+                        tx::ImuMount m{2,2,2,1,{0,4,2},1,{-0.00945f,-0.0325f,0.04365f},
+                                       {0,0,-0.70710678f,0.70710678f}};
+                        pty_.send_response(f.seq, f.cmd, pod_bytes(&m, sizeof(m)));
+                        return;
+                    }
+                }
+                pty_.send_nack(f.seq, tp::ErrorCode::InvalidParam);
+                return;
+            }
             case tp::Cmd::GetMotorControlDiag: {
                 tp::MotorControlDiag d{};
                 d.version = stop_case == 6 ? 2 : 1;
@@ -891,7 +928,11 @@ private:
     uint16_t imu_seq_{0};
     std::atomic<bool> imu_grid_steps_{false};
     std::vector<uint8_t> imu_v2_packet_() {
-        imu_time_ += imu_grid_steps_.load() ? (imu_seq_ % 64 == 63 ? 1750 : 875) : 10000;
+        if (native.s.divisor) {
+            imu_time_ = native.next_grid_us();
+        } else {
+            imu_time_ += imu_grid_steps_.load() ? (imu_seq_ % 64 == 63 ? 1750 : 875) : 10000;
+        }
         tp::ImuData raw{};raw.accel_z=1000;raw.timestamp_us=uint32_t(imu_time_);raw.seq=imu_seq_++;
         if (native.s.divisor) {
             raw.valid_flag = 3;

@@ -92,12 +92,16 @@ AckResponse Transport::send_cmd(protocol::Cmd cmd,
     unsigned max_retries = retry == RetryMode::Once ? 0u : cfg_.max_retries;
     const bool follower_read = cmd == protocol::Cmd::SlaveExchange &&
         retry == RetryMode::SameSeq && half_duplex_.load() && follower_telemetry_only(payload);
+    const bool leader_read = cmd == protocol::Cmd::LeaderExchange &&
+        retry == RetryMode::SameSeq && half_duplex_.load() &&
+        payload.size() == sizeof(protocol::LeaderExchangeRequest) &&
+        payload[0] == protocol::LEADER_EXCHANGE_VERSION &&
+        payload[1] == 0 && payload[2] == 0 && payload[3] == 0;
     if (!max_retries && cfg_.retry_follower_telemetry && follower_read)
         max_retries = 1;
     // Readout of the polled leader queue consumes the batch. Only an
     // identical 0x5E while we retain the half-duplex turn can replay it.
-    if (!max_retries && cfg_.retry_leader_exchange && cmd == protocol::Cmd::LeaderExchange &&
-        retry == RetryMode::SameSeq && half_duplex_.load())
+    if (!max_retries && cfg_.retry_leader_exchange && leader_read)
         max_retries = 1;
     // A SameSeq retry is only safe if nothing else reaches the device between
     // the attempts: the firmware keeps ONE cached reply (for the last frame it
@@ -134,11 +138,12 @@ AckResponse Transport::send_cmd(protocol::Cmd cmd,
             if (!held.owns_lock()) turn = half_duplex_turn_(t, cmd);
             write_frame_(pack_frame(cfg_.peer, seq,
                          protocol::FrameType::CMD_NEED_ACK, cmd, payload), cmd);
-            // A concurrent status/enable query can consume 13 ms of a 15 ms
-            // poll before TX. RC12 commits the batch on send. Give the ACK
-            // its full budget after writing, keeping the turn wait bounded.
-            const auto left = follower_read ? t : t - std::chrono::duration_cast<std::chrono::milliseconds>(
-                                      std::chrono::steady_clock::now() - attempt_start);
+            // Both read-only exchanges consume a batch on the MCU. Bound the
+            // half-duplex turn separately so contention cannot consume the ACK
+            // budget before TX. Command and target deadlines remain end-to-end.
+            const auto left = (follower_read || leader_read) ? t :
+                t - std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - attempt_start);
             const bool answered =
                 fut.wait_for(std::max(left, std::chrono::milliseconds(1))) == std::future_status::ready;
             if (answered) {

@@ -72,7 +72,9 @@ def test_invalidate_bad_stream_even_during_veto(fault, after_seed):
     if fault == "seq":
         row.seq += 1
     elif fault == "period":
-        row.mcu_timestamp_us += 6000
+        # At d=11 a skipped grid tick can reach ~2 nominal periods; exceed the
+        # firmware's 2.1-period discontinuity bound instead.
+        row.mcu_timestamp_us += 12000
     elif fault == "temp":
         row.temperature_c = float("nan")
     elif fault == "boot":

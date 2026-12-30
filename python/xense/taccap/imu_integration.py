@@ -6,7 +6,7 @@ from typing import NamedTuple
 import numpy as np
 
 from .imu_compensation import GyroOutputs
-from .imu_fusion import _interval, _require, _sample, _temp, _vec
+from .imu_fusion import _grid_period_ok, _interval, _require, _sample, _temp, _vec
 
 
 class MotionIntegral(NamedTuple):
@@ -144,7 +144,6 @@ def motion_veto(samples, trace, *, before, after):
     _require(
         trace.accel_div == trace.gyro_div and 0 <= trace.accel_div <= 10, "invalid ODR"
     )
-    period = (trace.accel_div + 1) / 1125
     previous = None
     values = []
     times = []
@@ -154,7 +153,7 @@ def motion_veto(samples, trace, *, before, after):
             _temp(row)
             if previous is not None:
                 _require(
-                    abs(_interval(previous, row) - period) < period / 2,
+                    _grid_period_ok(_interval(previous, row), trace.accel_div + 1),
                     "invalid period",
                 )
             previous = row.mcu_timestamp_us, row.seq

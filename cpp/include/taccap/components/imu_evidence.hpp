@@ -69,9 +69,16 @@ public:
               now && (sample.valid_flag & 3) == 3 && !sample.saturation_mask &&
               sample.accel_fs == m.accel_fs && sample.gyro_fs == m.gyro_fs, "Invalid V3 sample");
         if (count_) {
-            const double periods = double(now-last_) * .001125 / m.divisor;
-            check(now > last_ && uint16_t(seq_+1) == sample.seq && periods > .5 && periods < 1.5,
-                  "Discontinuous V3 sample");
+            // Firmware 1.3.4.13 emits native V3 frames on the MCU grid
+            // (1125/divisor Hz). A slow chip skips the grid points without a
+            // fresh raw sample: one skipped tick is about two nominal periods.
+            // Match the firmware's own 2.1-period fault threshold so a
+            // legitimate skipped tick is not rejected as a discontinuity.
+            const uint64_t dt = now - last_;
+            const uint64_t min_dt = 500000ULL * m.divisor / 1125ULL;
+            const uint64_t max_dt = 2100000ULL * m.divisor / 1125ULL;
+            check(now > last_ && uint16_t(seq_+1) == sample.seq &&
+                  dt >= min_dt && dt <= max_dt, "Discontinuous V3 sample");
         }
         if (m.flags & 8)
             check((sample.valid_flag & 8) && sample.temperature_c >= m.low &&

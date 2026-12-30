@@ -86,6 +86,26 @@ def _interval(prev, s):
     return dt
 
 
+def _grid_period_ok(dt, divisor):
+    """Firmware 1.3.4.13 native V3 grid interval, including a skipped tick.
+
+    Normal grid steps are nominally divisor/1125 s; a slow chip skips a grid
+    point without a fresh raw sample (~2 nominal periods). Match the firmware's
+    exact integer microsecond bounds (0.5 .. 2.1 nominal periods).
+    """
+    us = round(dt * 1e6)
+    return 500000 * divisor // 1125 <= us <= 2100000 * divisor // 1125
+
+
+def _grid_diff_ok(diff_us, divisor):
+    return bool(
+        np.all(
+            (diff_us >= 500000 * divisor // 1125)
+            & (diff_us <= 2100000 * divisor // 1125)
+        )
+    )
+
+
 class _UnstableRest(ValueError):
     """A valid stream with insufficient physical evidence of rest."""
 
@@ -118,13 +138,12 @@ def _window(rows, trace, *, session_fit=False):
             trace.accel_div == trace.gyro_div and 0 <= trace.accel_div <= 10,
             "invalid ODR",
         )
-        period = (trace.accel_div + 1) * 1e6 / 1125
         times = np.array([s.mcu_timestamp_us - first for s in rows])
         # Instantaneous temperatures have quantization noise. Bound both
         # the excursions and drift of one-second averages. Never smooth the gyro.
         blocks = np.array_split(np.asarray(temp), max(1, int(times[-1] // 1_000_000)))
         _require(
-            np.all(np.abs(np.diff(times) - period) < 0.5 * period),
+            _grid_diff_ok(np.diff(times), trace.accel_div + 1),
             "discontinuous V3 stationary interval",
         )
         _require_rest(
@@ -250,9 +269,8 @@ class SessionGyroBias:
         start, end, temperature, _ = _window(rows, trace, session_fit=True)
         _require(end - start >= 30_000_000, "need 30 seconds of validation")
         gap = _interval((self.last_us, self.last_seq), rows[0])
-        period = (trace.accel_div + 1) / 1125
         _require(
-            abs(gap - period) < 0.5 * period
+            _grid_period_ok(gap, trace.accel_div + 1)
             and all(abs(_temp(s) - self.temperature_c) <= 1 for s in rows),
             "validation outside fitted interval or temperature",
         )
@@ -635,8 +653,10 @@ class Attitude:
                     if self.last
                     else _interval(b.holdout_end or (b.last_us, b.last_seq), sample)
                 )
-                period = (self.trace.accel_div + 1) / 1125
-                _require(abs(elapsed - period) < 0.5 * period, "V3 period mismatch")
+                _require(
+                    _grid_period_ok(elapsed, self.trace.accel_div + 1),
+                    "V3 period mismatch",
+                )
                 _require(
                     now > b.last_us
                     and self.trace.generation == b.generation

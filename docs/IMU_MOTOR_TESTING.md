@@ -190,7 +190,7 @@ finally:
 ## 5. 时间、帧率和序列号的解释
 
 - IMU 当前固件开流后约每 10 ms 采样，上报设置为 10/50/100 Hz 时，采样线程仍约 100 Hz。`seq` 是 16 位采样序号，低上报频率自然会跨号；先按设备时间和抽样倍率解释，不能直接把所有跨号加成丢包数。遇到回绕用无符号模差，遇到重启先切分会话。
-- SDK 会滤除相邻完整相同的 IMU 载荷。回调计数是被交付的新样本数，不是所有线上帧数；必要时结合 Transport 帧数和固件 UART 计数区分重复包、丢包及采样变慢。
+- SDK 的 `on_data` 会滤除与上一条完整相同的 IMU 载荷（含序号、时标、会话），原生 V3 的 `on_data_v3` 不去重。静止时数值相同但序号/时标变化的帧仍会交付；回调计数不是所有线上帧数，必要时结合 Transport 帧数和固件 UART 计数区分重复包、丢包及采样变慢。
 - `mcu_timestamp_us` 表示设备侧时间；`timestamp_is_64bit=True` 是协商后的原生 V2，legacy 展开时间仍有歧义。保存 `boot_session_id`、`timestamp_valid`、`timestamp_discontinuity`，会话首帧的 discontinuity 与运行中意外跳变分别处理。
 - `host_time` 与 callback 中的 `time.monotonic()` 属于主机单调时钟；当前解码位于分发路径，不能把它当作精确 UART 到达或硬件采样时刻。它们可反映应用接收/分发节奏，不能和设备启动时基直接相减声称端到端延迟，也不证明多设备同步。
 - 电机 `s.raw.status_timestamp_ms` 是设备最近一次实际状态反馈时刻；结合 `monitor_version`/有效标志检查其推进，避免“主机持续收到旧状态”假稳定。`monitor_version=0` 表示扩展缺失，零填充字段不能当作已测零故障。

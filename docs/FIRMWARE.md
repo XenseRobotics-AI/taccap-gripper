@@ -56,9 +56,11 @@ V2 使用 source_mask=0x0020，保持电机与编码器 source 位和速率不�
 旧 DWT 固件仍会再次回退，根治需要升级固件。旧包无法排除所有重启歧义。
 `IMU::decode` 是无状态解码；`read_once` 与每个 `on_data` 订阅分别维护时间线。
 
-`on_data` 现在过滤连续字节完全相同的 IMU DATA 载荷，减少缓存重复引起的重复积分；
+`on_data` 过滤与上一条连续字节完全相同的 IMU DATA 载荷，减少缓存重复引起的重复积分；
+载荷包含序号、时标与会话，因此静止时六轴数值相同但序号/时标更新的帧不会被去重。
+原生 V3 的 `on_data_v3` 不做载荷去重（固件保证同一原始样本不重复发射）。
 原始传输订阅与 `read_once` 不过滤。多个订阅者各自保有去重及时间线状态。
-回调频率因此可能由约 1000 Hz 降至约 100 Hz；不要把回调次数当成串口接收帧数。
+回调频率可能因旧设备约 1000 Hz 重复缓存而降低；不要把回调次数当成串口接收帧数。
 使用者必须检查 `timestamp_valid`，无效样本不能用于积分；这不是坐标系或精度修正。
 
 **集成限制：**这是 C++ `ImuSample` 布局变更，所有链接消费者必须重编译，不能仅替换共享库。
@@ -144,7 +146,7 @@ python python/examples/ota_update.py \
 ```
 
 **The two roles have independent version numbers** — at the time of writing the
-leader and follower are both 1.3.3 (1.3.3 was released for both roles together), but
+leader and follower are both 1.3.5 (official release; both roles share the number), but
 the two lines stay independent and neither is ever "behind" the other. Both
 carry the same control-UART receive fix, which lives in shared code.
 The roles were briefly forced onto one number; that was dropped on 2026-09-24.
@@ -163,7 +165,7 @@ Compare versions only within one role.
 
 Note the build output keeps the Makefile's unversioned name
 (`build/master/tc-gu-01-master.bin`), while the images released under
-`firmware/` carry the version (`tc-gu-01-master-1.3.3.bin`). That is deliberate:
+`firmware/` carry the version (`tc-gu-01-master-1.3.5.bin`). That is deliberate:
 a build artifact is whatever you just compiled, a release is a specific version
 someone may still be holding a copy of months later. **If you promote a local
 build into `firmware/`, rename it and update `firmware/manifest.json` in the

@@ -17,10 +17,18 @@ struct FakeNativeImu {
     std::atomic<bool> enabled{false}, fault{false}, wrong_generation{false};
     std::atomic<bool> lose_tail{false}, skip_seq{false}, wrong_mode{false};
     std::atomic<bool> change_session{false};
+    // Firmware 1.3.4.13 native grid output. skip_grid_tick makes the next
+    // emitted frame jump two grid points (~2 nominal periods); skipped_raw
+    // models a fast chip whose extra raw FIFO records are not emitted.
+    std::atomic<bool> skip_grid_tick{false};
+    std::atomic<unsigned> skipped_raw{0};
     std::atomic<bool> v3{false}, bad_caps{false}, bad_fs{false}, change_fs{false};
     tp::NativeImuStatus s{};
     std::atomic<bool> profiles{false}, bad_filter{false}, bad_mag_time{false}, overflow{false};
     uint8_t af = 2, gf = 3, ad = 0, gd = 0;
+    std::atomic<uint64_t> raw_records{0};
+    uint64_t grid_t0 = 0, grid_k = 0;
+    bool grid_started = false;
 
     bool profile_start(Pty& pty, const tb::Frame& f) {
         if (f.cmd == tp::Cmd::StartStream) {
@@ -44,7 +52,7 @@ struct FakeNativeImu {
     std::atomic<int> corrupt_mag{0};
     std::atomic<bool> repeat_start_fault{false};
     std::atomic<uint32_t> magnetic_count{300};
-    // The PTY produces one A/G row per 10 ms of simulated device time.
+    // The PTY produces one magnetic row per emitted A/G grid frame when set.
     std::atomic<bool> mag_follow_imu{false};
 
     void magnetic(Pty& pty, const tb::Frame& f) {
@@ -57,7 +65,12 @@ struct FakeNativeImu {
             return;
         }
         const bool aligned = mag_follow_imu.load();
-        const uint32_t count = aligned ? uint32_t(s.published) : magnetic_count.load();
+        // The magnetometer runs at 100 Hz independently of the IMU grid
+        // (1125/divisor Hz): one observation per 10 ms of MCU time, aligned to
+        // the first IMU timestamp.
+        const uint32_t aligned_count = s.published && s.last_us >= s.first_us
+            ? uint32_t(1U + (s.last_us - s.first_us) / 10000ULL) : 0U;
+        const uint32_t count = aligned ? aligned_count : magnetic_count.load();
         const uint64_t origin = aligned ? s.first_us : 10000;
         const auto stamp = [origin](uint32_t index) { return origin + index * 10000ULL; };
         if (!q.session || s.session != q.session || s.generation != q.generation || q.cursor > count) {
@@ -69,7 +82,9 @@ struct FakeNativeImu {
         h.generation = s.generation; h.session = s.session;
         h.published = h.observations = count;
         h.latest_us = count ? stamp(count - 1) : 0;
-        h.poll_us = h.latest_us + 100;
+        // poll_us is the current MCU service time, distinct from the older
+        // magnetic conversion time (100 Hz vs the 1125/divisor IMU grid).
+        h.poll_us = aligned && s.published ? s.last_us + 100 : h.latest_us + 100;
         h.first = std::max(q.cursor, count > tp::MAG_CAPACITY ? count - tp::MAG_CAPACITY : 0u);
         h.count = std::min(24u, count - h.first);
         h.mode = 8; h.delay_ctrl = 0x80; h.slv0_ctrl = 0x81; h.polls = 3400; h.age_count = 3300; h.max_age_us = 9876;
@@ -145,7 +160,24 @@ struct FakeNativeImu {
         s.version = 1;
         s.generation = generation;
         s.divisor = rate & tp::NATIVE_IMU_FLAG ? uint8_t(rate) : 0;
+        raw_records.store(0);
+        grid_started = false;
+        grid_t0 = grid_k = 0;
     }
+
+    // Native grid timestamps: t0 + floor(k * 1e6 * divisor / 1125), k >= 0.
+    uint64_t next_grid_us() {
+        if (!grid_started) {
+            grid_started = true;
+            grid_t0 = UINT64_C(0x200000000);
+            grid_k = 0;
+        } else {
+            grid_k += skip_grid_tick.exchange(false) ? 2 : 1;
+        }
+        return grid_t0 + (grid_k * 1000000ULL * s.divisor) / 1125ULL;
+    }
+
+    uint64_t raw_count() const { return raw_records.load() + s.warmup; }
 
     bool sealed() const { return s.flags & tp::NativeImuFlag::Sealed; }
 
@@ -157,6 +189,10 @@ struct FakeNativeImu {
             s.first_us = us;
             s.session = session;
         }
+        // valid_records/published count emitted grid frames; raw pairing and
+        // DRDY evidence count raw FIFO records plus warmup. A fast chip can
+        // consume raw records that were never emitted.
+        raw_records.fetch_add(1 + skipped_raw.load());
         ++s.valid_records;
         ++s.published;
         s.last_seq = seq;
@@ -281,7 +317,7 @@ struct FakeNativeImu {
             t.generation = s.generation;
             t.session = s.session;
             t.arms = 1;
-            t.paired = static_cast<uint32_t>(s.valid_records);
+            t.paired = static_cast<uint32_t>(raw_count());
             t.edges = bad_trace ? 0 : t.paired;
             std::vector<uint8_t> bytes(sizeof(t));
             std::memcpy(bytes.data(), &t, sizeof(t));
@@ -295,7 +331,7 @@ struct FakeNativeImu {
             t.role = 1;
             t.generation = s.generation;
             t.session = s.session;
-            t.drdy_events = 80000;
+            t.drdy_events = static_cast<uint32_t>(raw_count());
             std::vector<uint8_t> bytes(sizeof(t));
             std::memcpy(bytes.data(), &t, sizeof(t));
             pty.send_response(f.seq, f.cmd, bytes);

@@ -137,8 +137,10 @@ def test_target_version_defaults_to_the_identified_image_version():
     declared = mod._load_manifest()["images"]["slave"]["version"]
     _role, meta = mod._identify_image(_shipped("slave"))
     v = mod._parse_version(meta["version"])
-    assert f"{v.major}.{v.minor}.{v.patch}" == declared
-    assert v.build == 0
+    parts = [v.major, v.minor, v.patch]
+    if v.build:
+        parts.append(v.build)
+    assert ".".join(map(str, parts)) == declared
 
     # An unidentified image still falls back to 0.0.0 rather than guessing.
     zero = mod._parse_version(None)

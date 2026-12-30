@@ -364,7 +364,7 @@ motor's own firmware, checked against the required minimum. It is read-only:
 
 ```bash
 python python/examples/follower_status.py left
-# [fw] FirmwareVersion(1.3.3.0)
+# [fw] FirmwareVersion(1.3.5.0)
 # [motor] MotorModel(RS00, id=1, from flash, t_max=14.0Nm, v_max=33.0rad/s)
 # [motor fw] 0.0.3.32  (...)  OK
 ```
@@ -389,6 +389,7 @@ Logs: every process writes a DEBUG log to `~/.taccaplogs/session_*.log`
 ## Documentation
 
 - [docs/USAGE.md](docs/USAGE.md) ([中文](docs/USAGE-zh.md)) — end-to-end bring-up of gripper, wrist camera and tactile sensor
+- [XTac-UMI-Description](https://github.com/XenseRobotics-AI/xtac-umi-description) — URDF, Xacro, MJCF and USD models and frame definitions of the XTac-UMI G1 leader and follower grippers (v0.4.2), including the IMU and wrist camera frames
 - [docs/INSTALL.md](docs/INSTALL.md) — build options, C++-only builds, environment traps
 - [docs/MOTOR_OTA.md](docs/MOTOR_OTA.md) ([中文](docs/MOTOR_OTA-zh.md)) — updating the follower's motor firmware over USB-C
 - [docs/CALIBRATION.md](docs/CALIBRATION.md) — encoder zero, travel span, fisheye intrinsics
@@ -419,7 +420,7 @@ Apache-2.0. Copyright (c) 2026 XenseRobotics Co., Ltd.
 
 ### Gyroscope-only static calibration
 
-Use a locked, stationary fixture in any orientation with a matching master or follower firmware (development build 1.3.3.2). Stop all streams first. A slow steady rotation can look like bias. Use the exclusive group 8 with action 9, never fall back to combined +Z calibration. C++ uses IMU::calibration_transaction with ImuAction::StaticGyro and kImuGyroOnly.
+Use a locked, stationary fixture in any orientation with a matching master or follower firmware (release 1.3.5.0). Stop all streams first. A slow steady rotation can look like bias. Use the exclusive group 8 with action 9, never fall back to combined +Z calibration. C++ uses IMU::calibration_transaction with ImuAction::StaticGyro and kImuGyroOnly.
 
 Python callers should read Calibration(imu).read(), prepare a GYRO_ONLY ticket, call static_gyro(ticket, confirmed_stationary=True), then verify(ticket). Check the candidate and call save_gyro_receipt(new_path, ticket, verified) before commit_verified(ticket, verified, verified.active, confirmed=True). Confirm with the user before writing. Abort an owned pending candidate on cancellation before commit. Never repeat a commit on timeout. Use verify_persistence for readback and verify_gyro_restart(path) after a physical power cycle. A receipt alone is not proof of persistence.
 

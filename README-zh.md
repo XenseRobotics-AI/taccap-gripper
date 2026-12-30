@@ -354,6 +354,7 @@ python python/examples/follower_status.py left
 ## 文档
 
 - [docs/USAGE-zh.md](docs/USAGE-zh.md)([English](docs/USAGE.md))—— 夹爪、腕部相机、视触觉传感器的完整上手流程
+- [XTac-UMI-Description](https://github.com/XenseRobotics-AI/xtac-umi-description) —— XTac-UMI G1 主爪与从爪的 URDF、Xacro、MJCF、USD 模型及坐标系定义（v0.4.2），含 IMU 与腕部相机坐标系
 - [docs/INSTALL.md](docs/INSTALL.md) —— 构建选项、纯 C++ 构建、环境陷阱
 - [docs/CALIBRATION.md](docs/CALIBRATION.md) —— 编码器零点、行程、鱼眼内参
 - [docs/EXAMPLES.md](docs/EXAMPLES.md) —— 每个示例脚本与控制器参数

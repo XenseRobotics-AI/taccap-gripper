@@ -38,6 +38,7 @@ public:
     // Firmware without 0x5E: InvalidCmd for the exchange, InvalidParam for mode 2.
     void set_exchange_supported(bool on) { exchange_supported_.store(on); }
     FakeNativeImu native;
+    std::atomic<bool> lose_first_batch{false};
     void set_max_imu_rate(unsigned hz) { max_imu_rate_.store(hz); }
     unsigned stream_start_attempts() const { return stream_start_attempts_.load(); }
     unsigned imu_rate() const { return imu_rate_.load(); }
@@ -105,7 +106,8 @@ private:
         imu.timestamp_us = 10000u * imu.seq + 1u;
         if (native.s.divisor) {
             if (native.sealed()) return;
-            const uint64_t stamp = imu.timestamp_us, session = 42;
+            const uint64_t stamp = native.next_grid_us(), session = 42;
+            imu.timestamp_us = uint32_t(stamp);
             uint8_t payload[44];
             std::memcpy(payload, &imu, 28);
             std::memcpy(payload+28, &stamp, 8);
@@ -217,6 +219,8 @@ private:
                 }
                 ++exchanges_;
                 last_reply_ = take_reply_();
+                if (last_reply_.size() > sizeof(tp::LeaderExchangeResponseHeader) &&
+                    lose_first_batch.exchange(false)) return;
                 if (corrupt_.exchange(false) && last_reply_.size() > 9) last_reply_[9] = 0xFF;
                 if (drop_.load()) { drop_.fetch_sub(1); return; }
                 if (const int ms = delay_ms_.load()) {

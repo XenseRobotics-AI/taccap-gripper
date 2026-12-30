@@ -135,7 +135,25 @@ struct ImuPaired {
     ImuReason reason;
     uint8_t accel_fs, gyro_fs, divisor, reserved[3];
 };
-static_assert(sizeof(ImuCapabilities)==40 && sizeof(ImuPaired)==80);
+// 0x6B {01 0B}: read-only model nominal IMU -> camera optical frame.
+// Schema 2 stores the optical origin in the IMU/body frame and the optical
+// orientation in the IMU frame (x y z w). Schema 1 was the older B->S reply
+// and is rejected rather than mislabeled as optical.
+struct ImuMount {
+    uint8_t schema, role, side, axes;   // role 1 master/2 follower, side 1 L/2 R
+    uint8_t model_version[3], source;   // source 1 nominal, not measured
+    float t_imu_optical_m[3];
+    float q_imu_from_optical[4];
+};
+// 0x6B {01 0E}, schema 1. Pre-release firmware used {01 0B} for this layout.
+struct ImuBaseMount {
+    uint8_t schema, role, side, axes;   // role 1 master/2 follower, side 1 L/2 R
+    uint8_t model_version[3], source;   // source 1 nominal, not measured
+    float t_base_imu_m[3];
+    float q_base_from_imu[4];
+};
+static_assert(sizeof(ImuCapabilities)==40 && sizeof(ImuPaired)==80 &&
+              sizeof(ImuMount)==36 && sizeof(ImuBaseMount)==36);
 struct ImuCalibrationRecord {
     int16_t gyro[3], accel[3];
     uint8_t valid;
@@ -177,6 +195,13 @@ public:
     ImuCorrected read_corrected();
     // Missing descriptor on older firmware is explicit. Transport errors propagate.
     std::optional<ImuCapabilities> capabilities();
+    // Read-only 0x6B {01 0B} nominal IMU -> camera optical extrinsic.
+    // Older firmware without the query returns nullopt. No Flash write and
+    // no transform is applied to samples.
+    std::optional<ImuMount> read_mount();
+    static ImuMount decode_mount(const std::vector<uint8_t>& payload);
+    std::optional<ImuBaseMount> read_base_mount();
+    static ImuBaseMount decode_base_mount(const std::vector<uint8_t>& payload);
     ImuPaired read_paired(); // atomic latest snapshot, not a stream
     static ImuPaired decode_paired(const std::vector<uint8_t>& payload);
     static ImuCapabilities decode_capabilities(const std::vector<uint8_t>& payload);
@@ -301,9 +326,11 @@ private:
     std::shared_ptr<std::atomic<bool>> chip_mask_ = std::make_shared<std::atomic<bool>>(false);
     void set_version_hint_(const protocol::FirmwareVersion& v) {
         // Known builds only. Explicit capability readback supersedes this hint.
-        *chip_mask_ = v.major == 1 && v.minor == 3 && v.patch == 4 &&
-                      v.build >= 9 && v.build <= 11;
+        *chip_mask_ = v.major == 1 && v.minor == 3 &&
+                      ((v.patch == 4 && v.build >= 9 && v.build <= 12) ||
+                       (v.patch == 6 && v.build == 1));
     }
+    std::optional<std::vector<uint8_t>> query_mount_(uint8_t op);
     struct Capture;
     std::shared_ptr<Capture> capture_;
     protocol::NativeImuStatus query_native_(bool seal, uint32_t generation);

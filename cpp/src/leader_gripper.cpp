@@ -355,10 +355,12 @@ bool LeaderGripper::start_exchange_(unsigned imu_hz, unsigned encoder_hz, unsign
     }
 
     t_.set_half_duplex(true);
-    // A stuck reply must not hold the link longer than a couple of periods.
+    // Native polling consumes queued samples. At 500 Hz a 5 ms deadline
+    // can discard the first batch under host scheduling jitter. Give native
+    // reads the same minimum ACK window as follower telemetry.
     const auto period = std::chrono::microseconds(1'000'000 / exchange_hz);
     const auto timeout = std::chrono::milliseconds(std::max<long long>(
-        5, std::chrono::duration_cast<std::chrono::milliseconds>(2 * period).count()));
+        divisor ? 15 : 5, std::chrono::duration_cast<std::chrono::milliseconds>(2 * period).count()));
     // Re-enter the exchange after the firmware's lease fallback with the same
     // configuration (sources, rates and the negotiated IMU format).
     std::function<void()> rearm;

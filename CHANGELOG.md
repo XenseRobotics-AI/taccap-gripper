@@ -5,16 +5,52 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
-
-## [0.5.3-rc4] - 2026-12-28
+## [0.5.5-rc1] - 2026-12-30
 
 ### Added
 
-- Follower firmware 1.3.4-rc12 exposes read-only stop and control-loop
-  diagnostics. Use C++ or Python `motor.control_diagnostics(age)` for current
-  transition state and up to 16 retained timing events, newest first.
+- Support follower stop confirmation and `motor.control_diagnostics(age)`
+  with firmware 1.3.4.12 and capability bit 12 on 1.3.6.1.
+- Expose Base-to-IMU nominal geometry via `IMU.read_base_mount()`. Keep
+  `IMU.read_mount()` for optical geometry. The default bundled images
+  remain the official 1.3.5 release.
 
+### Fixed
+
+- Exclude frames received before capture setup from a restarted native capture.
+  Continue rejecting missing or invalid samples in the current capture.
+- Separate bus wait and reply deadlines for read-only 0x5D and 0x5E polls.
+  Use a 15 ms minimum ACK window for native leader polling.
+  Preserve command deadlines and report chip saturation via V3 and 0x61.
+
+## [0.5.4] - 2026-12-29
+
+### Changed
+
+- **Bundled firmware 1.3.5 rebuilt after the `v1.3.5` tag moved** (`db5465d` ->
+  `eb15173`; the version still reports `1.3.5.0`). SDK 0.5.3 shipped the first
+  1.3.5 images, which emitted native V3 frames on the MCU 1125/divisor grid.
+  The rebuilt images publish every chip sample with its own sample timestamp;
+  the grid is gone. On slow chips the grid skipped ticks and on fast chips it
+  dropped records, so adjacent timestamps could be two periods apart although
+  `seq` stayed contiguous, and collectors that count missing samples by a
+  1.5-period gap falsely reported `imu_lost_samples`. The native rate follows
+  the chip ODR (about 1120-1136 Hz); `rate_hz` metadata stays nominal. No SDK
+  API change. Anyone holding the 0.5.3 images should reflash from 0.5.4.
+
+## [0.5.3] - 2026-12-29
+
+### Added
+
+- **SDK 0.5.3 official release.** Ship TC-GU-01 firmware 1.3.5.0
+  (`v1.3.5`, `db5465d`) for leader and follower. Behavior matches the 1.3.4
+  official (RC13) images; the version was raised from 1.3.4.0 to 1.3.5.0
+  because collectors gate body-axis IMU handling on firmware >= 1.3.4.6.
+- Read the model nominal IMU -> camera optical extrinsic with
+  `IMU.read_mount()` (`0x6B {01 0B}`, schema 2): optical origin in the
+  IMU/body frame and `q_imu_from_optical` xyzw. Old firmware without the query
+  returns `None`; schema 1 B->S replies are rejected. The bundled leader
+  and follower 1.3.5.0 official images (`v1.3.5`, `db5465d`) return schema 2.
 - Measure overlapping Allan variance per SI axis in Python. Reject white
   noise and bias random walk fits that lack support in the measured band.
 - Track gyro bias per session with `DynamicGyroBias`. External rest
@@ -112,14 +148,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   12,312,635 valid samples verified.
 
 ### Fixed
-
-- On a detected 1.3.4 build 12 or later in that line, controller shutdown
-  cancels queued targets, sends one acknowledged disable and checks fresh
-  Reset feedback. Explicit stop reports confirmation errors after cleanup.
-  Older firmware retains its original shutdown sequence.
-- Keep the historical protocol comparisons in CI. Check command 0x5F and
-  its payload together whenever present. Use `--require-motor-diag` to
-  require both on the RC12 baseline.
 
 - On excessive uncertainty, retain a valid stable bias and pause magnetic
   fusion. Reacquire after qualified rest instead of permanently losing the

@@ -126,6 +126,22 @@ def test_sealed_and_cross_language():
         audit.feed(x, 4)
 
 
+def test_grid_steps_and_skipped_tick_are_not_discontinuities():
+    audit = Interval(RAW, TRACE)
+    audit.feed(row(0, us=100000), 4)
+    audit.feed(row(1, us=100889), 4)
+    audit.feed(row(2, us=101778), 4)
+    assert audit.status()["count"] == 3
+    skipped = Interval(RAW, TRACE)
+    skipped.feed(row(0, us=100000), 4)
+    skipped.feed(row(1, us=101778), 4)
+    assert skipped.status()["count"] == 2
+    too_long = Interval(RAW, TRACE)
+    too_long.feed(row(0, us=100000), 4)
+    with pytest.raises(ProtocolError, match="Discontinuous"):
+        too_long.feed(row(1, us=101867), 4)
+
+
 @pytest.mark.parametrize(
     "kw",
     [

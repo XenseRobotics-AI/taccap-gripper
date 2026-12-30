@@ -20,7 +20,7 @@
 | B | 0x6C 快照或 V3 主机复算，只读，残差、温度模型默认缺失。主机运行偏置仅会话内存 | IMU::read_paired、ImuEvidence / imu.read_paired、Interval、GyroCompensator | test_imu_evidence、test_imu_compensation、test_imu_tracking |
 | M | 0x6A 游标历史只读 RAM，约 100 Hz 标称，µT 与 int16。硬软铁经 C 另存。无有效场时禁用航向更新 | 两端 read_mag_batch / 另有 Calibration.stage_mag、MagPump | test_imu_magnetic、test_imu_recording |
 | F | 主机计算，输入 R 和可选 M，默认无可靠绝对北向。状态留 RAM | ImuAttitude 的 wxyz / Attitude.quaternion_wxyz、mode | test_imu_fusion、test_imu_heading |
-| T | 0x16、1A、V3，MCU µs 只读，UTC ns 由主机映射，外参和锚点默认缺失 | ImuSampleV3、native_trace / imu_recording.export_wrist | test_imu_time、test_imu_recording |
+| T | 0x16、1A、V3，MCU µs 只读，UTC ns 由主机映射；0x6B 01 0B 只读模型名义 IMU→optical 外参，实测外参和锚点默认缺失 | ImuSampleV3、native_trace、IMU::read_mount / imu_recording.export_wrist | test_imu_time、test_imu_recording、test_imu_mount |
 | — | 无对应控制，默认、存储及原生错误码均不适用 | 无 | 列入硬件或接口缺口 |
 
 错误使用十六进制。I/P/R/C/G/B/M/T 通用 01 未知命令、02 参数、03 长度、04 CRC、05 超时、20 传感器离线、30 忙。C/G 另查 40 序号、50 升级中、60 未标定及事务回读。能力查询仅将 01/02 解释为缺失。B 的 0–6 原因与协议错误分开。F、T 及主机校验失败查异常和降级状态。无对应控制时不要发探测写。

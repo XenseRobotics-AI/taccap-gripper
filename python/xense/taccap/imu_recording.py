@@ -554,7 +554,17 @@ def verify_repeat_trace(info):
         and not any(
             t[k] for k in ("reason", "fault_us", "pending_edges", "fifo_records")
         )
-        and t["records"] == b["published"] + b["warmup"]
+        and t["records"] >= b["published"] + b["warmup"]
+        and all(
+            t["records"] == src["paired"]
+            for src in (info.get("capture_trace"),)
+            if isinstance(src, dict)
+        )
+        and all(
+            t["records"] == src["drdy_events"]
+            for src in (info.get("trace"),)
+            if isinstance(src, dict)
+        )
         and 0 <= t["duplicates"] < t["records"]
         and 0 < t["max_run"] <= t["duplicates"] + 1
         and t["window_records"] == (t["records"] - 1) % 1024 + 1
@@ -666,7 +676,12 @@ def _verify_hardware(info):
         and hw.get("generation") == b["generation"]
         and hw.get("session") == b["session"]
         and "warmup" in b
-        and hw.get("paired") == d["drdy_events"] == b["valid_records"] + b["warmup"]
+        # Paired/DRDY counters cover raw FIFO records plus warmup. From
+        # firmware 1.3.4.13 the published/valid_records counters cover emitted
+        # MCU-grid frames, so a fast chip can leave extra raw records unpaired
+        # to published frames. Raw pairing still cannot be below emitted+warmup.
+        and hw.get("paired") == d["drdy_events"]
+        and hw["paired"] >= b["valid_records"] + b["warmup"]
         and 0 <= hw.get("edges", -1) - hw["paired"] <= 64
         and 0 < hw.get("peak_pending", 0) <= 128
         and 0 <= hw.get("max_age_us", -1) <= 20000
@@ -1027,7 +1042,7 @@ def _verify_pairing(info):
         and pair.get("session") == b["session"]
         and pair.get("waits") == pair.get("recovered")
         and pair.get("waits", -1) >= 0
-        and 0 < pair.get("max_dt_us", 0) <= 1500000 * b["divisor"] // 1125
+        and 0 < pair.get("max_dt_us", 0) <= 2100000 * b["divisor"] // 1125
         and all(
             pair.get(k) == 0
             for k in (
@@ -1064,7 +1079,7 @@ def inspect_partial(path, divisor=1):
                 dt = us - prior
                 seq_errors += int(current != (seq + 1) % 65536)
                 maximum = max(maximum, dt)
-                if dt < 500000 * divisor // 1125 or dt > 1500000 * divisor // 1125:
+                if dt < 500000 * divisor // 1125 or dt > 2100000 * divisor // 1125:
                     time_errors += 1
                     too_short += int(dt < 500000 * divisor // 1125)
                     if len(gaps) < 32:
@@ -1239,7 +1254,7 @@ def _verify_segment(cap, role, *, verify_shared_rate=False):
     )
     if d.get("model_records") and "warmup" in b:
         _check(
-            d["drdy_events"] == b["valid_records"] + b["warmup"]
+            d["drdy_events"] >= b["valid_records"] + b["warmup"]
             and not d["drdy_missed"],
             "DRDY loss or FIFO counts differ",
         )
@@ -1349,7 +1364,7 @@ def _export_samples(path, target, info, clock, offset, *, customer=False):
                     ns > previous_ns
                     and 500000 * status["divisor"] // 1125
                     <= dt
-                    <= 1500000 * status["divisor"] // 1125,
+                    <= 2100000 * status["divisor"] // 1125,
                     "Time discontinuity",
                 )
                 intervals[dt] = intervals.get(dt, 0) + 1

@@ -82,6 +82,8 @@ TransportStats = _taccap_native.TransportStats
 ImuSample = _taccap_native.ImuSample
 ImuSampleV3 = _taccap_native.ImuSampleV3
 ImuCapabilities = _taccap_native.ImuCapabilities
+ImuBaseMount = _taccap_native.ImuBaseMount
+ImuMount = _taccap_native.ImuMount
 ImuPaired = _taccap_native.ImuPaired
 ImuEvidence = _taccap_native.ImuEvidence
 ImuEvidenceRow = _taccap_native.ImuEvidenceRow
@@ -330,6 +332,8 @@ __all__ = [
     "ImuSampleV3",
     "NineAxisStream",
     "ImuCapabilities",
+    "ImuBaseMount",
+    "ImuMount",
     "ImuPaired",
     "ImuEvidence",
     "ImuEvidenceRow",
