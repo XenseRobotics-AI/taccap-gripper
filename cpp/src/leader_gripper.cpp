@@ -117,13 +117,14 @@ LeaderGripper::LeaderGripper(const Config& cfg)
             auto v = protocol::decode_version(ack.data.data(),
                                               ack.data.size());
             fw_version_    = v;
-            imu_.set_version_hint_(v);
             fw_version_str = protocol::version_string(v);
         }
     } catch (...) {
         // Leave fw_version_str as "<unknown>"; we still want construction
         // to succeed even if version probe times out.
     }
+    // OTA also opens followers via LeaderGripper. Both roles use the same mask bit.
+    imu_.probe_capabilities_(fw_version_);
     try {
         auto ack = t_.send_cmd(protocol::Cmd::GetSn, {},
                                std::chrono::milliseconds(500));

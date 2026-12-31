@@ -870,6 +870,16 @@ ImuCapabilities IMU::decode_capabilities(const std::vector<uint8_t>& payload) {
     return c;
 }
 
+std::optional<ImuCapabilities> IMU::probe_capabilities_(
+    const std::optional<protocol::FirmwareVersion>& version) {
+    // Avoid sending an unknown calibration subcommand to pre-native firmware.
+    // Only the descriptor can tell us whether a zero V3 mask is authoritative.
+    if (version && version->major == 1 &&
+        (version->minor < 3 || (version->minor == 3 && version->patch < 4)))
+        return std::nullopt;
+    return capabilities();
+}
+
 std::optional<ImuCapabilities> IMU::capabilities() {
     using protocol::ErrorCode;
     try {

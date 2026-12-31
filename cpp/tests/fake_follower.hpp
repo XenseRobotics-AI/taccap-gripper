@@ -54,6 +54,8 @@ public:
                  uint8_t minor = FollowerGripper::kMinFirmwareMinor,
                  uint8_t patch = FollowerGripper::kMinFirmwarePatch, uint8_t build = 0)
         : pty_(pty), fw_major_(major), fw_minor_(minor), fw_patch_(patch), fw_build_(build) {
+        if (patch == 5 && build == 0) imu_features = 0x37f;
+        if (patch == 4 && build == 12) imu_features = 0x77f;
         status_.actual_pos = 0.60f;
         status_.control_mode = 0;
         thread_ = std::thread([this] { run_(); });
@@ -419,19 +421,8 @@ private:
                 if (f.payload.size() == 2 && f.payload[0] == 1) {
                     const uint8_t op = f.payload[1];
                     const bool dev = fw_patch_ == 6 || (fw_patch_ == 5 && fw_build_ > 0);
-                    if (op == 10 && dev) {
-                        tx::ImuCapabilities c{};
-                        c.version = c.capture = 1;
-                        c.role = imu_role;
-                        c.features = imu_features;
-                        c.frame_bytes = 58;
-                        c.divisors = 11;
-                        c.max_batch = c.role == 1 ? 8 : 6;
-                        c.base_hz = 1125;
-                        c.mag_hz = 100;
-                        c.accel_mask = c.gyro_mask = 15;
-                        for (unsigned d = 0; d < 11; ++d) c.accel_dlpf[d] = c.gyro_dlpf[d] = 64;
-                        pty_.send_response(f.seq, f.cmd, pod_bytes(&c, sizeof(c)));
+                    if (op == 10 && (dev || fw_patch_ == 5 || (fw_patch_ == 4 && fw_build_ == 12))) {
+                        native.capabilities(pty_, f, imu_role, imu_features);
                         return;
                     }
                     if ((op == 14 && dev) ||

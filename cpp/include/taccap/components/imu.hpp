@@ -324,12 +324,8 @@ private:
     friend class FollowerGripper;
     // The dispatcher may finish a callback after IMU destruction.
     std::shared_ptr<std::atomic<bool>> chip_mask_ = std::make_shared<std::atomic<bool>>(false);
-    void set_version_hint_(const protocol::FirmwareVersion& v) {
-        // Known builds only. Explicit capability readback supersedes this hint.
-        *chip_mask_ = v.major == 1 && v.minor == 3 &&
-                      ((v.patch == 4 && v.build >= 9 && v.build <= 12) ||
-                       ((v.patch == 5 || v.patch == 6) && v.build == 1));
-    }
+    std::optional<ImuCapabilities> probe_capabilities_(
+        const std::optional<protocol::FirmwareVersion>& version);
     std::optional<std::vector<uint8_t>> query_mount_(uint8_t op);
     struct Capture;
     std::shared_ptr<Capture> capture_;

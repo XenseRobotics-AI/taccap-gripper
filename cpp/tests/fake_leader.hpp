@@ -29,7 +29,11 @@ namespace taccap_test {
 
 class FakeLeader {
 public:
-    explicit FakeLeader(Pty& pty) : pty_(pty) { thread_ = std::thread([this] { run_(); }); }
+    explicit FakeLeader(Pty& pty, tp::FirmwareVersion version = {1, 2, 6, 0})
+        : pty_(pty), version_(version) {
+        thread_ = std::thread([this] { run_(); });
+    }
+    std::atomic<uint32_t> imu_features{0}; // Legacy fixture has no descriptor.
     ~FakeLeader() {
         stop_.store(true);
         if (thread_.joinable()) thread_.join();
@@ -234,8 +238,16 @@ private:
                 pty_.send_response(f.seq, f.cmd, last_reply_);
                 return;
             }
+            case tp::Cmd::ImuCalibration:
+                if (!imu_features)
+                    pty_.send_nack(f.seq, tp::ErrorCode::InvalidCmd);
+                else if (f.payload == std::vector<uint8_t>{1, 10})
+                    native.capabilities(pty_, f, 1, imu_features);
+                else
+                    pty_.send_nack(f.seq, tp::ErrorCode::InvalidParam);
+                return;
             case tp::Cmd::GetVersion: {
-                tp::FirmwareVersion v{1, 2, 6, 0};
+                const auto& v = version_;
                 std::vector<uint8_t> d(sizeof(v));
                 std::memcpy(d.data(), &v, sizeof(v));
                 pty_.send_response(f.seq, f.cmd, d);
@@ -287,6 +299,7 @@ private:
     }
 
     Pty&                    pty_;
+    const tp::FirmwareVersion version_;
     std::thread             thread_;
     std::atomic<bool>       stop_{false};
     std::atomic<bool>       exchange_supported_{true};
