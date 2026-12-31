@@ -29,7 +29,11 @@ namespace taccap_test {
 
 class FakeLeader {
 public:
-    explicit FakeLeader(Pty& pty) : pty_(pty) { thread_ = std::thread([this] { run_(); }); }
+    explicit FakeLeader(Pty& pty, tp::FirmwareVersion version = {1, 2, 6, 0})
+        : pty_(pty), version_(version) {
+        thread_ = std::thread([this] { run_(); });
+    }
+    std::atomic<uint32_t> imu_features{0}; // Legacy fixture has no descriptor.
     ~FakeLeader() {
         stop_.store(true);
         if (thread_.joinable()) thread_.join();
@@ -38,6 +42,7 @@ public:
     // Firmware without 0x5E: InvalidCmd for the exchange, InvalidParam for mode 2.
     void set_exchange_supported(bool on) { exchange_supported_.store(on); }
     FakeNativeImu native;
+    std::atomic<bool> lose_first_batch{false};
     void set_max_imu_rate(unsigned hz) { max_imu_rate_.store(hz); }
     unsigned stream_start_attempts() const { return stream_start_attempts_.load(); }
     unsigned imu_rate() const { return imu_rate_.load(); }
@@ -218,6 +223,8 @@ private:
                 }
                 ++exchanges_;
                 last_reply_ = take_reply_();
+                if (last_reply_.size() > sizeof(tp::LeaderExchangeResponseHeader) &&
+                    lose_first_batch.exchange(false)) return;
                 if (corrupt_.exchange(false) && last_reply_.size() > 9) last_reply_[9] = 0xFF;
                 if (drop_.load()) { drop_.fetch_sub(1); return; }
                 if (const int ms = delay_ms_.load()) {
@@ -231,8 +238,16 @@ private:
                 pty_.send_response(f.seq, f.cmd, last_reply_);
                 return;
             }
+            case tp::Cmd::ImuCalibration:
+                if (!imu_features)
+                    pty_.send_nack(f.seq, tp::ErrorCode::InvalidCmd);
+                else if (f.payload == std::vector<uint8_t>{1, 10})
+                    native.capabilities(pty_, f, 1, imu_features);
+                else
+                    pty_.send_nack(f.seq, tp::ErrorCode::InvalidParam);
+                return;
             case tp::Cmd::GetVersion: {
-                tp::FirmwareVersion v{1, 2, 6, 0};
+                const auto& v = version_;
                 std::vector<uint8_t> d(sizeof(v));
                 std::memcpy(d.data(), &v, sizeof(v));
                 pty_.send_response(f.seq, f.cmd, d);
@@ -284,6 +299,7 @@ private:
     }
 
     Pty&                    pty_;
+    const tp::FirmwareVersion version_;
     std::thread             thread_;
     std::atomic<bool>       stop_{false};
     std::atomic<bool>       exchange_supported_{true};

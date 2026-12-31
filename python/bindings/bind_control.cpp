@@ -209,11 +209,9 @@ void bind_control(py::module_& m) {
            "already-enabled motor cannot step it.")
         .def("stop", [](ImpedanceController& c) {
             py::gil_scoped_release g; c.stop();
-        }, "Stop the thread, command zero torque, and DISABLE the motor.\n\n"
-           "Disabling is deliberate: a zero-stiffness frame de-energizes nothing, and\n"
-           "the firmware's host watchdog would then fire and switch the run mode out\n"
-           "from under the next session. The observation goes invalid, since nothing\n"
-           "maintains it any more. Returns even if the device vanished mid-run.")
+        }, "Stop the controller and request motor disable.\n\n"
+           "On detected 1.3.4-rc12, wait for a fresh Reset and verify the last target.\n"
+           "Confirmation failures raise after cleanup. Legacy devices retain best-effort shutdown.")
         .def_property_readonly("running", &ImpedanceController::running,
                                "True between start() and stop().")
         .def("set_target", [](ImpedanceController& c, float p) {
@@ -406,9 +404,9 @@ void bind_control(py::module_& m) {
            "torque / torque range); warns for one above the envelope's effective cont.")
         .def("stop", [](ForcePositionController& c) {
             py::gil_scoped_release g; c.stop();
-        }, "Stop the thread, command zero torque, and DISABLE the motor.\n\n"
-           "Disabling is deliberate -- see ImpedanceController.stop for the measurement.\n"
-           "Returns even if the device vanished mid-run.")
+        }, "Stop the controller and request motor disable.\n\n"
+           "On detected 1.3.4-rc12, wait for a fresh Reset and verify the last target.\n"
+           "Confirmation failures raise after cleanup. Legacy devices retain best-effort shutdown.")
         .def("release", [](ForcePositionController& c) {
             py::gil_scoped_release g; c.release();
         }, "Open toward 1.0: set_target(1.0) with the grasp budget reset to the\n"

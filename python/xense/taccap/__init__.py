@@ -35,7 +35,7 @@ from .nine_axis import NineAxisStream
 
 # ---- Versioning -------------------------------------------------------------
 # Derived, never written here. The one hand-written copy is [project].version in
-# pyproject.toml; CMake reads it into PROJECT_VERSION, version.hpp.in bakes it
+# pyproject.toml; CMake reads it into TACCAP_VERSION_STRING, version.hpp.in bakes it
 # into the extension, and we take it from there.
 #
 # This was a hand-maintained _version.py until 0.2.1, and it had drifted: the
@@ -82,6 +82,7 @@ TransportStats = _taccap_native.TransportStats
 ImuSample = _taccap_native.ImuSample
 ImuSampleV3 = _taccap_native.ImuSampleV3
 ImuCapabilities = _taccap_native.ImuCapabilities
+ImuBaseMount = _taccap_native.ImuBaseMount
 ImuMount = _taccap_native.ImuMount
 ImuPaired = _taccap_native.ImuPaired
 ImuEvidence = _taccap_native.ImuEvidence
@@ -331,6 +332,7 @@ __all__ = [
     "ImuSampleV3",
     "NineAxisStream",
     "ImuCapabilities",
+    "ImuBaseMount",
     "ImuMount",
     "ImuPaired",
     "ImuEvidence",

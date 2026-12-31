@@ -435,6 +435,7 @@ void bind_sensors(py::module_& m) {
         .def_readonly("sample_us", &ImuReadback::sample_us)
         .def_readonly("mag_us", &ImuReadback::mag_us)
         .def_readonly("mag_status", &ImuReadback::mag_status)
+        .def_readonly("saturation_mask", &ImuReadback::saturation_mask)
         .def_readonly("mag_raw", &ImuReadback::mag_raw)
         .def_readonly("mag_uT", &ImuReadback::mag_uT)
         .def("mag_fresh", &ImuReadback::mag_fresh, py::arg("max_age_us") = 30000)
@@ -502,6 +503,24 @@ void bind_sensors(py::module_& m) {
         .def_property_readonly("q_imu_from_optical", [](const ImuMount& m) {
             return std::vector<float>(m.q_imu_from_optical, m.q_imu_from_optical + 4);
         });
+    py::class_<ImuBaseMount>(m, "ImuBaseMount",
+        "Read-only nominal Base -> IMU extrinsic from 0x6B {01 0E}.\n"
+        "schema 1: t_base_imu_m is the IMU origin in the Base frame,\n"
+        "q_base_from_imu is xyzw. source 1 means model nominal, not measured.")
+        .def_readonly("schema", &ImuBaseMount::schema)
+        .def_readonly("role", &ImuBaseMount::role)
+        .def_readonly("side", &ImuBaseMount::side)
+        .def_readonly("axes", &ImuBaseMount::axes)
+        .def_readonly("source", &ImuBaseMount::source)
+        .def_property_readonly("model_version", [](const ImuBaseMount& m) {
+            return std::vector<uint8_t>(m.model_version, m.model_version + 3);
+        })
+        .def_property_readonly("t_base_imu_m", [](const ImuBaseMount& m) {
+            return std::vector<float>(m.t_base_imu_m, m.t_base_imu_m + 3);
+        })
+        .def_property_readonly("q_base_from_imu", [](const ImuBaseMount& m) {
+            return std::vector<float>(m.q_base_from_imu, m.q_base_from_imu + 4);
+        });
     py::class_<ImuPaired>(m, "ImuPaired")
         .def_readonly("version", &ImuPaired::version)
         .def_readonly("revision", &ImuPaired::revision)
@@ -539,6 +558,15 @@ void bind_sensors(py::module_& m) {
         .def_static("decode_mount", [](py::bytes raw) {
             std::string s = raw;
             return IMU::decode_mount({s.begin(), s.end()});
+        })
+        .def("read_base_mount", [](IMU& self) {
+            py::gil_scoped_release release;
+            return self.read_base_mount();
+        }, "Read the model nominal Base -> IMU extrinsic (0x6B 01 0E).\n"
+           "Returns ImuBaseMount, or None on older firmware without the query.")
+        .def_static("decode_base_mount", [](py::bytes raw) {
+            std::string s = raw;
+            return IMU::decode_base_mount({s.begin(), s.end()});
         })
         .def("read_paired", [](IMU& self) {
             py::gil_scoped_release release;

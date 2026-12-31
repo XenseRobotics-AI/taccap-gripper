@@ -29,6 +29,7 @@ bus::Transport::Config make_transport_config(const FollowerGripper::Config& cfg)
     out.peer                    = protocol::Address::MCU;
     out.ack_timeout             = std::chrono::milliseconds(cfg.ack_timeout_ms);
     out.max_retries             = cfg.max_retries;
+    out.retry_follower_telemetry = cfg.retry_follower_telemetry;
     return out;
 }
 
@@ -78,9 +79,22 @@ FollowerGripper::FollowerGripper(const Config& cfg)
             auto v = protocol::decode_version(ack.data.data(),
                                               ack.data.size());
             fw_version_    = v;
+            motor_.confirm_stop_ = v.major == 1 && v.minor == 3 &&
+                                   v.patch == 4 && v.build == 12;
             fw_version_str = protocol::version_string(v);
         }
     } catch (...) {}
+    const auto caps = imu_.probe_capabilities_(fw_version_);
+    // RC12 predates the capability bit. The 1.3.5 release lacks 0x5F.
+    if (fw_version_ && fw_version_->major == 1 && fw_version_->minor == 3 &&
+        (fw_version_->patch >= 6 || (fw_version_->patch == 5 && fw_version_->build > 0))) {
+        if (!caps || caps->role != 2)
+            throw ProtocolError("Missing or invalid follower capabilities");
+        motor_.confirm_stop_ = (caps->features & (1u << 12)) != 0;
+        motor_.confirm_private_stop_ = (caps->features & (1u << 13)) != 0;
+        if (motor_.confirm_private_stop_ && !motor_.confirm_stop_)
+            throw ProtocolError("PRIVATE stop confirmation requires 0x5F diagnostics");
+    }
     try {
         auto ack = t_.send_cmd(protocol::Cmd::GetSn, {},
                                std::chrono::milliseconds(500));
@@ -470,7 +484,12 @@ void FollowerGripper::start_exchange_(unsigned motor_hz, unsigned imu_hz, unsign
     if (exchange_hz == 0) exchange_hz = detail::follower_default_exchange_hz(motor_hz, imu_hz);
     if (exchange_hz > 500) throw IoError("FollowerGripper::start_exchange: exchange_hz must be <= 500", EINVAL);
     if (streaming_) throw IoError("FollowerGripper: stop streaming before start_exchange", EBUSY);
-    auto version = imu_hz > 100 ? probe_exchange_version(t_) : protocol::EXCHANGE_VERSION;
+    // V1 transmits a snapshot at every poll. Host-side decimation can
+    // repeat a sample even if all replies arrived. Use the same negotiated
+    // protocol as native IMU for the FIFO-capable 100 Hz status stream.
+    const bool fifo = motor_hz == 100 && fw_version_ &&
+                      detail::feedback_fifo_candidate(*fw_version_);
+    auto version = (imu_hz > 100 || fifo) ? probe_exchange_version(t_) : protocol::EXCHANGE_VERSION;
     const auto capacity = version == protocol::EXCHANGE_VERSION_V2
                         ? protocol::EXCHANGE_IMU_MAX_V2 : protocol::EXCHANGE_IMU_MAX;
     if (imu_hz > 100 && capacity * exchange_hz < imu_hz)
@@ -505,23 +524,22 @@ void FollowerGripper::start_exchange_(unsigned motor_hz, unsigned imu_hz, unsign
     }
 
     t_.set_half_duplex(true);
-    // Reply budget. It also covers waiting for the half-duplex link behind other
-    // commands, and some of those take the firmware milliseconds (0x50 waits for
-    // a fresh CAN status, ~3.5 ms; enable 0x30 ~2.8 ms). 5 ms was spent by one
-    // such wait on 0096s (2026-11-27) and the exchange timed out with its reply
-    // 0.2 ms away. A late reply costs a SameSeq retry (the turn is held, so the
-    // firmware replays it), never data -- but each retry also costs the
-    // retry_interval, so do not make timeouts routine. The firmware queue holds
-    // 512 IMU samples (~450 ms at 1125 Hz), far beyond this.
+    // On a V2 telemetry-only poll, waiting behind CAN status or enable
+    // gets a separate bounded turn wait. The ACK budget starts after write.
+    // Target-bearing exchanges retain the original combined deadline.
     const auto period = std::chrono::microseconds(1'000'000 / exchange_hz);
     const auto timeout = std::chrono::milliseconds(std::max<long long>(
         15, std::chrono::duration_cast<std::chrono::milliseconds>(4 * period).count()));
     const auto motor_period = motor_hz ? std::chrono::microseconds(1'000'000 / motor_hz)
                                        : std::chrono::microseconds{0};
-    exchange_ = std::make_shared<detail::FollowerExchange>(t_, period, timeout, motor_period, version);
+    exchange_ = std::make_shared<detail::FollowerExchange>(t_, period, timeout, motor_period, version,
+        fifo && version == protocol::EXCHANGE_VERSION_V2 && !divisor && imu_hz < 100 ? imu_hz : 0);
     std::weak_ptr<detail::FollowerExchange> weak = exchange_;
-    motor_.set_target_router_([weak](protocol::Cmd cmd, std::vector<uint8_t> payload) {
-        if (auto ex = weak.lock()) ex->submit(cmd, std::move(payload));
+    motor_.set_target_router_({
+        [weak](protocol::Cmd cmd, std::vector<uint8_t> payload) {
+            if (auto ex = weak.lock()) ex->submit(cmd, std::move(payload));
+        },
+        [weak] { if (auto ex = weak.lock()) ex->cancel_targets(); }
     });
     streaming_sources_ = logical_sources;
     streaming_ = true;
@@ -537,8 +555,8 @@ ExchangeStats FollowerGripper::exchange_stats() const {
 
 void FollowerGripper::stop_exchange_() noexcept {
     if (!exchange_) return;
-    motor_.set_target_router_({});
     exchange_->stop();
+    motor_.set_target_router_({});
     exchange_.reset();
     t_.set_half_duplex(false);
 }

@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <thread>
 
 namespace tx = xense::taccap;
@@ -153,6 +154,105 @@ TEST(FollowerExchangePty, TimedOutTargetIsResentUnlessSuperseded) {
     g->stop_streaming();
 }
 
+TEST(FollowerExchangePty, ReadTurnWaitDoesNotConsumeAckBudget) {
+    using namespace std::chrono_literals;
+    for (bool leader : {false, true}) {
+        SCOPED_TRACE(leader);
+        Pty pty;
+        ASSERT_GE(pty.master(), 0);
+        tx::bus::Transport::Config cfg;
+        cfg.serial.device = pty.slave_path();
+        cfg.max_retries = 0;
+        tx::bus::Transport port(cfg);
+        port.set_half_duplex(true);
+        auto busy = std::async(std::launch::async, [&] {
+            port.send_cmd(tp::Cmd::GetMotorStatus, {}, kSecond);
+        });
+        const auto status = pty.expect_frame();
+        ASSERT_TRUE(status);
+        std::promise<void> polling;
+        auto started = polling.get_future();
+        auto read = std::async(std::launch::async, [&] {
+            polling.set_value();
+            if (leader)
+                port.send_cmd(tp::Cmd::LeaderExchange, {tp::LEADER_EXCHANGE_VERSION, 0, 0, 0},
+                              150ms, tx::bus::RetryMode::SameSeq);
+            else
+                port.send_cmd(tp::Cmd::SlaveExchange, {2, 1, 0, 0}, 150ms, tx::bus::RetryMode::SameSeq);
+        });
+        started.wait();
+        // Each leg fits by itself, but the combined wait exceeds 150 ms.
+        std::this_thread::sleep_for(95ms);
+        pty.send_response(status->seq, status->cmd, {});
+        const auto frame = pty.expect_frame();
+        ASSERT_TRUE(frame);
+        std::this_thread::sleep_for(95ms);
+        pty.send_response(frame->seq, frame->cmd, {});
+        busy.get();
+        EXPECT_NO_THROW(read.get());
+        EXPECT_EQ(port.stats().ack_timeouts, 0u);
+        EXPECT_EQ(port.stats().retries, 0u);
+    }
+}
+
+TEST(FollowerExchangePty, ReadOnlyReplayRecoversSixSamplesWithGlobalRetriesDisabled) {
+    Pty pty;
+    ASSERT_GE(pty.master(), 0);
+    FakeFollower fw(pty);
+    fw.native.enabled = true;
+    fw.exchange_v2 = true;
+    fw.set_imu_v2_supported(true);
+    fw.set_exchange_imu_count(6);
+    tx::FollowerGripper::Config cfg;
+    cfg.mcu_device = pty.slave_path();
+    cfg.max_retries = 0;
+    cfg.retry_follower_telemetry = true;
+    tx::FollowerGripper g(cfg);
+    g.start_native_imu(1, 100);
+    fw.lose_exchange_replies(1);
+    ASSERT_TRUE(wait_for([&] { return fw.exchange_replays() == 1; }, kSecond));
+    const auto done = g.finish_native_imu();
+    EXPECT_GE(done.published, 6u);
+    EXPECT_EQ(done.valid_records, done.published);
+    EXPECT_EQ(g.transport().stats().retries, 1u);
+    EXPECT_EQ(g.transport().stats().ack_timeouts, 1u);
+    EXPECT_EQ(fw.exchange_targets(), 0u);
+}
+
+TEST(FollowerExchangePty, ReplayExcludesTargetsProbesAndUnrecognizedReads) {
+    using namespace std::chrono_literals;
+    using tx::bus::RetryMode;
+    Pty pty;
+    ASSERT_GE(pty.master(), 0);
+    tx::bus::Transport::Config cfg;
+    cfg.serial.device = pty.slave_path();
+    cfg.max_retries = 0;
+    cfg.retry_follower_telemetry = true;
+    tx::bus::Transport port(cfg);
+    port.set_half_duplex(true);
+    auto drop = [&](std::vector<uint8_t> data, RetryMode mode = RetryMode::SameSeq) {
+        EXPECT_THROW(port.send_cmd(tp::Cmd::SlaveExchange, data, 10ms, mode), tx::TimeoutError);
+    };
+    std::vector<uint8_t> target(4 + sizeof(tp::MotorImpedanceCtrl), 0);
+    target[0] = 2;
+    target[1] = 1;
+    target[2] = 4;
+    drop(target);
+    drop({2, 1, 4, 0});
+    drop({2, 0, 0, 0});
+    drop({1, 1, 0, 0});
+    drop({2, 5, 0, 0});
+    drop({2, 1, 0, 0, 0});
+    drop({2, 1, 0, 0}, RetryMode::Once);
+    drop({2, 1, 0, 0}, RetryMode::NewSeq);
+    port.set_half_duplex(false);
+    drop({2, 1, 0, 0});
+    EXPECT_EQ(port.stats().retries, 0u);
+    port.set_half_duplex(true);
+    drop({2, 3, 0, 42});
+    EXPECT_EQ(port.stats().retries, 1u);
+}
+
 TEST(FollowerExchangePty, LostReplyIsReplayedBySameSeqRetryNotLost) {
     Pty pty;
     ASSERT_GE(pty.master(), 0);
@@ -269,6 +369,30 @@ TEST(FollowerExchangePty, OldFirmwareNacksAndNothingIsLeftRunning) {
     EXPECT_TRUE(wait_for([&] { return fw.submit_count() == 1; }, kSecond));
 }
 
+TEST(FollowerExchangePty, DisableCancelsPendingAndInFlightTargets) {
+    Pty pty;
+    ASSERT_GE(pty.master(), 0);
+    FakeFollower fw(pty);
+    auto g = open_follower(pty);
+    g->start_exchange(100);
+    ASSERT_TRUE(wait_for([&] { return fw.exchanges() > 0; }, kSecond));
+    fw.drop_exchange_replies(2);
+    g->motor().submit_impedance(0.5f, 2.0f, 0.1f, 0.0f);
+    ASSERT_TRUE(wait_for([&] { return fw.exchange_targets() > 0; }, kSecond));
+    g->motor().submit_impedance(0.6f, 2.0f, 0.1f, 0.0f);
+    g->motor().disable();
+    const auto targets = fw.exchange_targets();
+    const auto streams = fw.telemetry_exchanges();
+    ASSERT_TRUE(wait_for([&] { return fw.telemetry_exchanges() >= streams + 5; }, kSecond));
+    EXPECT_EQ(fw.exchange_targets(), targets);
+    EXPECT_EQ(fw.disable_count(), 1u);
+    g->motor().enable();
+    g->motor().submit_impedance(0.4f, 2.0f, 0.1f, 0.0f);
+    ASSERT_TRUE(wait_for([&] { return fw.exchange_targets() > targets; }, kSecond));
+    g->motor().disable();
+    g->stop_streaming();
+}
+
 TEST(FollowerExchangePty, ArgumentsAndStateAreValidated) {
     Pty pty;
     ASSERT_GE(pty.master(), 0);
@@ -306,8 +430,137 @@ TEST(FollowerExchangePty, ForcePositionControllerRunsUnmodifiedOverTheExchange) 
     EXPECT_TRUE(c.snapshot().observation.valid);
     EXPECT_LE(fw.overlaps(), g->exchange_stats().timeouts);
     c.stop();
+    const auto stopped = fw.exchange_targets();
+    const auto streaming = fw.exchanges();
+    ASSERT_TRUE(wait_for([&] { return fw.exchanges() >= streaming + 4; }, kSecond));
+    EXPECT_EQ(fw.exchange_targets(), stopped);
+    EXPECT_EQ(fw.disable_count(), 1u);
+    ASSERT_TRUE(fw.last_submit().has_value());
+    EXPECT_FLOAT_EQ(fw.last_submit()->kp, 0.0f);
+    EXPECT_FLOAT_EQ(fw.last_submit()->kd, 0.0f);
     EXPECT_TRUE(g->is_exchanging()) << "controller must not stop a stream it did not start";
     g->stop_streaming();
+}
+
+TEST(FollowerExchangePty, RC12ControllerStopConfirmsFreshResetWithoutTrailingZero) {
+    Pty pty;
+    ASSERT_GE(pty.master(), 0);
+    FakeFollower fw(pty, 1, 3, 4, 12);
+    fw.stop_case = 1;
+    auto g = open_follower(pty);
+    g->start_exchange(100);
+    tx::ForcePositionController c(*g, tx::ForcePositionConfig{});
+    c.start();
+    ASSERT_TRUE(wait_for([&] { return fw.exchange_targets() >= 10; }, 2 * kSecond));
+    c.stop();
+    auto targets = fw.exchange_targets();
+    EXPECT_EQ(fw.submit_count(), 0u);
+    EXPECT_EQ(fw.disable_count(), 1u);
+    EXPECT_GE(fw.diag_reads.load(), 3u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(fw.exchange_targets(), targets);
+    g->stop_streaming();
+}
+
+TEST(FollowerExchangePty, MountAndStopCapabilitiesAcrossFirmwareBranches) {
+    struct Case { uint8_t patch, build; bool base, optical, confirm; };
+    for (const Case v : {Case{3,0,false,false,false}, Case{4,12,true,false,true},
+                         Case{4,13,false,false,false}, Case{5,0,false,true,false},
+                         Case{5,1,true,true,true}, Case{6,1,true,true,true}}) {
+        SCOPED_TRACE(int(v.patch));
+        Pty pty;
+        FakeFollower fw(pty, 1, 3, v.patch, v.build);
+        auto g = open_follower(pty);
+        auto base = g->imu().read_base_mount();
+        auto optical = g->imu().read_mount();
+        EXPECT_EQ(base.has_value(), v.base);
+        EXPECT_EQ(optical.has_value(), v.optical);
+        if (base) EXPECT_FLOAT_EQ(base->t_base_imu_m[1], 0.0325f);
+        if (optical) EXPECT_FLOAT_EQ(optical->t_imu_optical_m[1], -0.0325f);
+        g->motor().disable();
+        EXPECT_EQ(fw.diag_reads.load() > 0, v.confirm);
+    }
+}
+
+TEST(FollowerExchangePty, OldPrivateStopCannotReuseMitConfirmation) {
+    Pty pty;
+    FakeFollower fw(pty, 1, 3, 5, 2);
+    fw.imu_features = 0x1f7f;
+    auto g = open_follower(pty);
+    EXPECT_NO_THROW(g->motor().disable());
+    const auto reads = fw.diag_reads.load();
+    fw.motor_protocol = 0;
+    EXPECT_THROW(g->motor().disable(), tx::ProtocolError);
+    EXPECT_EQ(fw.disable_count(), 2u);
+    EXPECT_EQ(fw.disables_at_fault_read.load(), 2u);
+    EXPECT_EQ(fw.diag_reads.load(), reads);
+    fw.motor_protocol = 2;
+    fw.fault_version = 0;
+    EXPECT_THROW(g->motor().disable(), tx::ProtocolError);
+    fw.fault_version = 1;
+    EXPECT_NO_THROW(g->motor().disable());
+}
+
+TEST(FollowerExchangePty, PrivateStopRequiresFreshResetAndRetiredTarget) {
+    Pty pty;
+    FakeFollower fw(pty, 1, 3, 5, 3);
+    fw.imu_features = 0x3f7f;
+    fw.motor_protocol = 0;
+    auto g = open_follower(pty);
+    fw.stop_case = 1;
+    EXPECT_NO_THROW(g->motor().disable());
+    EXPECT_GE(fw.diag_reads.load(), 3u);
+    for (auto i : {2, 3, 5}) {
+        fw.stop_case = i;
+        EXPECT_THROW(g->motor().disable(), tx::TimeoutError);
+    }
+    fw.stop_case = 4;
+    EXPECT_NO_THROW(g->motor().disable());
+    EXPECT_EQ(fw.fault_reads.load(), 0u);
+    EXPECT_EQ(fw.submit_count(), 0u);
+}
+
+TEST(FollowerExchangePty, ReleaseDisableKeepsAckOnlyContract) {
+    Pty pty;
+    FakeFollower fw(pty, 1, 3, 5, 0);
+    fw.imu_features = 0x037f;
+    fw.motor_protocol = 0;
+    auto g = open_follower(pty);
+    EXPECT_NO_THROW(g->motor().disable());
+    EXPECT_EQ(fw.disable_count(), 1u);
+    EXPECT_EQ(fw.diag_reads.load(), 0u);
+    EXPECT_EQ(fw.fault_reads.load(), 0u);
+}
+
+TEST(FollowerExchangePty, ConfirmationRequiresAdvertisedBitAndFollowerRole) {
+    Pty pty;
+    FakeFollower fw(pty, 1, 3, 5, 1);
+    fw.imu_role = 1;
+    EXPECT_THROW(open_follower(pty), tx::ProtocolError);
+    fw.imu_role = 2;
+    fw.imu_features = 0x2f7f;  // PRIVATE without the diagnostic command
+    EXPECT_THROW(open_follower(pty), tx::ProtocolError);
+    fw.imu_features = 0xf7f;
+    auto g = open_follower(pty);
+    g->motor().disable();
+    EXPECT_EQ(fw.diag_reads.load(), 0u);
+}
+
+TEST(FollowerExchangePty, RC12RejectsUnconfirmedStopsAndAcceptsExplicitCancellation) {
+    Pty pty;
+    ASSERT_GE(pty.master(), 0);
+    FakeFollower fw(pty, 1, 3, 4, 12);
+    auto g = open_follower(pty);
+    for (auto i : {2,3,5,7}) {
+        fw.stop_case = i;
+        EXPECT_THROW(g->motor().disable(), tx::TimeoutError);
+    }
+    fw.stop_case = 4;
+    EXPECT_NO_THROW(g->motor().disable());
+    fw.stop_case = 6;
+    EXPECT_THROW(g->motor().disable(), tx::ProtocolError);
+    EXPECT_THROW(g->motor().control_diagnostics(16), std::out_of_range);
+    EXPECT_EQ(fw.submit_count(), 0u);
 }
 
 TEST(FollowerExchangePty, WaitingForTheLinkCountsAgainstTheRequestTimeout) {
@@ -368,4 +621,46 @@ TEST(FollowerExchangePty, TargetsRideOnTheNextTelemetryExchangeAtHighRate) {
     EXPECT_LE(delivered, telem / 3) << "motor status not capped at motor_hz";
     EXPECT_GE(with_target, delivered * 8 / 10) << "targets were not carried on telemetry exchanges";
     EXPECT_EQ(s1.targets_rejected, 0u);
+}
+
+TEST(FollowerExchangePty, FifoCandidateNegotiatesLowRateOnlyOnMatchingBuild) {
+    for (int build : {4, 5}) {
+        for (unsigned imu : {0u, 10u, 50u, 100u}) {
+            Pty pty;
+            ASSERT_GE(pty.master(), 0);
+            FakeFollower fw(pty, 1, 3, 4, build);
+            fw.exchange_v2 = true;
+            fw.set_imu_v2_supported(true);
+            auto g = open_follower(pty);
+            g->start_exchange(100, imu, 500);
+            ASSERT_TRUE(wait_for([&] { return g->exchange_stats().motor_samples >= 3; }, kSecond));
+            EXPECT_EQ(g->exchange_diagnostics().protocol_version, build == 5 ? 2 : 1);
+            EXPECT_EQ(g->exchange_stats().targets_submitted, 0u);
+            g->stop_streaming();
+        }
+    }
+}
+
+TEST(FollowerExchangePty, DecimatesOnlyTheRequestedLegacyImuOnFifoCandidate) {
+    for (unsigned rate : {10u, 50u, 60u, 100u}) {
+        Pty pty;
+        ASSERT_GE(pty.master(), 0);
+        FakeFollower fw(pty, 1, 3, 4, 5);
+        fw.exchange_v2 = true;
+        fw.set_imu_v2_supported(true);
+        fw.set_exchange_imu_count(3);
+        std::atomic<unsigned> n{0}, mismatches{0}, prev{0};
+        auto g = open_follower(pty);
+        // Check across batch boundaries, using the sample seq returned by the MCU.
+        g->imu().on_data([&](const tx::ImuSample& sample) {
+            const unsigned k = ++n;
+            const unsigned step = (k*100+rate-1)/rate - ((k-1)*100+rate-1)/rate;
+            const auto last = prev.exchange(sample.seq);
+            if (k > 1 && static_cast<uint16_t>(sample.seq - last) != step) ++mismatches;
+        });
+        g->start_exchange(100, rate, 500);
+        ASSERT_TRUE(wait_for([&] { return n.load() >= 12; }, kSecond));
+        g->stop_streaming();
+        EXPECT_EQ(mismatches.load(), 0u);
+    }
 }

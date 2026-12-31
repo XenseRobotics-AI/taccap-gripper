@@ -198,6 +198,29 @@ def test_gyro_only_whitelist_and_restart(tmp_path):
         link.verify_gyro_restart(path)
 
 
+def test_gyro_receipt_preserves_signed_zero_after_axis_change(tmp_path):
+    from xense.taccap.imu_calibration import GYRO_ONLY, save_gyro_receipt
+
+    model = Model(flags=7, divisor=1, matrix=IDENTITY * 2)
+    original = replace(CHIP, model=model)
+    before = replace(BEFORE, saved=original, active=original)
+    ticket = replace(TICKET, base=before, groups=GYRO_ONLY)
+    cleared = replace(model, flags=3, bias=(0.0,) * 3 + (-0.0, -0.0, 0.0))
+    target = replace(TARGET, model=cleared)
+    verified = replace(VERIFIED, groups=GYRO_ONLY, saved=original, active=target)
+    path = tmp_path / "gyro.json"
+    bad = replace(target, model=replace(cleared, bias=(0.01,) * 6))
+    with pytest.raises(ValueError):
+        save_gyro_receipt(path, ticket, replace(verified, active=bad))
+    save_gyro_receipt(path, ticket, verified)
+    cold = replace(AFTER, session=88, saved=target, active=target)
+    assert Link(pre=cold).verify_gyro_restart(path) == cold
+    # A changed wire record must still fail the post-reboot comparison.
+    changed = replace(target, model=replace(cleared, bias=(0.0,) * 6))
+    with pytest.raises(ValueError, match="not confirmed"):
+        Link(pre=replace(cold, saved=changed, active=changed)).verify_gyro_restart(path)
+
+
 def test_gyro_only_rejected_command_cannot_fall_back():
     from xense.taccap.imu_calibration import GYRO_ONLY
 

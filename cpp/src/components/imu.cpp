@@ -42,6 +42,9 @@ IMU::IMU(bus::Transport& transport) : t_(transport) {}
 // Subscribed after the application callbacks and before START. Keep the
 // state alive if an in-flight dispatch races an abort. No user code here.
 struct IMU::Capture {
+    // Dispatch may still be draining the previous exchange after an abort.
+    // RX timestamps are host monotonic times, independent of MCU clocks.
+    const std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
     std::mutex mu;
     std::array<SubId, 3> subs{};
     bool v3{};
@@ -54,6 +57,8 @@ struct IMU::Capture {
     bool bad{};
 
     void observe(const bus::Frame& f) {
+        if (f.receive_time != std::chrono::steady_clock::time_point{} && f.receive_time < since)
+            return;
         std::lock_guard<std::mutex> lock(mu);
         try {
             const auto expected = v3 ? protocol::Cmd::GetImuV3 : protocol::Cmd::GetImuV2;
@@ -434,7 +439,7 @@ ImuReadback IMU::read_config(uint32_t generation) {
     if (ack.is_nack || ack.data.size() != sizeof(w))
         throw ProtocolError("IMU configuration unavailable or malformed");
     std::memcpy(&w, ack.data.data(), sizeof(w));
-    if (w.version != 1 || w.reserved || w.generation != generation || !w.session ||
+    if (w.version != 1 || (w.saturation & ~0x3f) || w.generation != generation || !w.session ||
         !w.sample_us || w.mag_us > w.sample_us || (w.mag_status & ~0x0B) ||
         (w.accel_cfg & 0xc1) != 1 || (w.gyro_cfg & 0xc1) != 1)
         throw ProtocolError("IMU configuration snapshot mismatch");
@@ -449,6 +454,7 @@ ImuReadback IMU::read_config(uint32_t generation) {
     out.sample_us = w.sample_us;
     out.mag_us = w.mag_us;
     out.mag_status = w.mag_status;
+    out.saturation_mask = w.saturation;
     for (unsigned i=0; i<3; ++i) {
         out.mag_raw[i] = w.mag_raw[i];
         out.mag_uT[i] = w.mag_ut[i];
@@ -578,10 +584,20 @@ protocol::NativeImuStatus IMU::await_native_(bool seal, unsigned timeout_ms) {
         {
             std::lock_guard<std::mutex> lock(c->mu);
             if (c->bad || (seal && c->count > s.valid_records))
-                throw ProtocolError("Native IMU format, scale, sequence, session or timestamp discontinuity");
+                throw ProtocolError("Native IMU format, scale, sequence, session or timestamp discontinuity: generation=" +
+                    std::to_string(s.generation) + " device_first=" + std::to_string(s.first_seq) +
+                    " host_first=" + std::to_string(c->first_seq) + " host_last=" +
+                    std::to_string(c->last_seq) + " received=" + std::to_string(c->count) +
+                    " ack_timeouts=" + std::to_string(t_.stats().ack_timeouts));
             if ((s.flags & flag::Ready) && c->count) {
                 if (c->session != s.session || c->first_seq != s.first_seq || c->first_us != s.first_us)
-                    throw ProtocolError("Native IMU first record mismatch");
+                    throw ProtocolError("Native IMU first record mismatch: generation=" +
+                        std::to_string(s.generation) + " device_seq=" + std::to_string(s.first_seq) +
+                        " host_seq=" + std::to_string(c->first_seq) + " device_us=" +
+                        std::to_string(s.first_us) + " host_us=" + std::to_string(c->first_us) +
+                        " device_session=" + std::to_string(s.session) +
+                        " host_session=" + std::to_string(c->session) + " ack_timeouts=" +
+                        std::to_string(t_.stats().ack_timeouts));
                 if (!seal) return s;
                 if (c->count == s.valid_records && s.published == s.valid_records) {
                     if (s.last_us != c->last_us || s.last_seq != c->last_seq)
@@ -634,6 +650,10 @@ ImuSample IMU::decode(const std::uint8_t* payload, std::size_t len) {
 }
 
 ImuSampleV3 IMU::decode_v3(const uint8_t* p, std::size_t n) {
+    return decode_v3(p, n, false);
+}
+
+ImuSampleV3 IMU::decode_v3(const uint8_t* p, std::size_t n, bool chip_mask) {
     if (!p || n != sizeof(protocol::ImuDataV3) || p[56] > 3 || p[57] > 3)
         throw ProtocolError("Invalid IMU V3 size or full-scale code");
     ImuSampleV3 s{};
@@ -656,6 +676,8 @@ ImuSampleV3 IMU::decode_v3(const uint8_t* p, std::size_t n) {
         if (endpoint(s.accel_raw[i])) s.saturation_mask |= uint8_t(1u << i);
         if (endpoint(s.gyro_raw[i])) s.saturation_mask |= uint8_t(8u << i);
     }
+    const auto reported = uint8_t((s.valid_flag >> 8) & 0x3f);
+    if (chip_mask || reported) s.saturation_mask = reported;
     return s;
 }
 
@@ -742,16 +764,16 @@ ImuSampleV3 IMU::read_once_v3(std::chrono::milliseconds timeout) {
         throw ProtocolError("IMU V3 requires a boot session");
     auto ack = t_.send_cmd(protocol::Cmd::GetImuV3, {}, timeout);
     if (ack.is_nack) throw ProtocolError("IMU V3 read refused");
-    auto sample = decode_v3(ack.data.data(), ack.data.size());
+    auto sample = decode_v3(ack.data.data(), ack.data.size(), chip_mask_->load());
     polling_time_.stamp(sample, ack.receive_time);
     return sample;
 }
 
 IMU::SubId IMU::on_data_v3(std::function<void(const ImuSampleV3&)> cb) {
     auto timeline = std::make_shared<Timeline>();
-    return t_.subscribe(protocol::Cmd::GetImuV3, [cb = std::move(cb), timeline](const bus::Frame& f) {
+    return t_.subscribe(protocol::Cmd::GetImuV3, [cb = std::move(cb), timeline, mask = chip_mask_](const bus::Frame& f) {
         try {
-            auto sample = IMU::decode_v3(f.payload.data(), f.payload.size());
+            auto sample = IMU::decode_v3(f.payload.data(), f.payload.size(), mask->load());
             timeline->stamp(sample, f.receive_time);
             cb(sample);
         } catch (...) {} // Same dispatcher isolation as on_data().
@@ -848,6 +870,16 @@ ImuCapabilities IMU::decode_capabilities(const std::vector<uint8_t>& payload) {
     return c;
 }
 
+std::optional<ImuCapabilities> IMU::probe_capabilities_(
+    const std::optional<protocol::FirmwareVersion>& version) {
+    // Avoid sending an unknown calibration subcommand to pre-native firmware.
+    // Only the descriptor can tell us whether a zero V3 mask is authoritative.
+    if (version && version->major == 1 &&
+        (version->minor < 3 || (version->minor == 3 && version->patch < 4)))
+        return std::nullopt;
+    return capabilities();
+}
+
 std::optional<ImuCapabilities> IMU::capabilities() {
     using protocol::ErrorCode;
     try {
@@ -856,7 +888,9 @@ std::optional<ImuCapabilities> IMU::capabilities() {
         auto code = bus::ack_error_code(ack);
         if (code == ErrorCode::InvalidCmd || code == ErrorCode::InvalidParam) return std::nullopt;
         if (code != ErrorCode::Ok) throw NackError("IMU capabilities refused", uint8_t(code));
-        return decode_capabilities(ack.data);
+        auto caps = decode_capabilities(ack.data);
+        *chip_mask_ = (caps.features & (1u << 10)) != 0;
+        return caps;
     } catch (const NackError& e) {
         if (e.code() == uint8_t(ErrorCode::InvalidCmd) || e.code() == uint8_t(ErrorCode::InvalidParam))
             return std::nullopt;
@@ -864,18 +898,20 @@ std::optional<ImuCapabilities> IMU::capabilities() {
     }
 }
 
-ImuMount IMU::decode_mount(const std::vector<uint8_t>& payload) {
-    ImuMount m{};
+template<class Mount>
+static Mount decode_extrinsic(const std::vector<uint8_t>& payload, uint8_t schema,
+                               float (Mount::*position)[3], float (Mount::*rotation)[4]) {
+    Mount m{};
     if (payload.size() != sizeof(m)) throw ProtocolError("IMU mount size");
     std::memcpy(&m, payload.data(), sizeof(m));
-    if (m.schema != 2) throw ProtocolError("IMU mount schema unsupported");
+    if (m.schema != schema) throw ProtocolError("IMU mount schema unsupported");
     if ((m.role != 1 && m.role != 2) || (m.side != 1 && m.side != 2) ||
         m.axes != 1 || m.source != 1)
         throw ProtocolError("Invalid IMU mount header");
-    for (float v : m.t_imu_optical_m)
+    for (float v : m.*position)
         if (!std::isfinite(v)) throw ProtocolError("Nonfinite IMU mount translation");
     double norm2 = 0.0;
-    for (float v : m.q_imu_from_optical) {
+    for (float v : m.*rotation) {
         if (!std::isfinite(v)) throw ProtocolError("Nonfinite IMU mount rotation");
         norm2 += static_cast<double>(v) * static_cast<double>(v);
     }
@@ -884,20 +920,50 @@ ImuMount IMU::decode_mount(const std::vector<uint8_t>& payload) {
     return m;
 }
 
-std::optional<ImuMount> IMU::read_mount() {
+ImuMount IMU::decode_mount(const std::vector<uint8_t>& payload) {
+    return decode_extrinsic(payload, 2, &ImuMount::t_imu_optical_m, &ImuMount::q_imu_from_optical);
+}
+
+ImuBaseMount IMU::decode_base_mount(const std::vector<uint8_t>& payload) {
+    return decode_extrinsic(payload, 1, &ImuBaseMount::t_base_imu_m, &ImuBaseMount::q_base_from_imu);
+}
+
+std::optional<std::vector<uint8_t>> IMU::query_mount_(uint8_t op) {
     using protocol::ErrorCode;
     try {
-        auto ack = t_.send_cmd(protocol::Cmd::ImuCalibration, {1,11}, std::chrono::milliseconds(250),
+        auto ack = t_.send_cmd(protocol::Cmd::ImuCalibration, {1,op}, std::chrono::milliseconds(250),
                                bus::RetryMode::Once);
         auto code = bus::ack_error_code(ack);
         if (code == ErrorCode::InvalidCmd || code == ErrorCode::InvalidParam) return std::nullopt;
         if (code != ErrorCode::Ok) throw NackError("IMU mount refused", uint8_t(code));
-        return decode_mount(ack.data);
+        return ack.data;
     } catch (const NackError& e) {
         if (e.code() == uint8_t(ErrorCode::InvalidCmd) || e.code() == uint8_t(ErrorCode::InvalidParam))
             return std::nullopt;
         throw;
     }
+}
+
+std::optional<ImuMount> IMU::read_mount() {
+    auto data = query_mount_(11);
+    if (!data) return std::nullopt;
+    if (!data->empty() && data->front() == 1) {
+        (void)decode_base_mount(*data);
+        return std::nullopt;
+    }
+    return decode_mount(*data);
+}
+
+std::optional<ImuBaseMount> IMU::read_base_mount() {
+    if (auto data = query_mount_(14)) return decode_base_mount(*data);
+    // Earlier RCs used the same opcode as the released optical query.
+    auto data = query_mount_(11);
+    if (!data) return std::nullopt;
+    if (!data->empty() && data->front() == 2) {
+        (void)decode_mount(*data);
+        return std::nullopt;
+    }
+    return decode_base_mount(*data);
 }
 
 ImuPaired IMU::decode_paired(const std::vector<uint8_t>& payload) {
@@ -918,10 +984,13 @@ ImuPaired IMU::decode_paired(const std::vector<uint8_t>& payload) {
         throw ProtocolError("Invalid paired IMU evidence");
     for (auto b : p.value.reserved)
         if (b) throw ProtocolError("Unknown paired IMU layout");
-    unsigned saturation = 0;
-    for (int i = 0; i < 6; ++i)
-        if (p.raw[i] == INT16_MIN || p.raw[i] == INT16_MAX) saturation |= 1u << i;
-    if (saturation != p.value.saturation) throw ProtocolError("Paired IMU saturation mismatch");
+    for (int i = 0; i < 6; ++i) {
+        // Only X is negated. Both -32768 and -32767 can produce +32767.
+        if (i % 3 == 0 && p.raw[i] == INT16_MAX) continue;
+        const bool rail = p.raw[i] == INT16_MIN || p.raw[i] == INT16_MAX;
+        if (rail != bool(p.value.saturation & (1u << i)))
+            throw ProtocolError("Paired IMU saturation mismatch");
+    }
     return p;
 }
 

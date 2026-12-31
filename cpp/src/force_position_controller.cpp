@@ -8,6 +8,7 @@
 #include <taccap/protocol/payloads.hpp>
 
 #include <algorithm>
+#include <exception>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -1160,7 +1161,7 @@ ForcePositionController::ForcePositionController(FollowerGripper& gripper,
 }
 
 ForcePositionController::~ForcePositionController() {
-    stop();
+    try { stop(); } catch (...) { /* stop already logged the failure */ }
 }
 
 void ForcePositionController::validate_config_() const {
@@ -1472,10 +1473,6 @@ void ForcePositionController::stop() {
         last = latest_;
         have = have_sample_;
     }
-    if (have) {
-        try { g_.motor().submit_impedance(last.actual_pos, 0.0f, 0.0f, 0.0f); }
-        catch (...) {}
-    }
     // LEAVE THE MOTOR DISABLED, not merely commanded to zero.
     //
     // A zero-stiffness frame de-energizes nothing: the motor stays enabled and
@@ -1494,12 +1491,14 @@ void ForcePositionController::stop() {
     // watchdog to make that decision for us.
     // A closed gripper has no port to disable through -- and closing it
     // already stopped the stream the motor was being driven by.
+    std::exception_ptr stop_error;
     if (g_.is_closed()) {
         logger()->debug("ForcePositionController: gripper already closed; "
                         "skipping motor disable on stop");
     } else {
-        try { g_.motor().disable(); }
+        try { g_.motor().disable_(have ? &last.actual_pos : nullptr); }
         catch (const std::exception& e) {
+            if (g_.motor().confirm_stop_) stop_error = std::current_exception();
             logger()->warn("ForcePositionController: motor disable on stop failed: {}", e.what());
         }
     }
@@ -1509,12 +1508,13 @@ void ForcePositionController::stop() {
     }
     stop_motor_stream_();
     stopped_ = true;
+    if (stop_error) std::rethrow_exception(stop_error);
 }
 
 void ForcePositionController::on_status_(const MotorStatusSample& sample) {
     {
         std::lock_guard<std::mutex> lk(mu_);
-        // stop() unsubscribes only AFTER the zero frame and the disable ACK, so
+        // stop() unsubscribes only AFTER the disable sequence, so
         // frames keep arriving for a few ms after it has retired the
         // observation. Taking them would mark a stopped controller's
         // observation valid again -- ImpedanceControllerPty.StopCommandsZeroTorque

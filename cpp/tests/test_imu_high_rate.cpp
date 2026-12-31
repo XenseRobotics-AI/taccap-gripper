@@ -16,6 +16,7 @@
 #include <mutex>
 #include <thread>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 namespace tx = xense::taccap;
@@ -887,6 +888,65 @@ TEST(NativeImuV3, FollowerMagneticHistoryWithExchange) {
     EXPECT_GT(g->finish_native_imu().published, 0u);
 }
 
+TEST(NativeImuV3, OnlyPreCaptureFramesAreExcludedFromContinuityChecks) {
+    for (bool stale : {true, false}) {
+        Pty pty;
+        FakeLeader fw(pty);
+        fw.native.enabled = fw.native.v3 = true;
+        auto g = leader(pty);
+        tx::bus::Frame frame{};
+        frame.cmd = tp::Cmd::GetImuV3;
+        // A previous generation can still have frames waiting for dispatch.
+        // The same malformed frame received during this generation must fail.
+        frame.receive_time = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+        g->start_native_imu_v3();
+        if (!stale) frame.receive_time = std::chrono::steady_clock::now();
+        auto dispatched = std::make_shared<std::atomic<bool>>(false);
+        auto id = g->transport().subscribe(frame.cmd, [dispatched](const tx::bus::Frame& f) {
+            if (f.payload.empty()) dispatched->store(true);
+        });
+        g->transport().inject_data(frame);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!dispatched->load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        g->transport().unsubscribe(id);
+        ASSERT_TRUE(dispatched->load());
+        if (stale) {
+            EXPECT_GT(g->finish_native_imu().published, 0u);
+        } else {
+            EXPECT_THROW(g->finish_native_imu(), tx::ProtocolError);
+        }
+    }
+}
+
+TEST(NativeImuV3, LostFirstBatchIsRejectedOrRecoveredWithSameSequence) {
+    for (bool replay : {false, true}) {
+        Pty pty;
+        FakeLeader fw(pty);
+        fw.native.enabled = fw.native.v3 = fw.native.profiles = true;
+        fw.lose_first_batch = true;
+        tx::LeaderGripper::Config cfg;
+        cfg.mcu_device = pty.slave_path();
+        cfg.max_retries = 0;
+        cfg.retry_leader_exchange = replay;
+        tx::LeaderGripper g(cfg);
+        const tx::ImuProfile p{2,250,6,6};
+        if (!replay) {
+            EXPECT_THROW(g.start_fast_poll_imu_v3(p), tx::ProtocolError);
+            EXPECT_FALSE(g.is_exchanging());
+            EXPECT_EQ(fw.replays(), 0u);
+        } else {
+            const auto start = g.start_fast_poll_imu_v3(p);
+            EXPECT_EQ(start.first_seq, 0u);
+            const auto end = g.finish_native_imu();
+            EXPECT_GT(end.valid_records, 0u);
+            EXPECT_EQ(end.valid_records, end.published);
+            EXPECT_GE(fw.replays(), 1u);
+        }
+        EXPECT_GE(g.transport().stats().ack_timeouts, 1u);
+    }
+}
+
 TEST(NativeImuV3, FastPollIsLeaderImuOnlyStrictAndDoesNotChangeNormalStart) {
     Pty pty; FakeLeader fw(pty); fw.native.enabled = fw.native.v3 = true;
     auto g = leader(pty);
@@ -924,6 +984,12 @@ TEST(NativeImuV3, ConfiguredLeaderFullMagAndRestore) {
     EXPECT_TRUE(scaled.load());
     EXPECT_EQ(r.profile.accel_g,16u);
     EXPECT_EQ(r.profile.gyro_dps,500u);
+    EXPECT_EQ(r.saturation_mask, 0);
+    fw.native.saturation = 0x21;
+    EXPECT_EQ(g->imu().read_config(s.generation).saturation_mask, 0x21);
+    fw.native.saturation = 0x40;
+    EXPECT_THROW(g->imu().read_config(s.generation), tx::ProtocolError);
+    fw.native.saturation = 0;
     EXPECT_EQ(r.mag_raw[1],-32000);
     EXPECT_FLOAT_EQ(r.mag_uT[0],4800.f);
     EXPECT_FLOAT_EQ(r.mag_uT[1],-4800.f);
@@ -967,6 +1033,128 @@ TEST(NativeImuV3, ConfiguredFollowerRejectsInvalidOrWrongFilter) {
     EXPECT_EQ(r.profile.gyro_dps,250u);
     EXPECT_THROW(g->start_configured_imu_v3(p), tx::IoError);
     EXPECT_TRUE(g->finish_native_imu().published);
+}
+
+namespace {
+template<class Gripper>
+void check_v3_masks(Gripper& g, FakeNativeImu& fw, bool chip_mask) {
+    // Same endpoints on both X axes. Only the chip knows if -32767 was
+    // negated (no saturation) or a real rail was hit.
+    const unsigned expected = chip_mask ? 0 : 9;
+    fw.x_at_max = true;
+    EXPECT_EQ(g.imu().read_once_v3().saturation_mask, expected);
+    fw.v3_mask = 8;
+    EXPECT_EQ(g.imu().read_once_v3().saturation_mask, 8);
+    fw.v3_mask = 0;
+    std::atomic<unsigned> matching{0};
+    auto id = g.imu().on_data_v3([&](const tx::ImuSampleV3& row) {
+        if (row.accel_raw[0] == INT16_MAX && row.gyro_raw[0] == INT16_MAX &&
+            row.saturation_mask == expected) ++matching;
+    });
+    g.start_native_imu_v3();
+    const auto done = g.finish_native_imu();
+    g.imu().off(id);
+    EXPECT_GT(done.published, 0u);
+    EXPECT_EQ(done.published, matching.load());
+    EXPECT_EQ(fw.capability_reads.load(), 1u);
+}
+}  // namespace
+
+TEST(NativeImuV3, LeaderNegotiatesChipMaskBeforeFirstReadAndStream) {
+    for (const auto& [build, mask] : {std::pair<uint8_t, bool>{0, false}, {1, false},
+                                      {2, true}, {2, false}, {99, true}}) {
+        SCOPED_TRACE(int(build));
+        Pty pty;
+        FakeLeader fw(pty, {1, 3, 5, build});
+        fw.native.enabled = fw.native.v3 = true;
+        fw.imu_features = mask ? 0xf7f : 0x37f;
+        auto g = leader(pty);
+        check_v3_masks(*g, fw.native, mask);
+    }
+}
+
+TEST(NativeImuV3, FollowerSharesChipMaskProbeWithStopDiagnostics) {
+    for (const auto& [build, mask] : {std::pair<uint8_t, bool>{0, false}, {2, true}, {2, false}}) {
+        SCOPED_TRACE(int(build));
+        Pty pty;
+        FakeFollower fw(pty, 1, 3, 5, build);
+        fw.native.enabled = fw.native.v3 = fw.exchange_v2 = true;
+        fw.set_imu_v2_supported(true);
+        fw.set_exchange_imu_count(6);
+        if (build) fw.imu_features = mask ? 0xf7f : 0x1b7f;
+        auto g = open_follower(pty);
+        check_v3_masks(*g, fw.native, mask);
+        g->motor().disable();
+        EXPECT_EQ(fw.diag_reads.load() > 0, build && !mask);
+    }
+}
+
+TEST(NativeImuV3, LegacyOrUnsupportedDescriptorKeepsEndpointDetection) {
+    // InvalidCmd for the whole command on this leader.
+    {
+        Pty pty;
+        FakeLeader fw(pty, {1, 3, 4, 13});
+        fw.native.enabled = fw.native.v3 = fw.native.x_at_max = true;
+        auto g = leader(pty);
+        EXPECT_EQ(g->imu().read_once_v3().saturation_mask, 9);
+    }
+    // 1.3.3 skips the probe. This 1.3.4.13 follower NACKs with InvalidParam.
+    for (auto v : {tp::FirmwareVersion{1, 3, 3, 0}, tp::FirmwareVersion{1, 3, 4, 13}}) {
+        Pty pty;
+        FakeFollower fw(pty, v.major, v.minor, v.patch, v.build);
+        fw.set_imu_v2_supported(true);
+        fw.native.v3 = fw.native.x_at_max = true;
+        auto g = open_follower(pty);
+        EXPECT_EQ(g->imu().read_once_v3().saturation_mask, 9);
+    }
+}
+
+TEST(NativeImuV3, LeaderRejectsMalformedMaskCapabilities) {
+    Pty pty;
+    FakeLeader fw(pty, {1, 3, 5, 2});
+    fw.imu_features = 1u << 10; // required base features missing
+    EXPECT_THROW(leader(pty), tx::ProtocolError);
+}
+
+TEST(NativeImuV3, ChipMaskDisambiguatesNegatedX) {
+    uint8_t bytes[58]{};
+    bytes[36] = 1;
+    bytes[44] = bytes[50] = 0xff;
+    bytes[45] = bytes[51] = 0x7f;
+    EXPECT_EQ(tx::IMU::decode_v3(bytes, 58).saturation_mask, 9);
+    EXPECT_EQ(tx::IMU::decode_v3(bytes, 58, true).saturation_mask, 0);
+    bytes[5] = 8;
+    EXPECT_EQ(tx::IMU::decode_v3(bytes, 58, true).saturation_mask, 8);
+    tx::ImuPaired pair{};
+    pair.version = pair.value.session = pair.value.timestamp = 1;
+    pair.value.valid = 3;
+    pair.reason = tx::ImuReason::NoModel;
+    pair.raw[0] = pair.raw[3] = INT16_MAX;
+    auto decode = [&] {
+        const auto* p = reinterpret_cast<const uint8_t*>(&pair);
+        return tx::IMU::decode_paired(std::vector<uint8_t>(p, p + sizeof(pair)));
+    };
+    EXPECT_EQ(decode().value.saturation, 0);
+    pair.value.saturation = 8;
+    EXPECT_EQ(decode().value.saturation, 8);
+    pair.raw[1] = INT16_MAX;
+    EXPECT_THROW(decode(), tx::ProtocolError);
+    pair.raw[1] = pair.raw[3] = 0;
+    EXPECT_THROW(decode(), tx::ProtocolError);
+}
+
+TEST(NativeImuV3, ChipMaskPreservesAllSixFlagsAndExcludesReservedBits) {
+    uint8_t bytes[58]{};
+    bytes[36] = 1;
+    for (unsigned axis = 0; axis < 6; ++axis) {
+        bytes[44 + 2*axis] = 0;
+        bytes[45 + 2*axis] = 0x80;
+    }
+    EXPECT_EQ(tx::IMU::decode_v3(bytes, 58).saturation_mask, 0x3f);
+    for (unsigned mask = 0; mask < 64; ++mask) {
+        bytes[5] = uint8_t(0xc0 | mask);
+        EXPECT_EQ(tx::IMU::decode_v3(bytes, 58, true).saturation_mask, mask);
+    }
 }
 
 TEST(NativeImuV3, FullScaleCodesRailsAndInvalidLengths) {

@@ -429,22 +429,49 @@ def repeat_supported(firmware: Path) -> bool:
     return header.is_file() and "imu_repeat_trace_t" in header.read_text()
 
 
+def motor_diag_supported(firmware: Path) -> bool:
+    # Both halves must be absent on a historical baseline. A partial backport
+    # or a conflicting assignment of 0x5F must fail the comparison.
+    protocol = firmware / "App" / "protocol"
+    cmds = parse_firmware_macros(protocol / "protocol_cmd.h", "CMD_")
+    return (
+        "GET_MOTOR_CONTROL_DIAG" in cmds
+        or 0x5F in cmds.values()
+        or "motor_control_diag_t" in (protocol / "protocol_data.h").read_text()
+    )
+
+
 def struct_map(firmware: Path):
+    structs = STRUCT_MAP.copy()
     if repeat_supported(firmware):
-        return {**STRUCT_MAP, "imu_repeat_trace_t": "ImuRepeatTrace"}
-    return STRUCT_MAP
+        structs["imu_repeat_trace_t"] = "ImuRepeatTrace"
+    if motor_diag_supported(firmware):
+        structs["motor_control_diag_t"] = "MotorControlDiag"
+    return structs
 
 
 def constant_map(firmware: Path):
+    header = firmware / "App" / "protocol" / "protocol_data.h"
+    constants = CONSTANT_MAP
+    if "IMU_VALID_SAT_MASK" in header.read_text():
+        constants = [
+            (
+                "offsetof(imu_profile_snapshot_t, saturation)"
+                if c == "offsetof(imu_profile_snapshot_t, reserved)"
+                else c,
+                cpp,
+            )
+            for c, cpp in constants
+        ]
     if not repeat_supported(firmware):
-        return CONSTANT_MAP
+        return constants
     fields = (
         "version reason flags generation session fault_us warning_us records "
         "duplicates warnings equal_mask window_records window_duplicates max_run "
         "fifo_records pending_edges divisor warning_records warning_duplicates"
     )
     return [
-        *CONSTANT_MAP,
+        *constants,
         *[
             (f"offsetof(imu_repeat_trace_t, {k})", f"offsetof(tp::ImuRepeatTrace, {k})")
             for k in fields.split()
@@ -626,6 +653,11 @@ def main() -> int:
         default=os.environ.get("CXX", "g++"),
         help="C++ compiler for the SDK-side size probe",
     )
+    ap.add_argument(
+        "--require-motor-diag",
+        action="store_true",
+        help="require the RC12 motor diagnostics extension, including its wire size",
+    )
     args = ap.parse_args()
 
     fw_dir = args.firmware
@@ -637,7 +669,7 @@ def main() -> int:
             f"no firmware headers under {fw_dir} — clone tc-gu-01 there "
             f"(see docs/FIRMWARE.md 'Firmware / PC GUI reference repos')"
         )
-        if args.require:
+        if args.require or args.require_motor_diag:
             die(msg)
         print(f"SKIP: {msg}")
         return 0
@@ -655,6 +687,14 @@ def main() -> int:
 
     fw_cmds = parse_firmware_macros(cmd_h, "CMD_")
     sdk_cmds = parse_sdk_enum(commands_hpp, "Cmd")
+    if sdk_cmds.get("GetMotorControlDiag") != 0x5F:
+        errors.append("SDK GetMotorControlDiag must have wire value 0x5F")
+    if motor_diag_supported(fw_dir) or args.require_motor_diag:
+        if fw_cmds.get("GET_MOTOR_CONTROL_DIAG") != 0x5F:
+            errors.append("firmware GET_MOTOR_CONTROL_DIAG must have wire value 0x5F")
+    else:
+        print("legacy firmware: comparing the pre-RC12 command set")
+        sdk_cmds.pop("GetMotorControlDiag", None)
     print(f"commands:    firmware {len(fw_cmds):>3}   SDK {len(sdk_cmds):>3}")
     errors += compare_tables("command", fw_cmds, sdk_cmds)
 

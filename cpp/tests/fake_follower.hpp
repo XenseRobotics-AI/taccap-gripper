@@ -52,8 +52,10 @@ public:
     FakeFollower(Pty& pty,
                  uint8_t major = FollowerGripper::kMinFirmwareMajor,
                  uint8_t minor = FollowerGripper::kMinFirmwareMinor,
-                 uint8_t patch = FollowerGripper::kMinFirmwarePatch)
-        : pty_(pty), fw_major_(major), fw_minor_(minor), fw_patch_(patch) {
+                 uint8_t patch = FollowerGripper::kMinFirmwarePatch, uint8_t build = 0)
+        : pty_(pty), fw_major_(major), fw_minor_(minor), fw_patch_(patch), fw_build_(build) {
+        if (patch == 5 && build == 0) imu_features = 0x37f;
+        if (patch == 4 && build == 12) imu_features = 0x77f;
         status_.actual_pos = 0.60f;
         status_.control_mode = 0;
         thread_ = std::thread([this] { run_(); });
@@ -96,7 +98,14 @@ public:
         return last_submit_;
     }
     unsigned submit_count() const { return submits_.load(); }
+    // 0 Normal, 1 delayed Reset, 2 no Reset, 3 unresolved sequence, 4 cancelled,
+    // 5 stale Reset in the same ms, 6 malformed version, 7 lost disable ACK.
+    std::atomic<unsigned> stop_case{0}, diag_reads{0};
+    std::atomic<uint8_t> motor_protocol{2}, fault_version{1};
+    std::atomic<unsigned> fault_reads{0}, disables_at_fault_read{0};
     unsigned disable_count() const { return disables_.load(); }
+    std::atomic<uint32_t> imu_features{0x1f7f};
+    std::atomic<uint8_t> imu_role{2};
     void set_imu_supported(bool on) { imu_supported_.store(on); }
     void set_imu_v2_supported(bool on) { imu_v2_supported_.store(on); imu_supported_.store(on); }
     FakeNativeImu native;
@@ -318,7 +327,7 @@ private:
                 handle_fisheye_(f);
                 return;
             case tp::Cmd::GetVersion: {
-                const tp::FirmwareVersion v{fw_major_, fw_minor_, fw_patch_, 0};
+                const tp::FirmwareVersion v{fw_major_, fw_minor_, fw_patch_, fw_build_};
                 pty_.send_response(f.seq, f.cmd, pod_bytes(&v, sizeof(v)));
                 return;
             }
@@ -361,7 +370,7 @@ private:
                 std::vector<uint8_t> out(8, 0);
                 const uint32_t up = 123456u;
                 std::memcpy(out.data(), &up, 4);
-                out[4] = fw_major_; out[5] = fw_minor_; out[6] = fw_patch_; out[7] = 0;
+                out[4] = fw_major_; out[5] = fw_minor_; out[6] = fw_patch_; out[7] = fw_build_;
                 pty_.send_response(f.seq, f.cmd, out);
                 return;
             }
@@ -407,8 +416,61 @@ private:
                 pty_.send_response(f.seq, f.cmd, pod_bytes(&c, sizeof(c)));
                 return;
             }
+            case tp::Cmd::MotorEnable:
+                pty_.send_response(f.seq, f.cmd, {});
+                return;
+            case tp::Cmd::ImuCalibration: {
+                if (f.payload.size() == 2 && f.payload[0] == 1) {
+                    const uint8_t op = f.payload[1];
+                    const bool dev = fw_patch_ == 6 || (fw_patch_ == 5 && fw_build_ > 0);
+                    if (op == 10 && (dev || fw_patch_ == 5 || (fw_patch_ == 4 && fw_build_ == 12))) {
+                        native.capabilities(pty_, f, imu_role, imu_features);
+                        return;
+                    }
+                    if ((op == 14 && dev) ||
+                        (op == 11 && fw_patch_ == 4 && fw_build_ == 12)) {
+                        tx::ImuBaseMount b{1,2,2,1,{0,4,2},1,{-0.0152f,0.0325f,0.0489f},{0,0,0,1}};
+                        pty_.send_response(f.seq, f.cmd, pod_bytes(&b, sizeof(b)));
+                        return;
+                    }
+                    if (op == 11 && fw_patch_ >= 5) {
+                        tx::ImuMount m{2,2,2,1,{0,4,2},1,{-0.00945f,-0.0325f,0.04365f},
+                                       {0,0,-0.70710678f,0.70710678f}};
+                        pty_.send_response(f.seq, f.cmd, pod_bytes(&m, sizeof(m)));
+                        return;
+                    }
+                }
+                pty_.send_nack(f.seq, tp::ErrorCode::InvalidParam);
+                return;
+            }
+            case tp::Cmd::GetMotorFault: {
+                ++fault_reads;
+                disables_at_fault_read = disables_.load();
+                tp::MotorFaultReport r{};
+                r.version = fault_version.load();
+                r.protocol_mode = motor_protocol.load();
+                pty_.send_response(f.seq, f.cmd, pod_bytes(&r, sizeof(r)));
+                return;
+            }
+            case tp::Cmd::GetMotorControlDiag: {
+                tp::MotorControlDiag d{};
+                d.version = stop_case == 6 ? 2 : 1;
+                d.raw_diag = 0x8d;
+                d.stop_generation = d.transition_seq = disables_.load();
+                d.transition_ms = UINT32_MAX;
+                d.mode_rx_ms = stop_case == 5 ? UINT32_MAX : 1;
+                d.target_seq = d.applied_seq = 100;
+                if (stop_case == 3 || stop_case == 4) d.applied_seq--;
+                if (stop_case == 4) { d.cancelled_seq = 100; d.cancel_reason = 1; }
+                auto n = ++diag_reads;
+                if (stop_case == 1 && n < 3) { d.phase = 2; d.raw_diag = 0xcd; }
+                if (stop_case == 2) { d.phase = 4; d.raw_diag = 0xcd; }
+                pty_.send_response(f.seq, f.cmd, pod_bytes(&d, sizeof(d)));
+                return;
+            }
             case tp::Cmd::MotorDisable:
                 ++disables_;
+                if (stop_case == 7) return;
                 pty_.send_response(f.seq, f.cmd, {});
                 return;
             case tp::Cmd::MotorSetStartupLimitTorque:
@@ -858,7 +920,7 @@ private:
     std::vector<xense::taccap::bus::Frame> deferred_;
 
     Pty& pty_;
-    uint8_t fw_major_, fw_minor_, fw_patch_;
+    uint8_t fw_major_, fw_minor_, fw_patch_, fw_build_;
     std::thread thread_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> streaming_{false};

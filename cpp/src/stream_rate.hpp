@@ -39,6 +39,12 @@
 
 namespace xense::taccap::detail {
 
+// Only this candidate has been checked on the bench. Do not extrapolate
+// the two FIFO changes to other builds without capability negotiation.
+inline bool feedback_fifo_candidate(const protocol::FirmwareVersion& v) noexcept {
+    return v.major == 1 && v.minor == 3 && v.patch == 4 && v.build == 5;
+}
+
 // STREAM_CYCLE_MS = 1 → a 1 kHz base tick.
 constexpr unsigned kStreamTickHz   = 1000;
 // STREAM_MOTOR_MAX_RATE_HZ.

@@ -14,6 +14,9 @@ cmake_minimum_required(VERSION 3.20)
 # shape as the firmware's two #ifdef-guarded version structs (one number, two
 # copies, no link), and it gets the same treatment: one source, the rest derived.
 # python/tests/test_version_single_source.py fails if they ever disagree again.
+# Regenerate version.hpp on an incremental build after a version change.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml")
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml"
      _taccap_version_lines REGEX "^version[ \t]*=")
 list(LENGTH _taccap_version_lines _taccap_version_count)
@@ -28,6 +31,13 @@ string(REGEX REPLACE "^version[ \t]*=[ \t]*\"([^\"]+)\".*$" "\\1"
 unset(_taccap_version_lines)
 unset(_taccap_version_count)
 
+# Keep the PEP 440 suffix for the API. CMake project() and ELF VERSION
+# accept only the numeric release components.
+set(TACCAP_VERSION_STRING "${TACCAP_VERSION}")
+if(NOT TACCAP_VERSION_STRING MATCHES "^([0-9]+[.][0-9]+[.][0-9]+)(rc[1-9][0-9]*|[+]dev[1-9][0-9]*)?$")
+    message(FATAL_ERROR "Expected X.Y.Z, X.Y.ZrcN or X.Y.Z+devN in pyproject.toml")
+endif()
+set(TACCAP_VERSION "${CMAKE_MATCH_1}")
 project(taccap_gripper VERSION ${TACCAP_VERSION} LANGUAGES CXX)
 
 # ==============================================================================
@@ -77,7 +87,7 @@ endif()
 # ==============================================================================
 message(STATUS "")
 message(STATUS "taccap-gripper configuration:")
-message(STATUS "  Version:           ${PROJECT_VERSION}")
+message(STATUS "  Version:           ${TACCAP_VERSION_STRING}")
 message(STATUS "  Build type:        ${CMAKE_BUILD_TYPE}")
 message(STATUS "  C++ standard:      ${CMAKE_CXX_STANDARD}")
 message(STATUS "  Python bindings:   ${TACCAP_BUILD_PYTHON}")

@@ -54,7 +54,7 @@ public:
     FollowerExchange(bus::Transport& transport, std::chrono::microseconds period,
                      std::chrono::milliseconds timeout,
                      std::chrono::microseconds motor_period = std::chrono::microseconds{0},
-                     uint8_t version = protocol::EXCHANGE_VERSION);
+                     uint8_t version = protocol::EXCHANGE_VERSION, unsigned low_imu_hz = 0);
     ~FollowerExchange();
 
     FollowerExchange(const FollowerExchange&)            = delete;
@@ -62,6 +62,7 @@ public:
 
     // Latest target wins. Only the four Motor*Ctrl commands are accepted;
     // anything else throws IoError(EINVAL). After stop() it is ignored.
+    void cancel_targets();
     void submit(protocol::Cmd cmd, std::vector<uint8_t> payload);
 
     // Idempotent; joins the worker.
@@ -90,12 +91,16 @@ private:
     const std::chrono::milliseconds timeout_;
     const std::chrono::microseconds motor_period_;
     const uint8_t version_;
+    const unsigned low_imu_hz_;
+    unsigned low_imu_phase_ = 0;
     uint8_t alert_token_ = 0;  // echo only after validating the entire response
 
     ExchangeTiming timing_;
     mutable std::mutex       mu_;
     detail::MonotonicCondition cv_;   // monotonic even on old-sysroot toolchains
     std::optional<Target>    pending_;
+    std::mutex               target_tx_;  // acquired under mu_, released before reply dispatch
+    uint64_t                 target_epoch_ = 0;
     bool                     stop_ = false;
     ExchangeStats            stats_{};
     // Only the worker thread touches this (handle_reply_ runs on it).

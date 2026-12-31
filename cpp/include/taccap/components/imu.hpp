@@ -13,6 +13,7 @@
 #include <taccap/protocol/payloads.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -71,6 +72,7 @@ struct ImuReadback {
     std::array<int16_t,3> mag_raw{}; // device axes before compensation
     std::array<float,3> mag_uT{};    // full field, compensated
     uint8_t mag_status{};
+    uint8_t saturation_mask{}; // 0x61 sample, not the cached magnetic reading
     // Cached validity for 0x61 compatibility. Not a new-conversion indicator.
     bool mag_valid() const { return mag_us != 0 && !(mag_status & 8); }
     bool mag_fresh(uint64_t max_age_us = 30000) const {
@@ -143,8 +145,15 @@ struct ImuMount {
     float t_imu_optical_m[3];
     float q_imu_from_optical[4];
 };
+// 0x6B {01 0E}, schema 1. Pre-release firmware used {01 0B} for this layout.
+struct ImuBaseMount {
+    uint8_t schema, role, side, axes;   // role 1 master/2 follower, side 1 L/2 R
+    uint8_t model_version[3], source;   // source 1 nominal, not measured
+    float t_base_imu_m[3];
+    float q_base_from_imu[4];
+};
 static_assert(sizeof(ImuCapabilities)==40 && sizeof(ImuPaired)==80 &&
-              sizeof(ImuMount)==36);
+              sizeof(ImuMount)==36 && sizeof(ImuBaseMount)==36);
 struct ImuCalibrationRecord {
     int16_t gyro[3], accel[3];
     uint8_t valid;
@@ -191,6 +200,8 @@ public:
     // no transform is applied to samples.
     std::optional<ImuMount> read_mount();
     static ImuMount decode_mount(const std::vector<uint8_t>& payload);
+    std::optional<ImuBaseMount> read_base_mount();
+    static ImuBaseMount decode_base_mount(const std::vector<uint8_t>& payload);
     ImuPaired read_paired(); // atomic latest snapshot, not a stream
     static ImuPaired decode_paired(const std::vector<uint8_t>& payload);
     static ImuCapabilities decode_capabilities(const std::vector<uint8_t>& payload);
@@ -303,12 +314,19 @@ public:
     // Decode a wire-format ImuData payload into an ImuSample. Public so
     // tests (and curious users) can exercise the unit conversion.
     static ImuSampleV3 decode_v3(const std::uint8_t* payload, std::size_t len);
+    // Pass true when feature bit 10 is set. An all-zero mask is then authoritative.
+    static ImuSampleV3 decode_v3(const std::uint8_t* payload, std::size_t len, bool chip_mask);
     static ImuSample decode(const std::uint8_t* payload, std::size_t len);
 
 private:
     void calibration_step(uint8_t action, std::chrono::milliseconds timeout);
     friend class LeaderGripper;
     friend class FollowerGripper;
+    // The dispatcher may finish a callback after IMU destruction.
+    std::shared_ptr<std::atomic<bool>> chip_mask_ = std::make_shared<std::atomic<bool>>(false);
+    std::optional<ImuCapabilities> probe_capabilities_(
+        const std::optional<protocol::FirmwareVersion>& version);
+    std::optional<std::vector<uint8_t>> query_mount_(uint8_t op);
     struct Capture;
     std::shared_ptr<Capture> capture_;
     protocol::NativeImuStatus query_native_(bool seal, uint32_t generation);

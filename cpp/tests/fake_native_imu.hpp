@@ -2,6 +2,7 @@
 #pragma once
 
 #include "pty_helper.hpp"
+#include <taccap/components/imu.hpp>
 #include <taccap/protocol/payloads.hpp>
 #include <atomic>
 #include <algorithm>
@@ -11,6 +12,27 @@ namespace taccap_test {
 // Fake firmware owns state on its PTY thread. Fault injection from the
 // client only changes atomic controls. Keep older fixtures opt-in.
 struct FakeNativeImu {
+    std::atomic<unsigned> capability_reads{0};
+    std::atomic<bool> x_at_max{false};
+    std::atomic<uint8_t> v3_mask{0};
+    void capabilities(Pty& pty, const tb::Frame& f, uint8_t role, uint32_t features) {
+        ++capability_reads;
+        xense::taccap::ImuCapabilities c{};
+        c.version = c.capture = 1;
+        c.role = role;
+        c.features = features;
+        c.frame_bytes = 58;
+        c.divisors = 11;
+        c.max_batch = c.role == 1 ? 8 : 6;
+        c.base_hz = 1125;
+        c.mag_hz = 100;
+        c.accel_mask = c.gyro_mask = 15;
+        for (unsigned d = 0; d < 11; ++d) c.accel_dlpf[d] = c.gyro_dlpf[d] = 64;
+        const auto* bytes = reinterpret_cast<const uint8_t*>(&c);
+        pty.send_response(f.seq, f.cmd, std::vector<uint8_t>(bytes, bytes + sizeof(c)));
+    }
+
+    std::atomic<uint8_t> saturation{0};
     std::atomic<uint8_t> ag_first{16}, ag_last{16};
     std::atomic<bool> trace_enabled{false}, bad_trace{false};
     std::atomic<bool> enabled{false}, fault{false}, wrong_generation{false};
@@ -125,6 +147,7 @@ struct FakeNativeImu {
         w.version=1; w.generation=s.generation; w.session=s.session;
         w.divisor=s.divisor; w.sample_us=s.last_us;
         // The first simulated leader sample is at 1 us. Zero means no field.
+        w.saturation=saturation;
         w.mag_us=bad_mag_time ? s.last_us+1 : s.last_us;
         w.accel_cfg=1 | (af<<1) | (ad<<3);
         w.gyro_cfg=1 | (gf<<1) | ((bad_filter ? 5 : gd)<<3);
@@ -140,6 +163,11 @@ struct FakeNativeImu {
         // Legacy gyro Z saturates at 327.67 dps. V3 is +1000 dps.
         data[16] = 255; data[17] = 127;
         data.insert(data.end(), {0,0, 0,0, 0,16, 0,224, 0,0, 0,64, af,gf});
+        if (x_at_max) {
+            data[44] = data[50] = 0xff;
+            data[45] = data[51] = 0x7f;
+            data[5] = v3_mask;
+        }
         if (change_fs) data.back() = 2;
         if (bad_fs) data.back() = 4;
         return data;

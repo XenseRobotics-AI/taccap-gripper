@@ -5,10 +5,12 @@
 #include <taccap/error.hpp>
 #include <taccap/protocol/codec.hpp>
 
+#include <cerrno>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace xense::taccap {
 
@@ -66,7 +68,52 @@ MotorStatusSample Motor::decode(const std::uint8_t* payload, std::size_t len) {
 }
 
 void Motor::enable()       { send_or_throw(t_, protocol::Cmd::MotorEnable,     {}, "enable"); }
-void Motor::disable()      { send_or_throw(t_, protocol::Cmd::MotorDisable,    {}, "disable"); }
+void Motor::disable() { disable_(nullptr); }
+
+void Motor::disable_(const float* stop_pos) {
+    // Serialize with submissions through the disable ACK. A queued 0x5D
+    // target sent afterwards would restart the firmware control loop.
+    std::lock_guard<std::mutex> lk(router_mu_);
+    if (router_) router_->cancel();
+    if (stop_pos && !confirm_stop_) {
+        // Controller shutdown only. Write its last zero directly under the
+        // transport's half-duplex turn so it cannot be queued or retried.
+        try {
+            t_.send_cmd_no_ack(protocol::Cmd::MotorImpedanceCtrl,
+                protocol::encode(protocol::MotorImpedanceCtrl{*stop_pos, 0, 0, 0, 0}));
+        } catch (...) {
+            // Still attempt the acknowledged disable if the zero write failed.
+        }
+    }
+    send_or_throw(t_, protocol::Cmd::MotorDisable, {}, "disable");
+    if (!confirm_stop_) return;
+
+    // 0x31 ACK means enqueued. Require fresh Reset feedback and the actual
+    // disposition of the last target. Never replay a target to close a gap.
+    using namespace std::chrono;
+    if (!confirm_private_stop_) {
+        // Older 0x5F records only MIT transitions. Read the current protocol
+        // after the ACK from cached 0x52. 0x37 actively probes the CAN bus.
+        const auto report = fault_report(false, milliseconds(50));
+        if (report.version != protocol::MOTOR_FAULT_REPORT_VERSION ||
+            report.protocol_mode != static_cast<uint8_t>(protocol::MotorProtocol::Mit))
+            throw ProtocolError("Motor::disable: disable sent, stop unconfirmed. "
+                                "This firmware supports MIT confirmation only (no PRIVATE bit 13)");
+    }
+    const auto until = steady_clock::now() + milliseconds(180);
+    while (steady_clock::now() < until) {
+        auto state = control_diagnostics(0, milliseconds(50));
+        const bool reset = (state.raw_diag & 0xf0U) == protocol::MotorMonitorDiag::ModeValid;
+        const bool fresh = int32_t(state.mode_rx_ms - state.transition_ms) > 0;
+        const bool retired = state.target_seq == state.applied_seq ||
+            (state.cancel_reason && state.cancelled_seq == state.target_seq);
+        if (state.phase == 0 && !state.running && reset && fresh && retired &&
+            state.stop_generation && state.transition_seq) return;
+        if (state.phase == 4) break;
+        std::this_thread::sleep_for(milliseconds(4));
+    }
+    throw TimeoutError("Motor::disable: no confirmed Reset after stop barrier (0x5F)", ETIMEDOUT);
+}
 void Motor::clear_fault()  { send_or_throw(t_, protocol::Cmd::MotorClearFault, {}, "clear_fault"); }
 
 void Motor::set_position(float pos, float max_vel, float max_torque) {
@@ -109,18 +156,14 @@ void Motor::submit(const protocol::MotorTorqueCtrl& c) {
 
 void Motor::set_target_router_(TargetRouter router) {
     std::shared_ptr<const TargetRouter> next;
-    if (router) next = std::make_shared<const TargetRouter>(std::move(router));
+    if (router.submit) next = std::make_shared<const TargetRouter>(std::move(router));
     std::lock_guard<std::mutex> lk(router_mu_);
     router_ = std::move(next);
 }
 
 void Motor::submit_(protocol::Cmd cmd, std::vector<uint8_t> payload) {
-    std::shared_ptr<const TargetRouter> router;
-    {
-        std::lock_guard<std::mutex> lk(router_mu_);
-        router = router_;
-    }
-    if (router) (*router)(cmd, std::move(payload));
+    std::lock_guard<std::mutex> lk(router_mu_);
+    if (router_) router_->submit(cmd, std::move(payload));
     else t_.send_cmd_no_ack(cmd, payload);
 }
 
@@ -455,6 +498,19 @@ MotorDeliverySnapshot Motor::delivery_snapshot(std::chrono::milliseconds timeout
     out.before = t_.target_writes();
     out.firmware = control_stats(timeout);
     out.after = t_.target_writes();
+    return out;
+}
+
+protocol::MotorControlDiag Motor::control_diagnostics(unsigned age, std::chrono::milliseconds timeout) {
+    if (age >= 16) throw std::out_of_range("diagnostic age must be 0..15");
+    auto ack = t_.send_cmd(protocol::Cmd::GetMotorControlDiag, {uint8_t(age)}, timeout);
+    if (ack.is_nack)
+        throw ProtocolError(std::string("Motor::control_diagnostics NACK: ") +
+                            protocol::to_string(ack.error_code));
+    protocol::MotorControlDiag out{};
+    if (ack.data.size() != sizeof(out) || ack.data[0] != 1)
+        throw ProtocolError("Motor::control_diagnostics invalid length/version");
+    std::memcpy(&out, ack.data.data(), sizeof(out));
     return out;
 }
 

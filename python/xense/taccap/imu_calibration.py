@@ -393,7 +393,10 @@ def save_gyro_receipt(path, ticket, verified):
     """Durable intent for an independent post-reboot read, including lost ACKs."""
     if ticket.groups != GYRO_ONLY:
         raise ValueError("gyro-only ticket required")
-    target = _persistence_target(ticket, verified, verified.active)
+    # Validate the complete independently derived target first. Axis changes
+    # can produce -0.0 in cleared gyro residuals. Rebuilding those as +0.0
+    # loses the wire representation required by the exact restart check.
+    _persistence_target(ticket, verified, verified.active)
     base = ticket.base
     payload = dict(
         schema=1,
@@ -405,7 +408,7 @@ def save_gyro_receipt(path, ticket, verified):
         flags=verified.flags | 1,
         factory=list(base.chip_factory),
         previous=base.saved.encode(ALL).hex(),
-        expected=target.encode(ALL).hex(),
+        expected=verified.active.encode(ALL).hex(),
     )
     with Path(path).open("x", encoding="utf-8") as f:
         json.dump(dict(payload=payload, sha256=_digest(payload)), f, indent=2)

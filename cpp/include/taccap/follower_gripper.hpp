@@ -227,6 +227,7 @@ class FollowerExchange;
 // are the motor status records delivered (at most motor_hz); motor_skipped the
 // ones dropped because a reply came sooner than that, which above 100 Hz IMU
 // is most of them.
+// imu_samples counts wire samples, before any requested low-rate decimation.
 struct ExchangeStats {
     uint64_t exchanges = 0, telemetry_exchanges = 0, target_exchanges = 0;
     uint64_t timeouts = 0, nacks = 0, malformed = 0;
@@ -311,6 +312,9 @@ public:
         // goes through LeaderGripper, which is role-agnostic, so the upgrade
         // path is never blocked by this check.
         bool        allow_outdated_firmware = false;
+        // With max_retries=0, permit one same-sequence replay of a V2
+        // telemetry read with no motor target. Requires cached-reply firmware.
+        bool        retry_follower_telemetry = false;
     };
 
     // Minimum FOLLOWER firmware this SDK will drive -- a follower-line

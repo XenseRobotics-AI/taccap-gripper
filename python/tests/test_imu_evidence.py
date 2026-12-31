@@ -1,6 +1,7 @@
 """Public fixtures contain simulated values only, no hardware identifiers."""
 
 import json
+import runpy
 import struct
 from pathlib import Path
 
@@ -332,3 +333,46 @@ def test_backup_schema_and_profile_binding(tmp_path):
     path.write_text(json.dumps(doc))
     with pytest.raises(ValueError, match="profile"):
         import_calibration(state, path, trace=TRACE)
+
+
+@pytest.mark.parametrize(
+    ("profile", "features"),
+    [
+        ("legacy", [0x007F, 0x007F]),
+        ("release", [0x037F, 0x037F]),
+        ("dev", [0x0F7F, 0x1F7F]),
+        ("private", [0x0F7F, 0x3F7F]),
+    ],
+)
+def test_firmware_wire_profiles(tmp_path, profile, features):
+    script = Path(__file__).resolve().parents[2] / "scripts/imu_trace/check_evidence.py"
+    check = runpy.run_path(str(script))["check"]
+    legacy = profile == "legacy"
+    caps = DATA["capabilities"] if legacy else DATA["firmware"][profile]
+    pairs = DATA["pairs" if legacy else "base_pairs"]
+    lines = []
+    for role, mask in zip(("master", "slave"), features, strict=True):
+        assert IMU.decode_capabilities(bytes.fromhex(caps[role])).features == mask
+        lines.extend([f"IMU paired fixture {role.upper()}", caps[role], *pairs])
+    for reason, payload in enumerate(pairs):
+        pair = IMU.decode_paired(bytes.fromhex(payload))
+        assert pair.reason == reason
+        assert pair.raw[:3] == ([0, 0, 4096] if legacy else [-4096, 0, 0])
+    log = tmp_path / "host.log"
+    log.write_text("\n".join(lines))
+    assert check(log) == check(log, profile) == profile
+    other = "release" if profile != "release" else "dev"
+    with pytest.raises(ValueError, match="capabilities"):
+        check(log, other)
+    for index, wrong in [
+        (0, "missing"),
+        (1, DATA["firmware"][other]["master"]),
+        (2, lines[2][:-2] + "ff"),
+        (10, "ff" + lines[10][2:]),
+        (-1, ""),
+    ]:
+        damaged = lines.copy()
+        damaged[index] = wrong
+        log.write_text("\n".join(damaged))
+        with pytest.raises(ValueError):
+            check(log)

@@ -67,3 +67,17 @@ def test_reject_wrong_length():
 def test_read_mount_surface():
     assert callable(t.IMU.read_mount)
     assert hasattr(t, "ImuMount")
+
+
+def test_base_mount_has_separate_schema_and_frame():
+    raw = pack(schema=1, t=(-0.0014, 0.0299, 0.0285), q=(0, 0, 0, 1))
+    mount = t.IMU.decode_base_mount(raw)
+    assert isinstance(mount, t.ImuBaseMount)
+    assert callable(t.IMU.read_base_mount)
+    assert mount.t_base_imu_m == pytest.approx([-0.0014, 0.0299, 0.0285])
+    assert mount.q_base_from_imu == [0, 0, 0, 1]
+    with pytest.raises(t.ProtocolError):
+        t.IMU.decode_mount(raw)
+    for invalid in (pack(), raw[:-1], pack(schema=1, q=(0, 0, 0, 0))):
+        with pytest.raises(t.ProtocolError):
+            t.IMU.decode_base_mount(invalid)

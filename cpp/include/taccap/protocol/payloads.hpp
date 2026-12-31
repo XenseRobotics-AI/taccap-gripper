@@ -484,6 +484,10 @@ namespace MotorMonitorFlag {
 // MotorStatusExt::monitor_reserved — provenance of the fault data, so a host can
 // distinguish "no fault" from "never managed to read one".
 namespace MotorMonitorDiag {
+    constexpr uint8_t WatchdogArmed = 0x08;
+    constexpr uint8_t McuEnabled    = 0x10;
+    constexpr uint8_t ModeMask      = 0x60;
+    constexpr uint8_t ModeValid     = 0x80; // cleared while changing mode on RC12
     constexpr uint8_t RxSeen       = 0x01;  // a valid cmd-5 reply has been seen
     constexpr uint8_t TimeoutSeen  = 0x02;  // a fault read has timed out at least once
     constexpr uint8_t CanFrameSeen = 0x04;  // a frame resembling a cmd-5 reply was seen
@@ -820,6 +824,58 @@ namespace LogOutput {
 }
 
 // ---- Follower motor control loop stats (V1.7 — Cmd::GetMotorControlStats 0x51)
+// 0x5F v1. Phase: stable / enabling / disabling / switching / timed out.
+// The event suffix starts at event_id. TIM2 timestamps wrap modulo 2^32 us.
+struct MotorControlDiag {
+    uint8_t version;
+    uint8_t running;
+    uint8_t phase;
+    uint8_t raw_diag;
+    uint32_t transition_seq;
+    uint32_t transition_ms;
+    uint32_t mode_rx_ms;
+    uint32_t transition_timeouts;
+    uint32_t stop_generation;
+    uint32_t cancelled_seq;
+    uint32_t cancel_reason;
+    uint32_t target_seq;
+    uint32_t applied_seq;
+    uint32_t equal_count;
+    uint32_t late_count;
+    uint32_t max_wake_us;
+    uint32_t max_lock_us;
+    uint32_t max_exec_us;
+    uint32_t max_can_gap_us;
+    uint32_t gap_4ms_count;
+    uint32_t hold_count;
+    uint32_t hold_late_count;
+    uint32_t event_count;
+    uint32_t event_id;
+    uint32_t loop_count;
+    uint32_t event_target;
+    uint32_t event_tick;
+    uint32_t wake_us;
+    uint32_t lock_us;
+    uint32_t exec_us;
+    uint32_t finish_us;
+    int32_t late_ticks;
+    uint32_t can_us;
+    uint32_t can_gap_us;
+    uint32_t cmd_id;
+    uint32_t cmd_start_us;
+    uint32_t cmd_end_us;
+    uint32_t cmd_overlap_us;
+    uint32_t uart_tx_us;
+    uint32_t cmd_count;
+    uint32_t can_tx_us;
+    uint32_t next_can_gap_us;
+    uint32_t sleep_enter_us;
+    uint32_t sleep_ticks;
+    uint32_t can_free;
+    uint32_t prev_can_gap_us;
+};
+static_assert(sizeof(MotorControlDiag) == 172);
+
 struct MotorControlStats {
     uint8_t  running;              // control thread running?
     uint8_t  mode;                 // MotorMode
@@ -1196,7 +1252,8 @@ struct ImuProfileSnapshot {
     uint32_t generation;
     uint64_t session, sample_us, mag_us;
     int16_t mag_raw[3];
-    uint8_t mag_status, reserved;
+    uint8_t mag_status;
+    union { uint8_t saturation; uint8_t reserved; }; // 0x61 byte 39, zero before RC9
     float mag_ut[3];
 };
 static_assert(sizeof(ImuProfileSnapshot) == 52, "IMU config/field wire size");
