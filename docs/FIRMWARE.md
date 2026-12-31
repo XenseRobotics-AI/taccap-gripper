@@ -1,13 +1,14 @@
 # 固件参考与刷写
 
-> 本文讲的是**怎么构建和刷写**，不记录版本号——那会变成又一处会过时的硬编码。
-> 仓库里当前发布的镜像版本、大小、CRC32 和源提交，以
-> [`firmware/manifest.json`](../firmware/manifest.json) 为准，人读的说明在
-> [`firmware/README.md`](../firmware/README.md)。设备上实际跑的版本用
-> `GetVersion` 查（`gripper.firmware_version`）——它返回的是编译进镜像的常量，
-> 是唯一能证明刷进去了什么的东西。
+> 随包镜像的版本、大小、CRC32 和源提交见 [`firmware/manifest.json`](../firmware/manifest.json)
+> 和 [镜像说明](../firmware/README.md)。设备实际运行的固件版本可通过
+> `gripper.firmware_version` 读取。同版本的不同构建还需核对 Build ID。
 
-## 本地候选：IMU 单调时间与协议兼容
+## 开发协议 V2.13 与正式协议 V2.12
+
+随包正式镜像沿用 V2.12。V2.13 记录开发固件的接口扩展，保留基础帧、CRC 和 IMU 载荷长度。升级 SDK 不会自动刷入开发镜像。用 `0x02` 核对固件版本，使用 `0x1A 03 00 00 00 00` 区分同版本构建，按 [能力位对照](NATIVE_IMU.md#v213) 选择接口。
+
+## 历史方案 · IMU 单调时间与协议兼容
 
 IMU 单调时间候选源于 `codex/gripper-imu-support`。主爪也启用 TIM2 单调时间和
 V2，并只发送新缓存样本；旧固件请求 1000 Hz 不代表 1000 Hz 独立采样。
