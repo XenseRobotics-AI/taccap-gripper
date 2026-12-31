@@ -91,6 +91,15 @@ void Motor::disable_(const float* stop_pos) {
     // 0x31 ACK means enqueued. Require fresh Reset feedback and the actual
     // disposition of the last target. Never replay a target to close a gap.
     using namespace std::chrono;
+    if (!confirm_private_stop_) {
+        // Older 0x5F records only MIT transitions. Read the current protocol
+        // after the ACK from cached 0x52. 0x37 actively probes the CAN bus.
+        const auto report = fault_report(false, milliseconds(50));
+        if (report.version != protocol::MOTOR_FAULT_REPORT_VERSION ||
+            report.protocol_mode != static_cast<uint8_t>(protocol::MotorProtocol::Mit))
+            throw ProtocolError("Motor::disable: disable sent, stop unconfirmed. "
+                                "This firmware supports MIT confirmation only (no PRIVATE bit 13)");
+    }
     const auto until = steady_clock::now() + milliseconds(180);
     while (steady_clock::now() < until) {
         auto state = control_diagnostics(0, milliseconds(50));

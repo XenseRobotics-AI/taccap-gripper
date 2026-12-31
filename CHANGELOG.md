@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4+dev2] - 2026-12-31
+
+- Confirm PRIVATE stops with fresh Reset feedback when follower bits 12 and 13 are set. On older diagnostic firmware, send disable first and reject unconfirmed PRIVATE stops. Firmware 1.3.5.0 retains its ACK path and bundled images.
+- Preserve signed zero in the verified gyro candidate when writing a restart receipt. Keep the independent calibration checks and exact comparison after reboot.
+- Check exact IMU capability and paired-snapshot fixtures for legacy axes, release 1.3.5, dev1/dev2 and dev3.
+
 ## [0.5.4+dev1] - 2026-12-30
 
 ### Added

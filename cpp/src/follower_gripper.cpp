@@ -91,6 +91,9 @@ FollowerGripper::FollowerGripper(const Config& cfg)
         if (!caps || caps->role != 2)
             throw ProtocolError("Missing or invalid follower capabilities");
         motor_.confirm_stop_ = (caps->features & (1u << 12)) != 0;
+        motor_.confirm_private_stop_ = (caps->features & (1u << 13)) != 0;
+        if (motor_.confirm_private_stop_ && !motor_.confirm_stop_)
+            throw ProtocolError("PRIVATE stop confirmation requires 0x5F diagnostics");
     }
     try {
         auto ack = t_.send_cmd(protocol::Cmd::GetSn, {},

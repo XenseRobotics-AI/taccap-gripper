@@ -482,12 +482,64 @@ TEST(FollowerExchangePty, MountAndStopCapabilitiesAcrossFirmwareBranches) {
     }
 }
 
+TEST(FollowerExchangePty, OldPrivateStopCannotReuseMitConfirmation) {
+    Pty pty;
+    FakeFollower fw(pty, 1, 3, 5, 2);
+    fw.imu_features = 0x1f7f;
+    auto g = open_follower(pty);
+    EXPECT_NO_THROW(g->motor().disable());
+    const auto reads = fw.diag_reads.load();
+    fw.motor_protocol = 0;
+    EXPECT_THROW(g->motor().disable(), tx::ProtocolError);
+    EXPECT_EQ(fw.disable_count(), 2u);
+    EXPECT_EQ(fw.disables_at_fault_read.load(), 2u);
+    EXPECT_EQ(fw.diag_reads.load(), reads);
+    fw.motor_protocol = 2;
+    fw.fault_version = 0;
+    EXPECT_THROW(g->motor().disable(), tx::ProtocolError);
+    fw.fault_version = 1;
+    EXPECT_NO_THROW(g->motor().disable());
+}
+
+TEST(FollowerExchangePty, PrivateStopRequiresFreshResetAndRetiredTarget) {
+    Pty pty;
+    FakeFollower fw(pty, 1, 3, 5, 3);
+    fw.imu_features = 0x3f7f;
+    fw.motor_protocol = 0;
+    auto g = open_follower(pty);
+    fw.stop_case = 1;
+    EXPECT_NO_THROW(g->motor().disable());
+    EXPECT_GE(fw.diag_reads.load(), 3u);
+    for (auto i : {2, 3, 5}) {
+        fw.stop_case = i;
+        EXPECT_THROW(g->motor().disable(), tx::TimeoutError);
+    }
+    fw.stop_case = 4;
+    EXPECT_NO_THROW(g->motor().disable());
+    EXPECT_EQ(fw.fault_reads.load(), 0u);
+    EXPECT_EQ(fw.submit_count(), 0u);
+}
+
+TEST(FollowerExchangePty, ReleaseDisableKeepsAckOnlyContract) {
+    Pty pty;
+    FakeFollower fw(pty, 1, 3, 5, 0);
+    fw.imu_features = 0x037f;
+    fw.motor_protocol = 0;
+    auto g = open_follower(pty);
+    EXPECT_NO_THROW(g->motor().disable());
+    EXPECT_EQ(fw.disable_count(), 1u);
+    EXPECT_EQ(fw.diag_reads.load(), 0u);
+    EXPECT_EQ(fw.fault_reads.load(), 0u);
+}
+
 TEST(FollowerExchangePty, ConfirmationRequiresAdvertisedBitAndFollowerRole) {
     Pty pty;
     FakeFollower fw(pty, 1, 3, 5, 1);
     fw.imu_role = 1;
     EXPECT_THROW(open_follower(pty), tx::ProtocolError);
     fw.imu_role = 2;
+    fw.imu_features = 0x2f7f;  // PRIVATE without the diagnostic command
+    EXPECT_THROW(open_follower(pty), tx::ProtocolError);
     fw.imu_features = 0xf7f;
     auto g = open_follower(pty);
     g->motor().disable();

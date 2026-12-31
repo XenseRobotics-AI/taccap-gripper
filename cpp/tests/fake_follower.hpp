@@ -101,6 +101,8 @@ public:
     // 0 Normal, 1 delayed Reset, 2 no Reset, 3 unresolved sequence, 4 cancelled,
     // 5 stale Reset in the same ms, 6 malformed version, 7 lost disable ACK.
     std::atomic<unsigned> stop_case{0}, diag_reads{0};
+    std::atomic<uint8_t> motor_protocol{2}, fault_version{1};
+    std::atomic<unsigned> fault_reads{0}, disables_at_fault_read{0};
     unsigned disable_count() const { return disables_.load(); }
     std::atomic<uint32_t> imu_features{0x1f7f};
     std::atomic<uint8_t> imu_role{2};
@@ -439,6 +441,15 @@ private:
                     }
                 }
                 pty_.send_nack(f.seq, tp::ErrorCode::InvalidParam);
+                return;
+            }
+            case tp::Cmd::GetMotorFault: {
+                ++fault_reads;
+                disables_at_fault_read = disables_.load();
+                tp::MotorFaultReport r{};
+                r.version = fault_version.load();
+                r.protocol_mode = motor_protocol.load();
+                pty_.send_response(f.seq, f.cmd, pod_bytes(&r, sizeof(r)));
                 return;
             }
             case tp::Cmd::GetMotorControlDiag: {

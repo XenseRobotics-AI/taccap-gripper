@@ -14,6 +14,9 @@ cmake_minimum_required(VERSION 3.20)
 # shape as the firmware's two #ifdef-guarded version structs (one number, two
 # copies, no link), and it gets the same treatment: one source, the rest derived.
 # python/tests/test_version_single_source.py fails if they ever disagree again.
+# Regenerate version.hpp on an incremental build after a version change.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml")
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/pyproject.toml"
      _taccap_version_lines REGEX "^version[ \t]*=")
 list(LENGTH _taccap_version_lines _taccap_version_count)

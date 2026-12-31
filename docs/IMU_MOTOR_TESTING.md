@@ -264,20 +264,29 @@ bash tools/timebase_test/run.sh
 
 将实际命令、退出码、原始日志、通过/失败/跳过项和环境写入本次运行证据。软件 PASS 与硬件 PASS 分开，CI 未查询时不声称 CI 通过；完整性结论必须列出尚未具备的电机型号、负载、故障场景和长期运行覆盖。
 
-## 9. v0.5.3-rc4 与 RC12 停机复核
+## 9. 从爪停机复核
 
-通过 `FollowerGripper` 的版本握手识别 1.3.4 系列 build ≥ 12。确认连接仍在后再调用控制器的 `stop()`。SDK 清理在途交换，直接发送 `0x31`，然后读取 `0x5F`。失能应答、控制停止、电机 Reset 的新反馈和末条目标的处理结果均须核验。出现异常时保存原始记录并检查现场，避免自动重启。旧版本仍保留原停机流程。
+SDK 0.5.4+dev2 在 `FollowerGripper` 握手时检查四字节版本和角色。`motor.disable()` 先取消待发目标并提交 `0x31`。ACK 只证明命令已提交。
+
+| 固件 | 失能后的行为 |
+| --- | --- |
+| 正式版 1.3.5.0 | 保持原流程，不查 `0x5F`，无反馈确认保证 |
+| 1.3.4.12 或 1.3.5 开发版仅置位 12 | 先读空载荷 `0x52` 的 v1 缓存报告。仅 `protocol_mode=2`（MIT）进入 `0x5F` 确认。PRIVATE（0）或无效版本报告 `ProtocolError`，不得沿用历史 MIT 结果 |
+| 1.3.5 开发版位 12 和位 13 同时置位 | MIT 和 PRIVATE 直接读取 `0x5F`。失能已应答但仍缺少新鲜 Reset、目标未处理或进入超时阶段时报告 `TimeoutError` |
+
+位 13 依赖位 12。不要把单次 ACK、无法确认或通信异常当作已停机。保留原始记录并检查现场，避免自动重启。
 
 - `motor.control_diagnostics(0)` 在 Python 返回字典，在 C++ 返回 `protocol::MotorControlDiag`。索引 0 到 15 只选择事件，当前状态始终随本次查询返回。没有记录时 `event_id` 为 0。
-- `phase` 取 0 表示切换结束，1、2、3 分别表示使能、失能、切模式中，4 表示确认超时。`raw_diag` 保留最后的 CAN 模式。检查 `running == 0`、`raw_diag & 0xf0 == 0x80` 和严格晚于命令的新反馈。仅看到 Reset 不能确认控制已经停止。
+- `phase` 取 0 表示切换结束，1、2、3 分别表示使能、失能、切模式中，4 表示确认超时。`raw_diag` 保留最后的 CAN 模式。检查非零 `transition_seq`、非零 `stop_generation`、`phase == 0`、`running == 0`、`raw_diag & 0xf0 == 0x80` 和严格晚于命令的新反馈。仅看到 Reset 不能确认控制已经停止。
 - 独立记录 `target_seq == applied_seq`。如果存在差值，检查 `cancel_reason` 和 `cancelled_seq`，确认目标在本次停机时被取消。检查下一次使能前序号是否静止。保留严格相等的原始统计。
 - 按同一开机会话计算增量。`equal_count` 与 `late_count` 相加对应 `0x51` 超期增量。比较事件的唤醒延迟、执行时间、命令重叠和相邻 MIT 帧入队间隔。相邻入队间隔达到 4 ms 的次数与超期次数分列。
 
-本节仅验证 MIT 运动控制。用 `0x37` 查询电机协议，返回 `2` 对应 MIT。停机须检查命令之后的 Reset。分开记录上电回零和测试窗口内的超时计数。实机报告注明电机协议，模拟反馈的结果另列。
+分别记录 MIT、PRIVATE 和切换后的第一次失能。`0x37` 会主动探测总线，不加入停机流程。用 `(int32_t)(mode_rx_ms - transition_ms) > 0` 判断反馈严格晚于命令，覆盖计时回绕、同毫秒反馈、参数应答、缺帧和目标取消。分开记录上电回零和测试窗口内的超时计数。实机报告注明电机协议，模拟反馈的结果另列。
 
-从 SDK 根目录执行协议检查。历史版本保留对应的命令、结构和常量比对。RC12 还要强制检查 `0x5F` 及其 172 字节响应。
+从 SDK 根目录执行协议检查。历史版本保留对应的命令、结构和常量比对。RC12 以及支持位 12 的开发固件还要强制检查 `0x5F` 及其 172 字节响应。
 
 ```bash
 python3 scripts/check_protocol_drift.py --require --firmware "$FW_LEGACY"
 python3 scripts/check_protocol_drift.py --require --require-motor-diag --firmware "$FW_RC12"
+python3 scripts/check_protocol_drift.py --require --require-motor-diag --firmware "$FW_DEV3"
 ```
